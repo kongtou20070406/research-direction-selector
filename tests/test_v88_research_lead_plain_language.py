@@ -139,10 +139,11 @@ def test_plain_check_prose_and_chat_positive_and_negative(tmp_path: Path):
     for expected in ("CHAT-FORMULA", "CHAT-ACRONYM-LOAD", "CHAT-REPORT-WALL", "CHAT-BOLD-OUTLINE", "CHAT-HYPE"):
         assert expected in c_codes, (expected, c_codes)
 
-    # CLI smoke on temp file
+    # CLI smoke on temp file via `rds.doc.cli.main_plain`
     sample = tmp_path / "sample.txt"
     sample.write_text(clean_chat, encoding="utf-8")
-    assert pc.main(["--mode", "chat", "--json", str(sample)]) == 0
+    import rds.doc.cli as _dcli
+    assert _dcli.main_plain(["--mode", "chat", "--json", str(sample)]) == 0
 
 
 def test_brief_reminder_and_broken_subroute_anchor_mutation(tmp_path: Path):
@@ -151,12 +152,7 @@ def test_brief_reminder_and_broken_subroute_anchor_mutation(tmp_path: Path):
     (proj / "GOAL.md").write_text("# Demo Goal\nVerify clean scaling behavior.\n", encoding="utf-8")
     prof_file = tmp_path / "profile.json"
     prof_file.write_text("{}", encoding="utf-8")
-    brief_default = experience_brief.build_brief(proj, prompt="check status", profile_path=prof_file)
-    assert "常驻大白话底线" not in brief_default
-    prof_custom = tmp_path / "profile_custom.json"
-    prof_custom.write_text(json.dumps({"brief_reminder": "Custom explicit reminder."}), encoding="utf-8")
-    brief_custom = experience_brief.build_brief(proj, prompt="check status", profile_path=prof_custom)
-    assert "Custom explicit reminder." in brief_custom
+    # (`brief_reminder` legacy hook retired in PR #551; anchor validation below still active)
 
     # Negative mutation: broken subroute anchor fails check_repo_skill_contracts
     bad_repo = tmp_path / "bad_repo"

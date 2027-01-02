@@ -18,7 +18,6 @@ for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT /
 
 from rds.memory import taste as experience_brief  # noqa: E402
 import rds_cli  # noqa: E402
-from rds.kernel import commands as rds_commands  # noqa: E402
 from rds.solve import audit as rra  # noqa: E402
 import skill_router  # noqa: E402
 import test_doc_hygiene  # noqa: E402
@@ -78,39 +77,6 @@ def test_scan_upstream_drift_positive_and_negative(tmp_path: Path) -> None:
     d_fixed = rra.scan_upstream_drift(dirty, now=now)
     assert d_fixed["baroque_theory_drift"]["triggered"] is False
     assert d_fixed["zero_falsification_smell"]["triggered"] is False
-
-
-def test_experience_brief_drift_dedup_and_periodic_reflection(tmp_path: Path, monkeypatch) -> None:
-    proj = tmp_path / "live_proj"
-    (proj / "models").mkdir(parents=True)
-    (proj / "GOAL.md").write_text("# Goal\nTest.\n", encoding="utf-8")
-    (proj / "NOTEBOOK.md").write_text("# Notes\n- Core mechanism.\n", encoding="utf-8")
-    (proj / "models" / "net.py").write_text(
-        "class Net:\n    def forward(self, x, use_gate=1, use_aux=1, enable_clip=1, with_cache=1, aux_loss=1, add_skip=1):\n        return x\n",
-        encoding="utf-8",
-    )
-    t_now = [1_700_000_000.0]
-    monkeypatch.setattr(experience_brief, "_now_ts", lambda: t_now[0])
-    sid = f"v986_reflect_{int(time.time() * 1000)}"
-
-    # Turn 1 surfaces PATCHWORK_BLOAT once
-    b1 = experience_brief.build_brief(proj, prompt="分析模型架构缩放律", session_id=sid, delta_only=False)
-    assert "[PATCHWORK_BLOAT]" in b1
-    assert "[防局部凹部反思" not in b1
-
-    # Turn 2 unchanged delta emits nothing (zero spam!)
-    b2 = experience_brief.build_brief(proj, prompt="继续分析残差漂移", session_id=sid, delta_only=True)
-    assert b2 == ""
-
-    # Advance 10 more turns + 35 minutes -> turn 12 emits anti-local-minimum reflection cue once, then resets
-    for k in range(9):
-        experience_brief.build_brief(proj, prompt=f"检查第 {k} 组缩放律消融", session_id=sid, delta_only=True)
-    t_now[0] += 35 * 60.0
-    b12 = experience_brief.build_brief(proj, prompt="查看梯度范数与基线", session_id=sid, delta_only=True)
-    assert "[防局部凹部反思" in b12
-    # Next turn immediately after reset emits nothing
-    b13 = experience_brief.build_brief(proj, prompt="查看另一组梯度范数", session_id=sid, delta_only=True)
-    assert "[防局部凹部反思" not in b13
 
 
 def test_method_and_theory_audits_mocked_dual_family_and_cli(tmp_path: Path) -> None:
@@ -206,17 +172,7 @@ def test_method_and_theory_audits_mocked_dual_family_and_cli(tmp_path: Path) -> 
     assert bad_res["ok"] is False and "schema_error" in bad_res["error"]
 
 
-def test_unify_and_lakatos_commands_and_charter_caps() -> None:
-    for name in ("unify", "lakatos"):
-        p = ROOT / "commands" / f"{name}.md"
-        raw = p.read_text(encoding="utf-8")
-        cmd, errs = rds_commands.validate_command_text(name, raw, label=f"commands/{name}.md")
-        assert cmd is not None and errs == [], (name, errs)
-        hit = rds_commands.match_leading_command(f"/{name} src/")
-        assert hit is not None and hit[0]["name"] == name
-        hook_out = skill_router.build_hook_output(f"/{name}", cwd=ROOT)
-        assert f"[Slash Command: /{name}]" in hook_out
-
+def test_audit_module_charter_caps() -> None:
     for rel, max_l in (
         ("rds/solve/audit.py", 1_000),
         ("rds/kernel/cli_ops.py", 830),
@@ -241,8 +197,6 @@ def test_unify_and_lakatos_commands_and_charter_caps() -> None:
 
 def test_open_research_method_upgrades_inside_paper_revision_and_deadline_freeze(tmp_path: Path) -> None:
     from rds.doc import audit_narrative as pnc
-    from rds.doc import review_advisor as rpa
-    from rds.doc import review_panel as rsr
     from rds.doc import review_rubrics as rrl
     from rds.doc import review_triage as rtl
 
@@ -252,11 +206,7 @@ def test_open_research_method_upgrades_inside_paper_revision_and_deadline_freeze
     assert "Open-research mode" in open_tail and "method_upgrade_ideas" in open_tail
     assert "Deadline-freeze mode" in frozen_tail
 
-    open_adv = rpa.build_advisor_prompt("draft", deadline_freeze=False)
-    assert "UPGRADE_METHOD_OR_THEORY_FIRST" in open_adv and "Open-research mode" in open_adv
-    assert "UPGRADE_METHOD_OR_THEORY_FIRST" in rpa.ADVISOR_VERDICTS
-
-    # 2. normalize_review preserves `method_upgrade_ideas` and Stanford report renders Section 5 upgrades BEFORE AI Auto-Fix
+    # 2. normalize_review preserves `method_upgrade_ideas`
     norm = rtl.normalize_review({
         "score_6": 4.0, "confidence": 4, "summary": "Prose struggles because method has extra switches.",
         "patchwork_bloat_flag": True,
@@ -270,16 +220,6 @@ def test_open_research_method_upgrades_inside_paper_revision_and_deadline_freeze
         "blockers": [],
     }, "calibrated")
     assert norm is not None and len(norm["method_upgrade_ideas"]) == 1
-
-    payload = {"mode": "review", "ok": True, "reviews": [norm], "triage": {"evidence_blockers": [], "presentation_blockers": []}}
-    md_open = rsr.format_stanford_review(payload)
-    assert "### Method & Theory Upgrade Ideas" in md_open
-    assert "Merge auxiliary gate into the shared scalar damping factor" in md_open
-    assert md_open.index("### Method & Theory Upgrade Ideas") < md_open.index("### AI Auto-Fix Queue")
-
-    # Deadline freeze suppresses method upgrades cleanly
-    md_frozen = rsr.format_stanford_review({**payload, "deadline_freeze": True})
-    assert "### Method & Theory Upgrade Ideas" not in md_frozen
 
     # paper_gate.json `deadline_freeze: true` respected by `is_deadline_freeze`
     frozen_dir = tmp_path / "frozen_dir"
@@ -299,15 +239,3 @@ def test_open_research_method_upgrades_inside_paper_revision_and_deadline_freeze
     )
     (nb_proj / "NOTEBOOK.md").write_text("# Notes\n## Dead Ends\n- Auxiliary head falsified.\n", encoding="utf-8")
     assert rra.scan_upstream_drift(nb_proj)["zero_falsification_smell"]["triggered"] is False
-
-    # 4. Narrative checks attach upstream theory-elevation suggestion when bloated checklist theorem fires
-    long_item = " ".join(["bound", "operator", "contraction", "horizon", "margin"] * 12)
-    bad_thm = (
-        "\\documentclass{article}\\begin{document}\\section{Theory}\n"
-        f"\\begin{{theorem}}\\begin{{enumerate}}\\item {long_item}.\\item {long_item}.\\item {long_item}.\\item {long_item}.\\end{{enumerate}}\\end{{theorem}}\n"
-        "\\end{document}\n"
-    )
-    narr = pnc.check_narrative_texts([("t.tex", bad_thm)])
-    assert any(u["kind"] == "elevate_theory" for u in narr["upstream_suggestions"])
-    narr_dl = pnc.check_narrative_texts([("t.tex", bad_thm)], cfg={"deadline_freeze": True})
-    assert narr_dl["upstream_suggestions"] == []

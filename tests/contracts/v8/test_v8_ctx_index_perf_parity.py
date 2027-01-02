@@ -320,3 +320,312 @@ def test_pr550_astra_p1_1_to_6_and_p2_1_closures(tmp_path: Path, monkeypatch: py
     lbl_120 = fl.describe(ln.id, max_len=120)["label"]
     assert len(lbl_120) > 95 and len(lbl_120) <= 120
     assert ids6["c1"]
+
+
+def test_cut2b_compact_fts_vacuum_and_include_fingerprints_default(tmp_path: Path) -> None:
+    # 1. scan_project_artifacts() defaults to include_fingerprints=False (docs only)
+    proj = tmp_path / "proj_fp"
+    (proj / "runs" / "r1").mkdir(parents=True)
+    (proj / "proofs").mkdir(parents=True)
+    (proj / "NOTEBOOK.md").write_text("# Notes\nKeep lean.\n", encoding="utf-8")
+    (proj / "runs" / "r1" / "run_meta.json").write_text(json.dumps({"run_id": "r1", "status": "done"}), encoding="utf-8")
+    (proj / "runs" / "r1" / "RESULTS.json").write_text(json.dumps({"acc": 0.9}), encoding="utf-8")
+    (proj / "proofs" / "m.lean").write_text("theorem ok_t : True := by trivial\n", encoding="utf-8")
+
+    g_def = cg.ContextGraph(tmp_path / "g_fp_def")
+    s_def = ci.scan_project_artifacts(g_def, proj, max_commits=0)
+    assert s_def["include_fingerprints"] is False
+    assert s_def["docs_scanned"] == 1
+    assert s_def["runs_ingested"] == 0
+    assert s_def["lean_files_scanned"] == 0
+    assert s_def["lean_obligations_created"] == 0
+    assert s_def["commits_scanned"] == 0
+
+    g_full = cg.ContextGraph(tmp_path / "g_fp_full")
+    s_full = ci.scan_project_artifacts(g_full, proj, max_commits=0, include_fingerprints=True)
+    assert s_full["include_fingerprints"] is True
+    assert s_full["docs_scanned"] == 1
+    assert s_full["runs_ingested"] == 1
+    assert s_full["lean_files_scanned"] == 1
+    assert s_full["lean_obligations_created"] == 1
+
+    # 2. Compact nodes_fts excludes bulk raw meta/results blobs and caps quote[:200], while indexing core fields
+    g_fts = cg.ContextGraph(tmp_path / "g_fts_compact")
+    nd = g_fts.add_node(
+        logical_id="c:fts_compact",
+        payload={
+            "kind": "claim",
+            "title": "Spectral radius gate",
+            "text": "Damped fixed point",
+            "quote": ("Q" * 200) + "TAIL_QUOTE_EXCLUDED",
+            "project": "proj_fts",
+            "meta": {"blob": "UNINDEXED_META_NOISE " * 120},
+            "results": {"raw": "UNINDEXED_RESULT_NOISE " * 120},
+        },
+        tags=("stability",),
+    )
+    with sqlite3.connect(str(g_fts.sqlite_path)) as conn:
+        fts_row = conn.execute("SELECT text FROM nodes_fts WHERE id = ?", (nd.id,)).fetchone()
+    assert fts_row is not None
+    fts_txt = str(fts_row[0])
+    for wanted in ("c:fts_compact", "Spectral radius gate", "Damped fixed point", "stability", "proj_fts"):
+        assert wanted in fts_txt
+    for excluded in ("UNINDEXED_META_NOISE", "UNINDEXED_RESULT_NOISE", "TAIL_QUOTE_EXCLUDED"):
+        assert excluded not in fts_txt
+    assert g_fts.search_fts("Spectral")
+
+    # 3. rebuild_sqlite() executes VACUUM and reclaims space after shrinking nodes.jsonl
+    g_vac = cg.ContextGraph(tmp_path / "g_vac")
+    with g_vac.batch():
+        for i in range(40):
+            g_vac.add_node(logical_id=f"bulk:{i}", payload={"kind": "observation", "meta": {"blob": "Z" * 4000}})
+    before_bytes = g_vac.sqlite_path.stat().st_size
+    kept_line = g_vac.nodes_path.read_text(encoding="utf-8").splitlines()[0]
+    g_vac.nodes_path.write_text(kept_line + "\n", encoding="utf-8")
+    g_vac.rebuild_sqlite()
+    after_bytes = g_vac.sqlite_path.stat().st_size
+    assert after_bytes < before_bytes, f"Expected VACUUM shrink: {before_bytes} -> {after_bytes}"
+    assert g_vac.verify_integrity()["ok"] is True
+
+
+def test_pr551_astra_p1_p2_fts_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # P1-1: verify_integrity() catches nodes_fts text tamper, missing, duplicate, and extra rows on BOTH rw and ?mode=ro
+    g = cg.ContextGraph(tmp_path / "g_p1_1")
+    nd = g.add_node(logical_id="c:orig", payload={"kind": "claim", "title": "Spectral gate", "project": "p1"})
+    g_ro = cg.ContextGraph(g.root, read_only=True)
+    assert g.verify_integrity()["ok"] is True and g_ro.verify_integrity()["ok"] is True
+
+    with sqlite3.connect(str(g.sqlite_path)) as conn:
+        conn.execute("UPDATE nodes_fts SET text = 'TAMPERED' WHERE id = ?", (nd.id,))
+        conn.commit()
+    assert any("SQLITE_FTS_TEXT_MISMATCH" in e for e in g.verify_integrity()["errors"])
+    assert any("SQLITE_FTS_TEXT_MISMATCH" in e for e in g_ro.verify_integrity()["errors"])
+    g.rebuild_sqlite()
+
+    with sqlite3.connect(str(g.sqlite_path)) as conn:
+        conn.execute("DELETE FROM nodes_fts WHERE id = ?", (nd.id,))
+        conn.commit()
+    assert any("SQLITE_FTS_MISSING" in e for e in g.verify_integrity()["errors"])
+    assert any("SQLITE_FTS_MISSING" in e for e in g_ro.verify_integrity()["errors"])
+    g.rebuild_sqlite()
+
+    with sqlite3.connect(str(g.sqlite_path)) as conn:
+        conn.execute("INSERT INTO nodes_fts(id, text) VALUES (?, 'dup')", (nd.id,))
+        conn.execute("INSERT INTO nodes_fts(id, text) VALUES ('ghost:extra', 'extra')")
+        conn.commit()
+    for grp in (g, g_ro):
+        errs = grp.verify_integrity()["errors"]
+        assert any("SQLITE_FTS_DUPLICATE" in e for e in errs)
+        assert any("SQLITE_FTS_EXTRA" in e for e in errs)
+    assert g.rebuild_sqlite()["vacuum_ok"] is True
+    assert g.verify_integrity()["ok"] is True
+
+    # P2-B: SET text = NULL on empty-search-text node MUST fail verify_integrity() on both RW and RO
+    g_null = cg.ContextGraph(tmp_path / "g_p2_b")
+    n_empty = g_null.add_node(logical_id="", payload={"meta": "only_meta"})
+    assert cg._search_text(n_empty) == ""
+    g_null_ro = cg.ContextGraph(g_null.root, read_only=True)
+    with sqlite3.connect(str(g_null.sqlite_path)) as conn:
+        conn.execute("UPDATE nodes_fts SET text = NULL WHERE id = ?", (n_empty.id,))
+        conn.commit()
+    assert any("SQLITE_FTS_TEXT_MISMATCH" in e for e in g_null.verify_integrity()["errors"])
+    assert any("SQLITE_FTS_TEXT_MISMATCH" in e for e in g_null_ro.verify_integrity()["errors"])
+    assert g_null.rebuild_sqlite()["vacuum_ok"] is True
+    assert g_null.verify_integrity()["ok"] is True
+
+    # P1-2: no raw_json LIKE fallback leak, monotonic FTS5 hits, and genuine _search_text-only fallback (P2-A)
+    g2 = cg.ContextGraph(tmp_path / "g_p1_2")
+    n_orig = g2.add_node(
+        logical_id="c:mono",
+        payload={
+            "kind": "claim",
+            "title": "Damped contraction",
+            "quote": ("Q" * 200) + "EXCLUDED_QUOTE_TAIL",
+            "meta": "EXCLUDED_META_TOKEN",
+            "results": "EXCLUDED_RESULT_TOKEN",
+        },
+    )
+    assert g2.search_fts("EXCLUDED_META_TOKEN") == []
+    assert g2.search_fts("EXCLUDED_RESULT_TOKEN") == []
+    assert g2.search_fts("EXCLUDED_QUOTE_TAIL") == []
+    assert [n.id for n in g2.search_fts("contraction")] == [n_orig.id]
+
+    # Adding a matching node never suppresses/mutates prior excluded-field behavior (strictly monotonic)
+    n_new = g2.add_node(logical_id="c:match_meta", payload={"kind": "claim", "title": "EXCLUDED_META_TOKEN note"})
+    assert [n.id for n in g2.search_fts("EXCLUDED_META_TOKEN")] == [n_new.id]
+    assert [n.id for n in g2.search_fts("contraction")] == [n_orig.id]
+
+    # P2-A: real read_only copy with nodes_fts dropped genuinely disables FTS5 (0 MATCH queries traced)
+    real_connect = sqlite3.connect
+    nofs_dir = tmp_path / "g_p1_2_nofs"
+    shutil.copytree(g2.root, nofs_dir)
+    with real_connect(str(nofs_dir / "graph.sqlite")) as conn:
+        conn.execute("DROP TABLE IF EXISTS nodes_fts")
+        conn.commit()
+    g2_nofs = cg.ContextGraph(nofs_dir, read_only=True)
+    traced_sql: list[str] = []
+
+    def _tracing_connect(*a, **kw):
+        c = real_connect(*a, **kw)
+        c.set_trace_callback(traced_sql.append)
+        return c
+
+    monkeypatch.setattr(sqlite3, "connect", _tracing_connect)
+    assert g2_nofs.search_fts("EXCLUDED_RESULT_TOKEN") == []
+    assert g2_nofs.search_fts("EXCLUDED_QUOTE_TAIL") == []
+    assert [n.id for n in g2_nofs.search_fts("contraction")] == [n_orig.id]
+    assert g2_nofs._has_fts5 is False
+    assert not any("MATCH" in s.upper() for s in traced_sql), traced_sql
+    monkeypatch.undo()
+
+    # P1-A: unsorted custom dict payloads (small and >600 chars) match sorted JSONL immediately & after rebuild
+    g_sort = cg.ContextGraph(tmp_path / "g_p1_a")
+    g_sort.add_node(logical_id="unsorted:s", payload={"z": "zuluword", "a": "appleword"})
+    g_sort.add_node(logical_id="unsorted:big", payload={"z": "Z" * 240, "m": "M" * 240, "a": "A" * 240, "b": "B" * 240})
+    assert g_sort.verify_integrity()["ok"] is True
+    assert g_sort.rebuild_sqlite()["vacuum_ok"] is True
+    assert g_sort.verify_integrity()["ok"] is True
+
+    # P1-C: quote-only payloads (no "kind") with 200 leading spaces/tabs/newlines never leak quote[200:] (FTS5 + fallback)
+    g_ws = cg.ContextGraph(tmp_path / "g_p1_c")
+    for idx, ch in enumerate((" ", "\t", "\n")):
+        n_ws = g_ws.add_node(logical_id=f"q:{idx}", payload={"quote": (ch * 200) + "leaktail"})
+        assert "leaktail" not in cg._search_text(n_ws)
+    assert g_ws.search_fts("leaktail") == []
+    ws_nofs_before = tmp_path / "g_p1_c_nofs_before"
+    shutil.copytree(g_ws.root, ws_nofs_before)
+    with real_connect(str(ws_nofs_before / "graph.sqlite")) as conn:
+        conn.execute("DROP TABLE IF EXISTS nodes_fts")
+        conn.commit()
+    g_ws_fb_b = cg.ContextGraph(ws_nofs_before, read_only=True)
+    assert g_ws_fb_b.search_fts("leaktail") == [] and g_ws_fb_b._has_fts5 is False
+    n_ws_hit = g_ws.add_node(logical_id="q:title", payload={"title": "leaktail title"})
+    assert [n.id for n in g_ws.search_fts("leaktail")] == [n_ws_hit.id]
+    ws_nofs_after = tmp_path / "g_p1_c_nofs_after"
+    shutil.copytree(g_ws.root, ws_nofs_after)
+    with real_connect(str(ws_nofs_after / "graph.sqlite")) as conn:
+        conn.execute("DROP TABLE IF EXISTS nodes_fts")
+        conn.commit()
+    g_ws_fb_a = cg.ContextGraph(ws_nofs_after, read_only=True)
+    assert [n.id for n in g_ws_fb_a.search_fts("leaktail")] == [n_ws_hit.id] and g_ws_fb_a._has_fts5 is False
+
+    # P1-B: rebuild_sqlite() repairs corrupt/missing shadow tables & wrong schema; transient CREATE error rolls back intact
+    for mode in ("corrupt_shadow", "bad_schema"):
+        g_cor = cg.ContextGraph(tmp_path / f"g_p1_b_{mode}")
+        nc = g_cor.add_node(logical_id="c:heal", payload={"kind": "claim", "title": "Spectral recovery"})
+        with real_connect(str(g_cor.sqlite_path)) as conn:
+            if mode == "corrupt_shadow":
+                conn.execute("DROP TABLE nodes_fts_content")
+            else:
+                conn.execute("DROP TABLE nodes_fts")
+                conn.execute("CREATE TABLE nodes_fts (id TEXT, text TEXT)")
+            conn.commit()
+        reb = g_cor.rebuild_sqlite()
+        assert reb["vacuum_ok"] is True
+        assert g_cor.verify_integrity()["ok"] is True
+        assert [n.id for n in g_cor.search_fts("recovery")] == [nc.id]
+
+    g_tr = cg.ContextGraph(tmp_path / "g_p1_b_transient")
+    nt = g_tr.add_node(logical_id="c:keep_fts", payload={"kind": "claim", "title": "Spectral recovery intact"})
+
+    class _CreateErrConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args, **kwargs):
+            if "CREATE VIRTUAL TABLE" in str(sql).upper() and "NODES_FTS" in str(sql).upper():
+                raise sqlite3.OperationalError("transient fts create failure")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: _CreateErrConn(real_connect(*a, **kw)))
+    with pytest.raises(sqlite3.OperationalError, match="transient fts create failure"):
+        g_tr.rebuild_sqlite()
+    monkeypatch.undo()
+    assert g_tr.verify_integrity()["ok"] is True
+    assert [n.id for n in g_tr.search_fts("recovery")] == [nt.id]
+
+    class _DbErrConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args, **kwargs):
+            if "MATCH" in str(sql).upper():
+                raise sqlite3.DatabaseError("simulated fts5 corruption")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: _DbErrConn(real_connect(*a, **kw)))
+    assert [n.id for n in g2.search_fts("contraction")] == [n_orig.id]
+    monkeypatch.undo()
+
+    # P2-1: _search_text() fallback p.items() excludes mechanical keys even when values are plain strings
+    nd_mech = cg.Node.from_dict({
+        "id": "nd:mech",
+        "seq": 1,
+        "logical_id": "m:1",
+        "payload": {
+            "meta": "MECH_META",
+            "results": "MECH_RESULTS",
+            "raw": "MECH_RAW",
+            "blob": "MECH_BLOB",
+            "blobs": "MECH_BLOBS",
+            "metrics": "MECH_METRICS",
+            "timings": "MECH_TIMINGS",
+            "observation": "KEEP_OBS_TOKEN",
+        },
+        "tags": [],
+        "attrs": {},
+        "recorded_at": "2027-01-01T00:00:00.000Z",
+        "hash": "0" * 64,
+    })
+    stxt = cg._search_text(nd_mech)
+    assert "KEEP_OBS_TOKEN" in stxt
+    for banned in ("MECH_META", "MECH_RESULTS", "MECH_RAW", "MECH_BLOB", "MECH_BLOBS", "MECH_METRICS", "MECH_TIMINGS"):
+        assert banned not in stxt
+
+    # P2-2: rebuild_sqlite() surfaces vacuum_ok / vacuum_warning instead of suppressing OperationalError
+    ok_res = g2.rebuild_sqlite()
+    assert ok_res["vacuum_ok"] is True and ok_res["vacuum_warning"] == ""
+
+    class _ProxyConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args, **kwargs):
+            if str(sql).strip().upper() == "VACUUM":
+                raise sqlite3.OperationalError("simulated vacuum fail")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: _ProxyConn(real_connect(*a, **kw)))
+    warn_res = g2.rebuild_sqlite()
+    assert warn_res["vacuum_ok"] is False
+    assert "simulated vacuum fail" in warn_res["vacuum_warning"]

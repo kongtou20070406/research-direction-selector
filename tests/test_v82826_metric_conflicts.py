@@ -22,7 +22,6 @@ for _sub in (
 import check_routes  # noqa: E402
 from rds.doc import audit_narrative as pnc  # noqa: E402
 from rds.doc import audit_plain as pc  # noqa: E402
-from rds.kernel import commands as rds_commands  # noqa: E402
 from rds.doc import review_rubrics as rrl  # noqa: E402
 import test_doc_hygiene as tdh  # noqa: E402
 import test_readme_contract as trc  # noqa: E402
@@ -250,52 +249,3 @@ def test_conflict4_abstract_2col_ranges_dash_safety_and_plain_check_non_overlap(
 
     bad_em = "\\section{Method}\nOur approach---fast---clean---bounded---stable---simple---improves convergence across tasks.\n"
     assert any(w.startswith("NARR-AI-SLOP-RHYTHM") for w in pnc.check_narrative_texts([("em.tex", bad_em)])["warnings"])
-
-
-def test_conflict5_slash_commands_whole_repo_scope_snapshot_lock_and_budgets() -> None:
-    assert rds_commands.validate_commands(ROOT) == []
-    cmd_paths = [ROOT / "commands" / f"{n}.md" for n in ("unslop", "abstract", "aicheck", "closeread")]
-    assert tdh.check_cli_invocations(ROOT, cmd_paths) == []
-
-    for cname, crlf_cap in (("unslop", 1_700), ("abstract", 1_700), ("closeread", 1_700), ("aicheck", 1_750)):
-        p = ROOT / "commands" / f"{cname}.md"
-        raw_b = p.read_bytes()
-        lf = raw_b.decode("utf-8").replace("\r\n", "\n")
-        crlf = lf.replace("\n", "\r\n")
-        assert len(lf.splitlines()) <= 28, cname
-        assert len(raw_b) <= crlf_cap and len(crlf.encode("utf-8")) <= crlf_cap, (cname, len(crlf.encode("utf-8")))
-        assert len(crlf.encode("utf-8")) <= 1_800, cname
-
-    # Whole-repo scope in /aicheck & /closeread
-    ac_txt = (ROOT / "commands" / "aicheck.md").read_text(encoding="utf-8")
-    cr_txt = (ROOT / "commands" / "closeread.md").read_text(encoding="utf-8")
-    assert "rds paper-audit <paper_dir>" in ac_txt and "entire paper repo" in ac_txt and "never single-file tunnel vision" in ac_txt
-    assert "rds paper-audit <paper_dir>" in cr_txt and "full-repo manifest" in cr_txt and "never single-file tunnel vision" in cr_txt
-
-    # Anti-regression snapshot bracketing in /unslop & /abstract
-    for cname in ("unslop", "abstract"):
-        txt = (ROOT / "commands" / f"{cname}.md").read_text(encoding="utf-8")
-        assert "rds paper-audit <paper_dir> --snapshot <tmp.json>" in txt, cname
-        assert "rds paper-audit <paper_dir> --diff-baseline <tmp.json>" in txt, cname
-
-    # LOC caps, routes, and zero private leaks across ALL 8 owned files
-    assert tdh.check_skill_total_loc_budget(ROOT) == []
-    assert check_routes.main(["--repo-only"]) == 0
-    owned = [
-        ROOT / "rds" / "doc" / "audit_narrative.py",
-        ROOT / "rds" / "doc" / "review_rubrics.py",
-        ROOT / "rds" / "doc" / "layout.py",
-        *cmd_paths,
-        Path(__file__).resolve(),
-    ]
-    for p in owned:
-        txt = p.read_text(encoding="utf-8")
-        assert not trc.LOCAL_PATH_RE.search(txt), f"{p.name} leaks local path"
-        low = txt.lower()
-        for tok in set(trc.TOKEN_RE.findall(low)) | set(re.findall(r"[a-z0-9]+", low)):
-            dig = trc._sha24(tok)
-            assert dig not in trc.FORBIDDEN_TOKEN_SHA24, f"{p.name} leaks private token sha24={dig}"
-        for run in trc.CJK_RUN_RE.findall(txt):
-            for i in range(len(run) - 1):
-                dig = trc._sha24(run[i : i + 2])
-                assert dig not in trc.FORBIDDEN_TOKEN_SHA24, f"{p.name} leaks private CJK token sha24={dig}"

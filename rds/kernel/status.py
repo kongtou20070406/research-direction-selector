@@ -24,7 +24,6 @@ import rds.kernel.state as _state
 import rds.kernel.workspace as _ws
 
 scan_freshness = _doctor.scan_freshness
-discover_shared_root_projects = _doctor.discover_shared_root_projects
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BRIEF_LIMITS: dict[str, int] = {"project": 32, "stage": 16, "state": 16, "next": 88, "blocker": 64}
@@ -510,23 +509,6 @@ def build_status_brief(st: dict) -> str:
     return wire
 
 
-def _load_hub_projection(root: Path, *, vault: Path | None = None, include_all: bool = False) -> dict | None:
-    eff_vault = vault
-    if eff_vault is None:
-        raw = _profile.profile_str("vault", "").strip()
-        eff_vault = Path(raw).expanduser() if raw else None
-    if eff_vault is None or not eff_vault.is_dir():
-        return None
-    mod = _try_import("extras.ops.hub.markdown")
-    if mod is None:
-        return None
-    try:
-        state = mod.load_hub_state(eff_vault)
-        return mod.summarize_hub_for_ai(state, project_root=root, include_all=include_all) if state else None
-    except Exception:
-        return None
-
-
 def _first_line(path: Path, limit: int = 160) -> str:
     if not path.is_file():
         return ""
@@ -541,112 +523,13 @@ def _read_json(path: Path | None, *, max_bytes: int = 2 * 1024 * 1024) -> dict |
     return _fs.read_json_safe(path, max_bytes=max_bytes, reject_links=True)
 
 
-def _is_regular_non_symlink(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-        return (not _fs.stat_is_reparse_or_link(st)) and stat.S_ISREG(st.st_mode)
-    except OSError:
-        return False
-
-
-def _scan_recent_run_states(root: Path, *, max_runs: int = 5, max_scan_entries: int = 200) -> dict:
-    limit, entry_cap = max(0, int(max_runs)), max(1, int(max_scan_entries))
-    runs_dir = root / "runs"
-    out: dict[str, list] = {"recent_runs": [], "advisories": [], "defects": []}
-    if limit == 0:
-        return out
-    try:
-        rst = os.lstat(runs_dir)
-        if _fs.stat_is_reparse_or_link(rst):
-            out["advisories"].append("SYMLINK_RUN_STATE: runs directory is a symlink/reparse point; skipped")
-            return out
-        if not stat.S_ISDIR(rst.st_mode):
-            return out
-    except OSError:
-        return out
-
-    heap: list[tuple[int, str, str, str]] = []
-    symlink_notes: list[str] = []
-    scanned, truncated = 0, False
-    try:
-        with os.scandir(runs_dir) as it:
-            for ent in it:
-                if scanned >= entry_cap:
-                    truncated = True
-                    break
-                scanned += 1
-                try:
-                    dst = os.lstat(ent.path)
-                    if ent.is_symlink() or _fs.stat_is_reparse_or_link(dst):
-                        if len(symlink_notes) < limit:
-                            symlink_notes.append(f"SYMLINK_RUN_STATE: runs/{ent.name} is a symlink/reparse point; skipped")
-                        continue
-                    if not stat.S_ISDIR(dst.st_mode):
-                        continue
-                    spath = Path(ent.path) / "run_state.json"
-                    try:
-                        fst = os.lstat(spath)
-                    except FileNotFoundError:
-                        continue
-                    except OSError:
-                        item = (dst.st_mtime_ns, ent.name, ent.path, "unreadable")
-                        if len(heap) < limit:
-                            heapq.heappush(heap, item)
-                        elif item[:2] > heap[0][:2]:
-                            heapq.heapreplace(heap, item)
-                        continue
-                    if _fs.stat_is_reparse_or_link(fst):
-                        if len(symlink_notes) < limit:
-                            symlink_notes.append(f"SYMLINK_RUN_STATE: runs/{ent.name}/run_state.json is a symlink/reparse point; skipped")
-                        continue
-                    kind = "non_regular" if not stat.S_ISREG(fst.st_mode) else ("oversized" if fst.st_size > 256 * 1024 else "ok")
-                    item = (fst.st_mtime_ns, ent.name, ent.path, kind)
-                    if len(heap) < limit:
-                        heapq.heappush(heap, item)
-                    elif item[:2] > heap[0][:2]:
-                        heapq.heapreplace(heap, item)
-                except OSError:
-                    continue
-    except OSError:
-        return out
-
-    if truncated:
-        out["advisories"].append(f"RUN_SCAN_TRUNCATED: runs/ exceeds {entry_cap} entries; scanned first {entry_cap} entries")
-    out["advisories"].extend(symlink_notes)
-    for _, name, rpath_s, kind in sorted(heap, key=lambda x: (x[0], x[1]), reverse=True):
-        rdir = Path(rpath_s)
-        if kind != "ok":
-            out["defects"].append(f"UNVERIFIABLE_RUN_STATE: {name} has {kind} run_state.json")
-            continue
-        data = _read_json(rdir / "run_state.json", max_bytes=256 * 1024)
-        if data is None:
-            out["defects"].append(f"UNVERIFIABLE_RUN_STATE: {name} has corrupt or unreadable run_state.json")
-            continue
-        run_id = str(data.get("run_id") or rdir.name).strip() or rdir.name
-        state = str(data.get("state") or "").strip().upper()
-        if state not in ("SEALED", "ACTIVE", "TERMINAL"):
-            out["defects"].append(f"UNVERIFIABLE_RUN_STATE: {run_id} has invalid state {state!r}")
-            continue
-        term = str(data.get("terminal_status") or "").strip().lower()
-        if state == "TERMINAL" and not term:
-            term = str((_read_json(rdir / "run_meta.json", max_bytes=256 * 1024) or {}).get("terminal_status") or "").strip().lower()
-        has_cal = _is_regular_non_symlink(rdir / "calibration.json")
-        out["recent_runs"].append({"run_id": run_id, "state": state, "terminal_status": term, "calibrated": has_cal})
-        if state == "TERMINAL" and term == "succeeded" and not has_cal:
-            out["advisories"].append(f"UNCALIBRATED_RUN: {run_id} reached TERMINAL without calibration.json; run rds program calibrate --run-spec runs/{rdir.name}")
-        elif state == "TERMINAL" and term == "abandoned":
-            out["advisories"].append(f"ABANDONED_RUN: {run_id} abandoned after lease/process loss; inspect or start a new run dir")
-        elif state == "TERMINAL" and term == "tampered":
-            out["defects"].append(f"TAMPERED_RUN: {run_id} failed post-run eval_files integrity verification")
-    return out
-
-
 def _quote_cmd_path(path: Path | str) -> str:
     s = str(path)
     return '"' + s.replace('"', '\\"') + '"' if _SHELL_UNSAFE_RE.search(s) else s
 
 
 def collect_status(target: Path | None = None, *, vault: Path | None = None, include_all: bool = False) -> dict:
+    del include_all
     ws = _ws.discover_workspace(target)
     root = Path(ws["project_root"])
     pdir = Path(ws["paper_dir"]) if ws.get("paper_dir") else None
@@ -655,9 +538,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
     goal = _first_line(goal_path)
     beliefs = _first_line(root / "BELIEFS.md") or _first_line(root / "NOTEBOOK.md") or _first_line(root / "STATUS.md")
     results = _read_json(root / "RESULTS.json")
-    pitch = _read_json(Path(ws["latest_pitch"])) if ws.get("latest_pitch") else None
     panel = _read_json(Path(ws["latest_panel"])) if ws.get("latest_panel") else None
-    advisor = _read_json(Path(ws["latest_advisor"])) if ws.get("latest_advisor") else None
 
     state_glossary = ""
     if (root / ".rds" / "state.json").is_file():
@@ -703,41 +584,21 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             except Exception:
                 pass
 
-    run_scan = _scan_recent_run_states(root, max_runs=5)
-    for d in run_scan["defects"]:
-        if d not in defects:
-            defects.append(d)
-    for adv in run_scan["advisories"]:
-        if adv not in advisories:
-            advisories.append(adv)
-
     ledger_path = root / "ledger" / "experiments.jsonl"
     if ledger_path.is_file():
         sym = _try_import("rds.solve.symbolic")
         lrows, ledger_trunc = _doctor.read_jsonl_tail(ledger_path)
         if ledger_trunc:
-            advisories.append("LEDGER_SCAN_TRUNCATED: ledger/experiments.jsonl exceeded 2 MiB / 2,000-line bound; stall check scanned newest tail only")
+            advisories.append("LEDGER_SCAN_TRUNCATED: ledger/experiments.jsonl exceeded 2 MiB / 2,000-line bound")
         if sym is not None and hasattr(sym, "check_stall_history"):
             stall_info = sym.check_stall_history(lrows)
             if stall_info.get("flagged"):
                 defects.append(f"Tuning stall detected on `{stall_info['family']}` (span={stall_info['span']}, runs={stall_info['run']})")
             if stall_info.get("boomerang"):
-                advisories.append(
-                    f"ASYMMETRIC_PATIENCE_CHECK: `{stall_info['family']}` shows limited change on comparable evals "
-                    f"after a 1-shot `{stall_info['challenger']}` attempt; verify valid falsification vs engineering blocker."
-                )
+                advisories.append(f"ASYMMETRIC_PATIENCE_CHECK: `{stall_info['family']}` flat after 1-shot `{stall_info['challenger']}`.")
 
     if goal_path.is_file() and _doctor.find_goal_gate_lines(goal_path.read_text(encoding="utf-8-sig", errors="replace")):
         advisories.append("GOAL.md mixes process gates with scientific north star; keep gates in RDS interlocks/calibrators")
-
-    if panel:
-        _tri = panel.get("triage") if isinstance(panel.get("triage"), dict) else {}
-        _pacc = _tri.get("patch_accumulation") if isinstance(_tri.get("patch_accumulation"), dict) else {}
-        if _pacc.get("triggered") or _tri.get("advisor_recommended"):
-            p_mt = Path(ws["latest_panel"]).stat().st_mtime_ns if ws.get("latest_panel") and Path(ws["latest_panel"]).is_file() else 0
-            a_mt = Path(ws["latest_advisor"]).stat().st_mtime_ns if ws.get("latest_advisor") and Path(ws["latest_advisor"]).is_file() else 0
-            if a_mt < p_mt:
-                advisories.append(f"ADVISOR_RECOMMENDED: patch accumulation detected; run `rds review {_quote_cmd_path(pdir or root)} --mode advisor --compact`")
 
     paper_next_hint, decisions_count, abstract_status = "", 0, None
     root_open_qs, session_pins_info, brk_msg = collect_pins_and_breaker_status(root)
@@ -776,11 +637,7 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
                 g_obj.get("scope") != "copyedit" and g_obj.get("basis_sha16") != b_obj.get("basis_sha16")
             ):
                 requires_human = True
-                advisories.insert(
-                    0,
-                    "AWAITING_HUMAN_GRANT: show <=22L Chinese Card for Thesis/Foil sign-off; "
-                    "autonomously compress proofs & stage .rds/candidates/wave1/ (do not idle)",
-                )
+                advisories.insert(0, "AWAITING_HUMAN_GRANT: show <=22L Chinese Card for Thesis/Foil sign-off")
 
     q_pdir, q_root, q_target, q_goal, q_prog = (
         _quote_cmd_path(pdir) if pdir else "", _quote_cmd_path(root),
@@ -794,8 +651,6 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         next_cmd = f"rds program split {q_prog}" + (f" --id {leaves[0]}" if leaves else "") + " --out-dir scratch/split"
     elif pdir and requires_human:
         next_cmd = f"rds paper curate {q_pdir}"
-    elif pdir and not pitch:
-        next_cmd = f"rds pitch {q_pdir}"
     elif panel:
         triage = panel.get("triage") if isinstance(panel.get("triage"), dict) else {}
         ev_cnt = int((triage.get("counts") or {}).get("fatal_or_major_evidence", 0))
@@ -803,8 +658,6 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
             defects.append(f"Gate 2 open: {ev_cnt} fatal/major [EVIDENCE] blocker(s)")
             requires_human = True
             next_cmd = f"rds program split {q_prog} --out-dir scratch/split" if prog_path.is_file() else f'rds ask --repo {q_root} "falsify evidence blocker"'
-        elif ws.get("polish_snapshot"):
-            next_cmd = f"rds polish-check {q_target} --compare --json"
         else:
             next_cmd = f"rds gate {q_target} --milestone --no-sorry"
     elif pdir:
@@ -818,16 +671,9 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
     elif goal_path.is_file() and not prog_path.is_file():
         next_cmd = f"rds program split {q_goal} --out-dir scratch/split"
     else:
-        next_cmd = "rds formal --mode solve"
-
-    hub_proj = _load_hub_projection(root, vault=vault, include_all=include_all)
-    cur_proj = (hub_proj or {}).get("current_project") if isinstance(hub_proj, dict) else None
-    is_tool_repo = (isinstance(cur_proj, dict) and (cur_proj.get("role") == "tool" or cur_proj.get("mode") == "tool")) or (
-        (root / "CHARTER.md").is_file() and (root / "scripts" / "check_routes.py").is_file()
-    )
-    if is_tool_repo and next_cmd == "rds formal --mode solve":
         next_cmd = "rds doctor --env --no-tasks"
 
+    is_tool_repo = (root / "CHARTER.md").is_file() and (root / "scripts" / "check_routes.py").is_file()
     z01_pivot = None
     z01 = _try_import("rds.solve.zero_to_one")
     if z01 is not None and hasattr(z01, "inject_status_pivot_if_stalled"):
@@ -842,51 +688,45 @@ def collect_status(target: Path | None = None, *, vault: Path | None = None, inc
         advisories.insert(0, f"STALE_LEDGER: {fresh['summary_line']}")
         if fresh.get("ref_lag_hours", 0.0) >= 12.0 and len(fresh.get("newer_artifacts") or []) >= 2:
             defects.append(f"Stale top-level ledger: {fresh['summary_line']}")
-    if fresh.get("hub_stale"):
-        advisories.append("STALE_HUB: Vault hub_state.json lags newest project evidence; refresh via `rds hub`")
 
-    fr_info, tl_events = {}, []
+    fr_info: dict = {}
     fr_mod = _try_import("rds.memory.frontier")
-    if fr_mod is not None and hasattr(fr_mod, "build_timeline"):
+    if fr_mod is not None and hasattr(fr_mod, "frontier_freshness"):
         try:
-            tl = fr_mod.build_timeline(root, profile=fresh_prof, hours=72, limit=8)
-            fr_info = tl.get("frontier_freshness") or {}
-            tl_events = tl.get("events") or []
+            fr_info = fr_mod.frontier_freshness(root, profile=fresh_prof) or {}
         except Exception:
             pass
     if fr_info.get("stale"):
-        advisories.append(
-            f"STALE_FRONTIER: external frontier log is {fr_info['age_days']}d old (>{fr_info['stale_days']}d); run `rds frontier scan --days 90 --query \"...\"`"
-        )
+        advisories.append(f"STALE_FRONTIER: external frontier log is {fr_info['age_days']}d old (>{fr_info['stale_days']}d)")
     _profile.auto_upgrade_profile_if_safe()
     upg = _profile.check_upgrade_reinit()
     if upg.get("requires_human") and not _profile._is_on_dev_branch():
-        advisories.insert(0, f"RDS upgrade ({upg['reason']}): guide researcher through delta re-init (`{upg['apply_cmd']}`)")
+        advisories.insert(0, f"RDS upgrade ({upg['reason']}): `{upg['apply_cmd']}`")
 
     return {
         "project_root": str(root),
         "paper_dir": str(pdir) if pdir else None,
         "surface": {
             "goal": goal, "beliefs": beliefs, "has_results_json": results is not None,
-            "polish_active": bool(ws.get("polish_snapshot")), "paper_next": paper_next_hint,
+            "polish_active": False, "paper_next": paper_next_hint,
             "decisions_logged": decisions_count, "abstract": abstract_status,
             "session_pins": session_pins_info, "state_glossary": state_glossary,
         },
         "program": prog_summary,
-        "recent_runs": run_scan["recent_runs"],
+        "recent_runs": [],
         "stall": stall_info if stall_info.get("flagged") else None,
         "zero_to_one_pivot": z01_pivot,
         "cold_read": None,
         "gates": {
-            "pitch_ready": bool((pitch or {}).get("pitch", {}).get("ready_to_draft")) if pitch else None,
+            "pitch_ready": None,
             "review_score_6": (panel or {}).get("consensus_score_6"),
             "review_gate": ((panel or {}).get("triage") or {}).get("recommended_gate") if panel else None,
-            "advisor_verdict": (advisor or {}).get("consensus_verdict") if advisor else None,
+            "advisor_verdict": None,
         },
         "freshness": fresh,
         "frontier": fr_info,
-        "timeline": tl_events,
-        "hub": hub_proj,
+        "timeline": [],
+        "hub": None,
         "domains": _state.DEFAULT_REGISTRAR.collect_domain_statuses(root),
         "upgrade_reinit": upg if (upg.get("requires_human") and not _profile._is_on_dev_branch()) else None,
         "top_defects": defects[:5],
@@ -917,7 +757,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(hdr)
         return 0
-
     st = collect_status(args.target, vault=args.vault, include_all=args.all)
     if args.ai or args.json:
         if args.brief and not args.verbose:
@@ -941,18 +780,7 @@ def main(argv: list[str] | None = None) -> int:
     if st["program"]:
         c = st["program"]["counts"]
         print(f"Program : confirmed={c['confirmed']} unproven={c['unproven']} falsified={c['falsified']} ood={c['out_of_domain']} ready={st['program']['ready_leaves']}")
-    print(f"Gates   : pitch={st['gates']['pitch_ready']} | review={st['gates']['review_score_6']} ({st['gates']['review_gate']})")
-    if st.get("hub"):
-        h = st["hub"]
-        cmp = h.get("compute") or {}
-        print(
-            f"Hub     : synced {h.get('generated_at')} | projects={h.get('active_projects')} "
-            f"| Colab={cmp.get('colab_cu')} CU (run={cmp.get('running_total')}/q={cmp.get('queued_total')}) "
-            f"| alerts={len(h.get('quota_alerts') or [])}"
-        )
-        if args.all and h.get("all_projects"):
-            for pr in h["all_projects"]:
-                print(f"  - {pr['name']} ({pr['mode']}): {pr['focus'] or pr['paper_gate'] or '—'}")
+    print(f"Gates   : review={st['gates']['review_score_6']} ({st['gates']['review_gate']})")
     if st.get("freshness", {}).get("stale"):
         print(f"Fresh   : STALE — {st['freshness']['summary_line']}")
     if st["top_defects"]:

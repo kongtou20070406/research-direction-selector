@@ -52,14 +52,14 @@ def test_install_global_cli_shim_windows_and_posix(tmp_path: Path, monkeypatch: 
     else:
         proc = subprocess.run([str(shim_p), "--help"], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"shim failed: rc={proc.returncode} stderr={proc.stderr!r}"
-    assert "Core 6 Verbs" in proc.stdout
+    assert "Core Workhorses" in proc.stdout
 
 
 def test_rds_ops_grouped_routing_and_negative(capsys: pytest.CaptureFixture[str]) -> None:
     """`rds ops` routes grouped infra/ops subcommands cleanly and rejects unknown ones with exit 2."""
     assert rds_cli.main(["ops", "--help"]) == 0
     out_h = capsys.readouterr().out
-    assert "install-cli" in out_h and "resources" in out_h and "doctor" in out_h
+    assert "install-cli" in out_h and "quota" in out_h and "doctor" in out_h
 
     assert rds_cli.main(["ops", "check", "--repo-only"]) == 0
     capsys.readouterr()
@@ -88,7 +88,6 @@ def test_v8210_core_slimming_and_layer_placement() -> None:
     budgets = {
         "scripts/rds_cli.py": 650,
         "rds/kernel/profile.py": 780,
-        "extras/ops/research_hub.py": 880,
         "extras/ops/colab_hub.py": 900,
     }
     for rel, cap in budgets.items():

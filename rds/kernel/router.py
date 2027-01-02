@@ -119,22 +119,7 @@ def _nb_files_sig(root: Path) -> str:
 
 def _project_files_sig(root: Path) -> str:
     skip_prose = {"BELIEFS.md", "NOTEBOOK.md", ".rds/timeline_digest_last.json"} if _local_graph_dir(root) is not None else set()
-    stamps = [t for rel in _WATCH_REL_FILES if rel not in skip_prose and (t := _stat_tag(rel, root / rel))]
-    cards_dir = root / "cards"
-    try:
-        if cards_dir.is_dir():
-            stamps.append(f"cards:{cards_dir.stat().st_mtime_ns}")
-            c_items = []
-            with os.scandir(cards_dir) as it:
-                for ent in it:
-                    if ent.is_file(follow_symlinks=False):
-                        est = ent.stat(follow_symlinks=False)
-                        c_items.append((ent.name, est.st_mtime_ns, est.st_size))
-            for nm, mt, sz in sorted(c_items, key=lambda x: x[0].lower()):
-                stamps.append(f"card:{nm}:{mt}:{sz}")
-    except OSError:
-        pass
-    return "|".join(stamps)
+    return "|".join(t for rel in _WATCH_REL_FILES if rel not in skip_prose and (t := _stat_tag(rel, root / rel)))
 
 
 def _watch_files_sig(root: Path, profile_path: Path | None = None) -> str:
@@ -439,29 +424,6 @@ def _finalize_cache(cfile: Path | None, prev_cache: dict, new_cache: dict, *, se
         _save_router_cache(cfile, new_cache)
 
 
-def _load_workflow_updates(*, repo_root: Path = REPO_ROOT, extra_files: list[Path] | None = None, include_repo: bool = True) -> list[dict]:
-    files = ([repo_root / "workflow_updates.jsonl"] if include_repo and (repo_root / "workflow_updates.jsonl").is_file() else [])
-    files.extend(f for f in (extra_files or []) if f.is_file() and f not in files)
-    entries, seen_ids = [], set()
-    for f in files:
-        try:
-            lines = f.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-        except OSError:
-            continue
-        for ln in lines:
-            if not (s := ln.strip()):
-                continue
-            try:
-                obj = json.loads(s)
-            except ValueError:
-                continue
-            if isinstance(obj, dict) and (uid := str(obj.get("id") or "").strip()) and (summary := str(obj.get("summary") or "").strip()) and uid not in seen_ids:
-                seen_ids.add(uid)
-                entries.append({"id": uid, "date": str(obj.get("date") or "").strip(), "summary": summary})
-    entries.sort(key=lambda u: (u["date"], u["id"]))
-    return entries
-
-
 def _format_matched_skills(matches: list[dict], prof: dict, sr_last: dict[str, int], *, session_id: str, turn_idx: int) -> str:
     turn_idx = _cooldown_turns(turn_idx)
     lines = [str(prof.get("skill_header") or "[Matched Skills]")]
@@ -481,39 +443,6 @@ def _format_matched_skills(matches: list[dict], prof: dict, sr_last: dict[str, i
             lines.append(f"  -> {m['then']}")
         lines.extend(f"  -> {sr['then']}" for sr in active_srs if sr.get("then"))
     return "\n".join(lines)
-
-
-def _append_updates_and_upgrade(
-    parts: list[str], prof: dict, *, profile_path: Path | None,
-    session_id: str, updates_files: list[Path] | None, prev_cache: dict, new_cache: dict,
-) -> None:
-    default_prof = _profile.resolve_profile_path()
-    using_live = (profile_path is None) or (default_prof is not None and profile_path.expanduser().resolve() == default_prof.resolve())
-    on_dev = using_live and (updates_files is None) and _profile._is_on_dev_branch()
-    if session_id and not on_dev:
-        extra_u = updates_files if updates_files is not None else (_profile.workflow_updates_files() if using_live else [])
-        all_updates = _load_workflow_updates(extra_files=extra_u, include_repo=(updates_files is None))
-        all_ids = [u["id"] for u in all_updates]
-        if all_ids:
-            if (not prev_cache) or ("seen_updates" not in prev_cache and not prev_cache.get("turn_idx")):
-                new_cache["seen_updates"] = all_ids
-            else:
-                prev_seen = prev_cache.get("seen_updates")
-                unseen = [u for u in all_updates if u["id"] not in set(prev_seen)] if isinstance(prev_seen, list) else all_updates[-1:]
-                if unseen:
-                    uhdr = str(prof.get("workflow_update_header") or "[Workflow Update]")
-                    parts.append("\n".join([uhdr] + [f"- {u['id']}: {u['summary']}" for u in unseen[-2:]]))
-                new_cache["seen_updates"] = all_ids
-    if not on_dev and any(k in prof for k in ("rds_version", "local_resource_guard", "storage_guard", "vault")):
-        upg = _profile.check_upgrade_reinit(prof)
-        if upg.get("auto_upgradeable"):
-            _profile.auto_upgrade_profile_if_safe(profile_path, allow_dev_branch=bool(profile_path))
-        elif upg.get("requires_human"):
-            upg_sig = f"{upg['profile_version']}->{upg['installed_version']}:{','.join(upg.get('missing_keys') or [])}"
-            if (not session_id) or (prev_cache.get("upgrade_sig") != upg_sig):
-                miss = f" (missing: {', '.join(upg['missing_keys'])})" if upg.get("missing_keys") else ""
-                parts.append(f"[RDS Upgrade] {upg['reason']}{miss}. Proactively guide the researcher through confirming new defaults and run `{upg['apply_cmd']}`.")
-                new_cache["upgrade_sig"] = upg_sig
 
 
 def _maybe_build_state_delta(root: Path, prev_cache: dict, new_cache: dict, *, session_id: str) -> str:
@@ -649,51 +578,25 @@ def _build_hook_parts(
     transcript_changed = cur_tsig != str(prev_cache.get("transcript_sig") or "")
     same_prompt = bool(prompt_eq and not transcript_changed and not explicit_turn_changed and not inv_reset_new_turn)
     is_fast_confirm = bool(prompt_norm and (_CONFIRM_RE.fullmatch(prompt_norm) or _COMPACT_RE.match(prompt_norm)))
-
-    matched_cmd: tuple[dict[str, object], str] | None = None
-    if prompt_norm.startswith("/") and not is_fast_confirm:
-        import rds.kernel.commands as _rc
-        matched_cmd = _rc.match_leading_command(prompt_norm, commands_dir=commands_dir)
-    last_cmd = prev_cache.get("last_cmd_inj") if isinstance(prev_cache.get("last_cmd_inj"), dict) else {}
-    cmd_prompt_eq = bool(session_id and prompt_sig and last_cmd.get("prompt_sig") == prompt_sig)
-    if matched_cmd is None or inv_reset_new_turn or explicit_turn_changed:
-        cmd_same_turn = False
-    elif turn_id:
-        cmd_same_turn = bool(cmd_prompt_eq and str(last_cmd.get("turn_id") or "") == turn_id)
-    else:
-        cmd_same_turn = bool(cmd_prompt_eq and bool(cur_tsig) and str(last_cmd.get("transcript_sig") or "") == cur_tsig)
-
     pre_watch = _watch_files_sig(fast_root, profile_path)
-    if updates_files is None and (is_fast_confirm or same_prompt or cmd_same_turn):
+    if updates_files is None and (is_fast_confirm or same_prompt):
         has_watch_base = "watch_sig" in prev_cache
         watch_changed = has_watch_base and (prev_cache.get("watch_sig") != pre_watch)
         prof_fast = _load_profile_fast(profile_path)
-        unseen_frontier = False if matched_cmd is not None else _has_fresh_unseen_frontier(fast_root, prof_fast, prev_cache, prompt_norm, is_confirm=is_fast_confirm)
+        unseen_frontier = _has_fresh_unseen_frontier(fast_root, prof_fast, prev_cache, prompt_norm, is_confirm=is_fast_confirm)
         can_fast_confirm = is_fast_confirm and (not unseen_frontier) and ((not session_id) or (has_watch_base and not watch_changed))
-        unchanged_same = False
-        if has_watch_base and (not watch_changed) and (not unseen_frontier):
-            if matched_cmd is not None:
-                unchanged_same = cmd_same_turn
-            elif same_prompt:
-                unchanged_same = (
-                    True
-                    if is_fast_confirm
-                    else (
-                        ("populated_manuscript" in prev_cache)
-                        and (bool(prev_cache.get("populated_manuscript")) == _state_predicate_matches("populated_manuscript", cwd))
-                    )
-                )
+        unchanged_same = (
+            has_watch_base and (not watch_changed) and (not unseen_frontier) and same_prompt
+            and (is_fast_confirm or (("populated_manuscript" in prev_cache) and (bool(prev_cache.get("populated_manuscript")) == _state_predicate_matches("populated_manuscript", cwd))))
+        )
         if can_fast_confirm or unchanged_same:
             wm = _apply_watermark(
-                prof_fast, prompt_norm, session_id=session_id, same_prompt=(cmd_same_turn if matched_cmd is not None else same_prompt),
+                prof_fast, prompt_norm, session_id=session_id, same_prompt=same_prompt,
                 prev_cache=prev_cache, new_cache=new_cache, transcript_path=transcript_path,
             )
             if session_id:
-                if not cmd_same_turn:
-                    new_cache["turn_idx"] = _cooldown_turns(prev_cache.get("turn_idx")) + 1
+                new_cache["turn_idx"] = _cooldown_turns(prev_cache.get("turn_idx")) + 1
                 new_cache["prompt_sig"] = prompt_sig
-                if matched_cmd is None and prompt_norm:
-                    new_cache.pop("last_cmd_inj", None)
             _finalize_cache(cfile, prev_cache, new_cache, session_id=session_id, turn_id=turn_id, cur_tsig=cur_tsig)
             return "", wm
 
@@ -711,26 +614,13 @@ def _build_hook_parts(
         parts.append(delta)
     if (drift := _maybe_check_resume_handoff(fast_root, prompt_norm)):
         parts.append(drift)
-    _append_updates_and_upgrade(parts, prof, profile_path=profile_path, session_id=session_id, updates_files=updates_files, prev_cache=prev_cache, new_cache=new_cache)
 
-    prev_turn_idx = _cooldown_turns(prev_cache.get("turn_idx"))
-    turn_idx = prev_turn_idx if cmd_same_turn else (prev_turn_idx + 1)
+    turn_idx = _cooldown_turns(prev_cache.get("turn_idx")) + 1
     new_cache["turn_idx"] = turn_idx
     sr_last: dict[str, int] = dict(prev_cache.get("subroute_last_turn") or {}) if isinstance(prev_cache.get("subroute_last_turn"), dict) else {}
     cur_pop_ms = _state_predicate_matches("populated_manuscript", cwd) if session_id else False
     pop_ms_changed = ("populated_manuscript" in prev_cache) and (bool(prev_cache.get("populated_manuscript")) != cur_pop_ms)
-
-    if matched_cmd is not None:
-        import rds.kernel.commands as _rc
-        if not cmd_same_turn:
-            parts.append(_rc.format_command_block(matched_cmd[0], matched_cmd[1]))
-            if session_id:
-                new_cache["last_cmd_inj"] = {"prompt_sig": prompt_sig, "turn_id": turn_id, "transcript_sig": cur_tsig}
-        matches = []
-    else:
-        matches = [] if (same_prompt and not pop_ms_changed) else match_skills(prompt, cwd=cwd, cooldown_state=(sr_last if session_id else None), turn_idx=turn_idx)
-        if session_id and prompt_norm:
-            new_cache.pop("last_cmd_inj", None)
+    matches = [] if (same_prompt and not pop_ms_changed) else match_skills(prompt, cwd=cwd, cooldown_state=(sr_last if session_id else None), turn_idx=turn_idx)
     new_cache["prompt_sig"] = prompt_sig
     if matches:
         parts.append(_format_matched_skills(matches, prof, sr_last, session_id=session_id, turn_idx=turn_idx))
@@ -738,7 +628,7 @@ def _build_hook_parts(
         new_cache["subroute_last_turn"] = sr_last
 
     fa_cfg = prof.get("frontier_alignment") if isinstance(prof.get("frontier_alignment"), dict) else {}
-    if matched_cmd is None and bool(fa_cfg.get("enabled", False)):
+    if bool(fa_cfg.get("enabled", False)):
         align_block, align_updates = _invoke_frontier_hook(prompt, cwd=cwd, prof=prof, new_cache=new_cache, same_prompt=same_prompt)
         if align_block:
             parts.append(align_block)
@@ -746,7 +636,7 @@ def _build_hook_parts(
             new_cache.update(align_updates)
 
     user_md = _apply_watermark(
-        prof, prompt_norm, session_id=session_id, same_prompt=(cmd_same_turn if matched_cmd is not None else same_prompt),
+        prof, prompt_norm, session_id=session_id, same_prompt=same_prompt,
         prev_cache=prev_cache, new_cache=new_cache, transcript_path=transcript_path,
     )
     if session_id:
@@ -947,11 +837,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.client == "test":
         prompt = args.prompt or " ".join(args.words)
-        if prompt.lstrip().startswith("/"):
-            import rds.kernel.commands as _rc
-            if (hit := _rc.match_leading_command(prompt)) is not None:
-                print(f"- slash-command: /{hit[0]['name']}")
-                return 0
         matches = match_skills(prompt, cwd=args.cwd)
         print("\n".join(f"- {m['skill']}: {', '.join(m['matched'])}" for m in matches) or "(no skill matched)")
         return 0

@@ -34,14 +34,9 @@ from extras.ops.colab import cli as colab_hub_board  # noqa: E402
 from extras.ops.colab import state as colab_hub_guards  # noqa: E402
 import colab_runtime  # noqa: E402
 import data_shortcut_probe  # noqa: E402
-import formal_check  # noqa: E402
 from rds.compute import hardware as ops_common  # noqa: E402
 from rds.doc import audit_plain as plain_check  # noqa: E402
 import program  # noqa: E402
-import research_hub  # noqa: E402
-from extras.ops.hub import markdown as research_hub_md  # noqa: E402
-from extras.ops.hub import collector as research_hub_view  # noqa: E402
-from rds.solve import run_fsm as run_fsm  # noqa: E402
 from rds.solve import symbolic as symbolic_checks  # noqa: E402
 import torch_guard  # noqa: E402
 
@@ -256,233 +251,14 @@ def test_p0_alloc_rate_limited_commits_prune_without_nested_tx_crash(
 # ---------------------------------------------------------------------------
 
 
-def test_p0_p1_formal_check_triton_lint_verify_ptx_and_auto_backend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    kernel_py = tmp_path / "kern.py"
-    kernel_py.write_text("import torch\ndef make_m(): return torch.nn.Linear(4, 4)\n", encoding="utf-8")
-    ptx_file = tmp_path / "k.ptx"
-    ptx_file.write_text(".version 8.0\n", encoding="utf-8")
-
-    calls: list[str] = []
-    seen_cuda_env: list[str | None] = []
-
-    class _FakePL:
-        def parse_device_spec(self, hw: str):
-            return SimpleNamespace(name=hw), {}
-
-        def analyze(self, model, shape, gpu, **kwargs):
-            return {"T_crit_us": 1000.0, "T_eager_us": 1200.0, "host_sync_ops": 0}
-
-        def lint_triton_kernel(self, target: str):
-            calls.append(target)
-            return {"ok": False, "findings": [{"severity": "error", "msg": "uncoalesced load"}]}
-
-        def verify_ptx_kernel(self, target: str):
-            return {"status": "fail"}
-
-        def verify_triton_kernel(self, target: str):
-            return {"status": "parse_error"}
-
-        def benchmark_pair(self, base, cand, shape, **kwargs):
-            seen_cuda_env.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
-            return {"ok": True, "verdict": "pass", "parity_passed": True, "gate_passed": True}
-
-    monkeypatch.setattr(formal_check, "_import_proofline", lambda root=None: _FakePL())
-
-    # P0 negative 1: nonexistent triton-lint file fails even non-strict
-    r_miss = formal_check.run_formal_gate(triton_lint=tmp_path / "missing_kern.py", strict=False)
-    assert r_miss["ok"] is False and r_miss["layers"]["proofline"]["triton_lint"]["ok"] is False
-
-    # P0 negative 2: real file invokes lint_triton_kernel and fails on lint errors
-    r_bad_lint = formal_check.run_formal_gate(triton_lint=kernel_py, strict=False)
-    assert r_bad_lint["ok"] is False and calls == [str(kernel_py)]
-    assert len(r_bad_lint["layers"]["proofline"]["triton_lint"]["findings"]) == 1
-
-    # P0 positive: clean lint passes
-    _FakePL.lint_triton_kernel = lambda self, target: {"ok": True, "findings": []}
-    r_ok_lint = formal_check.run_formal_gate(triton_lint=kernel_py, strict=True)
-    assert r_ok_lint["ok"] is True and r_ok_lint["layers"]["proofline"]["triton_lint"]["checked"] is True
-
-    # P1: verify_ptx fail / parse_error MUST fail even when strict=False
-    r_ptx_fail = formal_check.run_formal_gate(verify_ptx=str(ptx_file), strict=False)
-    assert r_ptx_fail["ok"] is False
-    r_triton_parse = formal_check.run_formal_gate(verify_ptx=f"{kernel_py}:make_m", strict=False)
-    assert r_triton_parse["ok"] is False
-
-    # P1: inconclusive remains strict-only
-    _FakePL.verify_ptx_kernel = lambda self, target: {"status": "inconclusive"}
-    assert formal_check.run_formal_gate(verify_ptx=str(ptx_file), strict=False)["ok"] is True
-    assert formal_check.run_formal_gate(verify_ptx=str(ptx_file), strict=True)["ok"] is False
-
-    # P1: bench_backend="auto" restores CUDA_VISIBLE_DEVICES instead of leaving it ""
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    r_auto = formal_check.run_formal_gate(
-        py_modules=[kernel_py], proofline_target="make_m", input_shape="2,4",
-        bench_candidate="make_m", bench_backend="auto",
-    )
-    assert r_auto["ok"] is True and seen_cuda_env == ["0"]
-    seen_cuda_env.clear()
-    r_cpu = formal_check.run_formal_gate(
-        py_modules=[kernel_py], proofline_target="make_m", input_shape="2,4",
-        bench_candidate="make_m", bench_backend="cpu",
-    )
-    assert r_cpu["ok"] is True and seen_cuda_env == [""]
-
-
 # ---------------------------------------------------------------------------
 # 4. P0/P2: research_hub_view XSS safeHref + rel + .gpu-strip
 # ---------------------------------------------------------------------------
 
 
-def test_p0_p2_research_hub_view_xss_safehref_and_gpu_strip() -> None:
-    payload = {
-        "vault_name": "V",
-        "generated_at": "2026-12-25 12:00",
-        "projects": [],
-        "knowledge": [],
-        "colab": {"counts": {"running": 0, "queued": 0}, "jobs": []},
-        "ai_quota": {"online": False, "accounts": []},
-        "programs": [],
-        "pdfs": [{"project": "p", "name": "x.pdf", "uri": "javascript:alert(1)", "size_kb": 1, "mtime": "2026-12-25"}],
-        "frontier": {
-            "external_entries": [
-                {"id": "x1", "url": "javascript:alert(1)", "title": "xss", "impact": "threat", "finding": "bad"},
-                {"id": "x2", "url": "https://arxiv.org/abs/2501.00001", "title": "ok", "impact": "anchor", "finding": "good"},
-            ],
-            "events": [],
-        },
-        "taste": {"principles_zh": [], "aphorisms_ai": []},
-    }
-    html = research_hub_view.render_hub_html(payload)
-    assert "const safeHref" in html
-    assert "safeHref(p.url, false)" in html
-    assert "safeHref(f.uri, true)" in html
-    assert 'rel="noopener noreferrer"' in html
-    assert "gpu-box" not in html and "gpu-strip" in html
-
-    # Execute safeHref in Node if installed to verify runtime behavior directly
-    node = subprocess.run(["node", "-v"], capture_output=True, text=True, check=False) if os.name != "nt" or True else None
-    if node is not None and node.returncode == 0:
-        js_check = (
-            "const safeHref = (u, allowFile=false) => {\n"
-            "  const s = String(u ?? '').trim();\n"
-            "  if (/^https?:\\/\\//i.test(s)) return s;\n"
-            "  if (allowFile && /^file:\\/\\//i.test(s)) return s;\n"
-            "  return '';\n"
-            "};\n"
-            "const cases = [\n"
-            "  [safeHref('javascript:alert(1)', false), ''],\n"
-            "  [safeHref('data:text/html,<svg>', false), ''],\n"
-            "  [safeHref('file:///tmp/a.pdf', false), ''],\n"
-            "  [safeHref('file:///tmp/a.pdf', true), 'file:///tmp/a.pdf'],\n"
-            "  [safeHref('https://arxiv.org/abs/2501.00001', false), 'https://arxiv.org/abs/2501.00001'],\n"
-            "];\n"
-            "for (const [got, exp] of cases) { if (got !== exp) process.exit(1); }\n"
-        )
-        res = subprocess.run(["node", "-e", js_check], capture_output=True, text=True, check=False)
-        assert res.returncode == 0, res.stderr
-
-
 # ---------------------------------------------------------------------------
 # 5. P1: All 4 run_fsm.py fixes
 # ---------------------------------------------------------------------------
-
-
-def test_p1_run_fsm_all_four_fixes(tmp_path: Path) -> None:
-    proj = tmp_path / "proj"
-    (proj / ".rds").mkdir(parents=True)
-    (proj / "eval").mkdir()
-    eval_file = proj / "eval" / "metric.py"
-    eval_file.write_text("def score(x): return float(x)\n", encoding="utf-8")
-    leases = proj / ".rds" / "run_leases.json"
-
-    ok_script = tmp_path / "ok.py"
-    ok_script.write_text("print('ok')\n", encoding="utf-8")
-
-    # (1) Run sealed via program.seal_run_spec OUTSIDE repo -> exec_run without --repo-root succeeds
-    outside_dir = tmp_path / "external_runs" / "r1"
-    program.seal_run_spec(
-        outside_dir, run_id="r1", proposition="P1", pass_line="acc >= 0.9", falsify_line="acc < 0.8",
-        command=_py_cmd(ok_script), repo_root=proj, eval_files=[eval_file],
-    )
-    res1 = run_fsm.exec_run(outside_dir, lease_store=leases, resource_key="local:g0")
-    assert res1["ok"] is True and res1["terminal_status"] == "succeeded", res1
-
-    # Negative for (1): tampering eval_file still triggers SEAL_INTEGRITY_FAILED
-    outside_bad = tmp_path / "external_runs" / "r1_bad"
-    program.seal_run_spec(
-        outside_bad, run_id="r1_bad", proposition="P1", pass_line="acc >= 0.9", falsify_line="acc < 0.8",
-        command=_py_cmd(ok_script), repo_root=proj, eval_files=[eval_file],
-    )
-    eval_file.write_text("def score(x): return 999.0\n", encoding="utf-8")
-    res1_bad = run_fsm.exec_run(outside_bad, lease_store=leases, resource_key="local:g0")
-    assert res1_bad["ok"] is False and res1_bad["code"] == "SEAL_INTEGRITY_FAILED"
-    eval_file.write_text("def score(x): return float(x)\n", encoding="utf-8")
-
-    # (2) Foreground exec_run with evicted lease MUST fail FENCING_TOKEN_MISMATCH (not succeeded)
-    evict_script = tmp_path / "evict_self.py"
-    evict_script.write_text(
-        f"import pathlib\npathlib.Path({str(leases)!r}).write_text('[]\\n', encoding='utf-8')\n",
-        encoding="utf-8",
-    )
-    r_ev = proj / "runs" / "r_fg_evict"
-    res2 = run_fsm.exec_run(
-        r_ev, command=_py_cmd(evict_script), repo_root=proj, lease_store=leases, resource_key="local:g1",
-        seal_kwargs={"proposition": "P1", "pass_line": "ok", "falsify_line": "no", "eval_files": [eval_file]},
-    )
-    assert res2["ok"] is False and res2["code"] == "FENCING_TOKEN_MISMATCH", res2
-    assert not (r_ev / "run_meta.json").exists()
-
-    # (3) Cleanly exited detached run (.exit_code.json rc=0) MUST NOT be reaped as abandoned
-    r_clean = proj / "runs_clean" / "r_clean_detach"
-    st_clean = run_fsm.start_run(
-        r_clean, command=_py_cmd(ok_script), repo_root=proj, lease_store=leases, resource_key="local:g2",
-        seal_kwargs={"proposition": "P1", "pass_line": "ok", "falsify_line": "no", "eval_files": [eval_file]},
-    )
-    assert st_clean["ok"] is True
-    deadline = time.monotonic() + 5.0
-    while not (r_clean / ".exit_code.json").is_file() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    time.sleep(0.1)
-    # Run another job on same resource_key so r_clean's lease becomes resource_released=True
-    r_next = proj / "runs_clean" / "r_next"
-    assert run_fsm.exec_run(
-        r_next, command=_py_cmd(ok_script), repo_root=proj, lease_store=leases, resource_key="local:g2",
-        seal_kwargs={"proposition": "P1", "pass_line": "ok", "falsify_line": "no", "eval_files": [eval_file]},
-    )["ok"] is True
-    reap_clean = run_fsm.reap_runs(proj / "runs_clean", lease_store=leases)
-    assert reap_clean["count"] == 0 and reap_clean["pruned_leases"] == 0, reap_clean
-    fin_clean = run_fsm.finish_run(r_clean, repo_root=proj, lease_store=leases, fencing_token=st_clean["fencing_token"])
-    assert fin_clean["ok"] is True and fin_clean["terminal_status"] == "succeeded", fin_clean
-
-    # (4) TTL-expired LIVE local PID: reap_runs(kill_expired=False) preserves run & lease; kill_expired=True reaps
-    sleeper = tmp_path / "sleep_fsm.py"
-    sleeper.write_text("import time; time.sleep(30)\n", encoding="utf-8")
-    r_live = proj / "runs_live" / "r_live_ttl"
-    st_live = run_fsm.start_run(
-        r_live, command=_py_cmd(sleeper), repo_root=proj, lease_store=leases, resource_key="local:g3", ttl_sec=10,
-        seal_kwargs={"proposition": "P1", "pass_line": "ok", "falsify_line": "no", "eval_files": [eval_file]},
-    )
-    assert st_live["ok"] is True
-    try:
-        reap_keep = run_fsm.reap_runs(proj / "runs_live", lease_store=leases, now=time.time() + 3600, kill_expired=False)
-        assert reap_keep["count"] == 0 and reap_keep["pruned_leases"] == 0, reap_keep
-        assert len(json.loads(leases.read_text(encoding="utf-8"))) == 1
-        # Double-booking protection stays intact!
-        r_dup = proj / "runs_live" / "r_dup_g3"
-        dup = run_fsm.exec_run(
-            r_dup, command=_py_cmd(ok_script), repo_root=proj, lease_store=leases, resource_key="local:g3",
-            now=time.time() + 3600,
-            seal_kwargs={"proposition": "P1", "pass_line": "ok", "falsify_line": "no", "eval_files": [eval_file]},
-        )
-        assert dup["ok"] is False and dup["code"] == "LEASE_CONFLICT"
-
-        # With kill_expired=True it terminates and reaps cleanly
-        reap_kill = run_fsm.reap_runs(proj / "runs_live", lease_store=leases, now=time.time() + 3600, kill_expired=True)
-        assert reap_kill["count"] == 1 and json.loads(leases.read_text(encoding="utf-8")) == []
-    finally:
-        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_live["pid"])
 
 
 # ---------------------------------------------------------------------------
@@ -525,47 +301,6 @@ def test_p1_symbolic_checks_lean_char_literals_and_nested_code_refs(tmp_path: Pa
 # ---------------------------------------------------------------------------
 # 7. P1: program.py handoff bundle sha256, missing files, cross-dir & LF seal
 # ---------------------------------------------------------------------------
-
-
-def test_p1_program_handoff_tamper_cross_dir_and_lf_seal(tmp_path: Path) -> None:
-    src_dir = tmp_path / "plans"
-    out_dir = tmp_path / "frozen_out"
-    src_dir.mkdir()
-    art = src_dir / "results.json"
-    art.write_text('{"acc": 0.91}\n', encoding="utf-8")
-
-    # Missing file must fail freeze_handoff instead of silently dropping
-    bad_plan = src_dir / "bad_plan.json"
-    bad_plan.write_text(json.dumps({"files": ["results.json", "does_not_exist.json"]}), encoding="utf-8")
-    assert __import__('rds.solve.program_ops', fromlist=['freeze_handoff']).freeze_handoff(bad_plan, out_dir / "bad.frozen.json")["ok"] is False
-
-    # Cross-directory freeze & verify works cleanly
-    plan = src_dir / "plan.json"
-    plan.write_text(json.dumps({"files": ["results.json"], "goal": "lift C1"}), encoding="utf-8")
-    frozen = out_dir / "plan.frozen.json"
-    frz = __import__('rds.solve.program_ops', fromlist=['freeze_handoff']).freeze_handoff(plan, frozen)
-    assert frz["ok"] is True and frz["files_hashed"] == 1
-    assert __import__('rds.solve.program_ops', fromlist=['verify_handoff']).verify_handoff(frozen)["ok"] is True
-
-    # Tampering plan + clearing _frozen_sha256 MUST fail via _bundle_sha256 check!
-    tampered = json.loads(frozen.read_text(encoding="utf-8"))
-    tampered["_frozen_sha256"] = {}
-    tampered["goal"] = "rewritten"
-    frozen.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
-    ver_tamp = __import__('rds.solve.program_ops', fromlist=['verify_handoff']).verify_handoff(frozen)
-    assert ver_tamp["ok"] is False and any("bundle sha256 mismatch" in e for e in ver_tamp["errors"])
-
-    # seal_run_spec writes LF bytes matching raw-byte sha256sum
-    rdir = tmp_path / "sealed_lf"
-    sealed = program.seal_run_spec(
-        rdir, run_id="lf1", proposition="P1", pass_line=">=0.9", falsify_line="<0.8", repo_root=tmp_path
-    )
-    spec_bytes = (rdir / "run_spec.sealed.json").read_bytes()
-    sha_bytes = (rdir / "run_spec.sealed.json.sha256").read_bytes()
-    assert b"\r\n" not in spec_bytes and b"\r\n" not in sha_bytes
-    import hashlib
-
-    assert hashlib.sha256(spec_bytes).hexdigest() == sha_bytes.decode("utf-8").strip() == sealed["sha256"]
 
 
 # ---------------------------------------------------------------------------
@@ -618,11 +353,7 @@ def test_p1_torch_guard_fixes(tmp_path: Path) -> None:
     bad_m.load_state_dict(ref_m.state_dict())
     ids = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.long)
 
-    assert torch_guard.check_parity(ref_m, ok_m, (ids,))["ok"] is True
-    res_bad = torch_guard.check_parity(ref_m, bad_m, (ids,))
-    assert res_bad["ok"] is False and res_bad["bwd_max_diff"] > 1.0
-
-    # (3) check_causal_blindness rejects T <= 1, passes causal T = 4
+    # (3) check_causal_blindness rejects T <= 1, passes causal T = 4 (`check_parity` retired in PR #551)
     s = torch.randn(2, 3)
     a1 = torch.randn(2, 1, 3)
     assert torch_guard.check_causal_blindness(lambda st, act: act * 2.0, s, a1)["ok"] is False
@@ -661,10 +392,11 @@ def test_p1_plain_check_pval_ack_and_missing_file(tmp_path: Path) -> None:
     res_uk_ok = plain_check.check_prose(uk_guarded)
     assert not any(f["code"] == "ARR-ANONYMITY-LEAK" for f in res_uk_ok["findings"])
 
-    # (3) Nonexistent file returns exit 2 for prose and chat modes
+    # (3) Nonexistent file returns exit 2 for prose and chat modes via `rds.doc.cli.main_plain`
     ghost = tmp_path / "does_not_exist.tex"
-    assert __import__("rds.doc.cli", fromlist=["main_plain"]).main_plain(["--mode", "prose", str(ghost)]) == 2
-    assert plain_check.main(["--mode", "chat", str(ghost)]) == 2
+    _mp = __import__("rds.doc.cli", fromlist=["main_plain"]).main_plain
+    assert _mp(["--mode", "prose", str(ghost)]) == 2
+    assert _mp(["--mode", "chat", str(ghost)]) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -758,76 +490,6 @@ def test_p1_exec_local_process_timeout_kills_child(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 12. P1/P2: research_hub & research_hub_md fixes
 # ---------------------------------------------------------------------------
-
-
-def test_p1_p2_research_hub_quota_colab_yaml_and_single_state_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # (1) format_ai_quota with pace_ratio=None must not crash TypeError
-    q = research_hub.format_ai_quota(
-        [{"provider": "codex", "plan": "pro", "windows": [{"name": "7 days", "remaining": 20.0}]}],
-        {"conserve_alerts": [{"provider": "codex", "plan": "pro", "pace_ratio": None, "eta_empty_days": 1.5}]},
-    )
-    assert q["alert_count"] == 1 and "消耗过速" in q["accounts"][0]["detail_zh"]
-
-    # (2) _load_colab counts done/failed when running>0 without hub.db AND maps status=="running" -> 运行中
-    vault = tmp_path / "vault"
-    data_dir = vault / "知识库" / "_数据"
-    data_dir.mkdir(parents=True)
-    (data_dir / "colab_hub_state.json").write_text(
-        json.dumps({
-            "running_total": 1,
-            "jobs": [
-                {"id": "j1", "status": "running"},
-                {"id": "j2", "status": "done"},
-                {"id": "j3", "status": "failed"},
-            ],
-            "local_gpu": {"name": "GPU-X", "status": "running", "util_pct": 40.0, "mem_used_mib": 2048, "mem_total_mib": 16384},
-        }),
-        encoding="utf-8",
-    )
-    c = research_hub._load_colab(vault)
-    assert c["counts"] == {"running": 1, "queued": 0, "done": 1, "failed": 1}
-    assert c["local_gpu"]["status_zh"] == "运行中" and c["local_gpu"]["tone"] == "info"
-
-    # (3) _load_colab preserves exact hub.db COUNT(*) (30) when running==0
-    hub_home = tmp_path / "hub_db_home"
-    hub_home.mkdir()
-    db_p = hub_home / "hub.db"
-    with sqlite3.connect(str(db_p)) as conn:
-        conn.execute(
-            "CREATE TABLE jobs (id TEXT, name TEXT, project TEXT, status TEXT, allocated_gpu TEXT, "
-            "gpus TEXT, account TEXT, started_at TEXT, last_note TEXT, finished_at TEXT, created_at TEXT)"
-        )
-        for i in range(30):
-            conn.execute(
-                "INSERT INTO jobs VALUES (?, ?, 'p', 'done', 'L4', 'L4', 'a', '', '', '2026-12-25', '2026-12-25')",
-                (f"j{i}", f"n{i}"),
-            )
-    (data_dir / "colab_hub_state.json").write_text(json.dumps({"running_total": 0, "jobs": []}), encoding="utf-8")
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setattr(research_hub.rds_profile, "resolve_colab_hub_dir", lambda *a, **kw: hub_home)
-    c_db = research_hub._load_colab(vault)
-    assert c_db["counts"]["done"] == 30
-
-    # (4) _yaml_scalar quotes indicators and never emits escaped \" in unquoted string
-    assert research_hub_md._yaml_scalar('say "hi"') == '"say \\"hi\\""'
-    for tricky in ("@owner", "*alias", "&anchor", "!tag", "'quoted'", "%dir", "?key", "true"):
-        out = research_hub_md._yaml_scalar(tricky)
-        assert out.startswith('"') and out.endswith('"'), f"unquoted YAML indicator: {tricky} -> {out}"
-    assert research_hub_md._yaml_scalar("rds/hub") == "rds/hub"
-
-    # (5) write_hub(write_md=True) writes hub_state.json ONCE (not twice)
-    writes: list[Path] = []
-    orig_write_state = research_hub_md.write_hub_state
-
-    def _spy_write_state(v, payload):
-        writes.append(v)
-        return orig_write_state(v, payload)
-
-    monkeypatch.setattr(research_hub_md, "write_hub_state", _spy_write_state)
-    research_hub.write_hub(vault, today=dt.date(2026, 12, 25), write_md=True)
-    assert len(writes) == 1
 
 
 # ---------------------------------------------------------------------------

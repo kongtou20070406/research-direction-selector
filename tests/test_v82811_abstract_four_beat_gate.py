@@ -14,7 +14,6 @@ for sub in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT 
         sys.path.insert(0, str(sub))
 
 from rds.doc import audit_narrative as pnc  # noqa: E402
-from rds.doc import review_panel as rp  # noqa: E402
 from rds.doc import review_rubrics as rrl  # noqa: E402
 from rds.doc import review_readers as sb  # noqa: E402
 from test_plain_check_calibration import PRE_AI_ABSTRACTS  # noqa: E402
@@ -50,8 +49,6 @@ def test_abstract_brief_review_rubric_and_budgets() -> None:
     assert "ABSTRACT_REBUTTAL_BLOAT" in rrl.EXPOSITION_ISSUES
     assert "NEVER flag it as `soundness_regression_in`" in rrl.COMPARE_EVIDENCE_PRESERVATION
     assert "[missing_inference]" in rrl.REVIEW_RUBRIC
-    pitch_p = rp.build_pitch_prompt("Title\nAbstract\nIntro", venue="ICML")
-    assert "Mamba and ViT" in pitch_p and '"why_prior_fail"' in pitch_p and '"lab_bookkeeping"' in pitch_p
 
     # Line & Charter byte budgets
     rp_lines = len((ROOT / "rds" / "doc" / "review_panel.py").read_text(encoding="utf-8").splitlines())

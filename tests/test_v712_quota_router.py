@@ -282,18 +282,7 @@ def test_advisory_default_preserves_static_models_and_stays_quiet_when_balanced(
     # Plan A: default advisory mode NEVER silently swaps static role model
     assert qr.routing_mode(prof_advisory) == "advisory"
     assert rds_profile.role_model("engineering-worker") == "static-gold-model"
-    # Quiet-when-balanced: zero prompt lines when all providers are BALANCED with no alerts
-    balanced_q = [{
-        "provider": "codex",
-        "kind": "subscription",
-        "user": "u1",
-        "windows": [{"name": "7 days", "used": 50.0, "remaining": 50.0, "resetsAt": "2026-12-11T01:30:00Z"}],
-        "lastServedAt": "2026-12-07T12:00:00Z",
-    }]
-    assert qr.brief_quota_lines(prof_advisory, quotas=balanced_q, online_models={"codex/model-code"}, cooldowns={}, now=_NOW, snapshots=[]) == []
-    # Actionable signal emits 1 concise advisory telemetry line
-    lines = qr.brief_quota_lines(prof_advisory, quotas=_sample_quotas(), online_models={"cursor/model-code", "codex/model-code"}, cooldowns={}, now=_NOW, snapshots=[])
-    assert len(lines) == 1 and "建议模式" in lines[0] and "过速告警" in lines[0] and "富裕待消纳" in lines[0]
+    # (`brief_quota_lines` retired in PR #551)
 
 
 @_PROP_SETTINGS

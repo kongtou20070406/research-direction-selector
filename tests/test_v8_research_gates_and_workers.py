@@ -20,10 +20,11 @@ import accept_worker_deliverable as awd  # noqa: E402
 import data_shortcut_probe  # noqa: E402
 import dispatch_gpt  # noqa: E402
 import doctor  # noqa: E402
-import formal_check  # noqa: E402
+from rds.compute import hardware as rds_resources  # noqa: E402
+from rds.compute import proofline as _pl  # noqa: E402
+from rds.solve import formal as formal_check  # noqa: E402
 import knowledge  # noqa: E402
 import program  # noqa: E402
-import rds_resources  # noqa: E402
 from rds.kernel import status as rds_status  # noqa: E402
 from rds.kernel import state as sessions  # noqa: E402
 from rds.solve import symbolic as symbolic_checks  # noqa: E402
@@ -56,21 +57,9 @@ def test_symbolic_lean_scanner_ignores_comments_and_catches_real_bypass(tmp_path
     assert formal_check.run_formal_gate(mode="paper", lean_files=[sorry_only])["ok"] is False
 
 
-def test_torch_guard_parity_anti_zero_causal_blindness_and_zero_residual():
+def test_torch_guard_causal_blindness_and_zero_residual():
     torch = pytest.importorskip("torch")
-    x = torch.randn(4, 8)
-    ref = lambda t: t * 2.0 + 1.0
-    cand_ok = lambda t: (t + 0.5) * 2.0
-    cand_bad = lambda t: t * 2.1 + 1.0
-    zero_fn = lambda t: t * 0.0
-
-    assert torch_guard.check_parity(ref, cand_ok, (x,))["ok"] is True
-    assert torch_guard.check_parity(ref, cand_bad, (x,))["ok"] is False
-    # Anti-zero guard rejects degenerate all-zero outputs (X-010)
-    z_res = torch_guard.check_parity(zero_fn, zero_fn, (x,), check_backward=False)
-    assert z_res["ok"] is False and any("near-zero" in e for e in z_res["errors"])
-
-    # Causal blindness: causal prefix passes, future-leaking conv fails
+    # Causal blindness: causal prefix passes, future-leaking conv fails (`check_parity` retired in PR #551)
     s = torch.randn(2, 4)
     a = torch.randn(2, 5, 3)
     causal_fn = lambda st, act: torch.cumsum(act, dim=1)
@@ -107,16 +96,7 @@ def test_program_dag_handoff_tamper_shortcut_stall_and_knowledge(tmp_path):
     }), encoding="utf-8")
     assert any("cycle" in e for e in program.check_program(prog)["errors"])
 
-    # SHA-256 handoff freeze & tamper detection
-    art = tmp_path / "results.json"
-    art.write_text('{"mse": 0.09}\n', encoding="utf-8")
-    plan = tmp_path / "PLAN.json"
-    plan.write_text(json.dumps({"files": ["results.json"]}), encoding="utf-8")
-    frozen = tmp_path / "PLAN.frozen.json"
-    assert __import__('rds.solve.program_ops', fromlist=['freeze_handoff']).freeze_handoff(plan, frozen)["ok"] is True
-    assert __import__('rds.solve.program_ops', fromlist=['verify_handoff']).verify_handoff(frozen)["ok"] is True
-    art.write_text('{"mse": 0.01}\n', encoding="utf-8")  # tamper!
-    assert __import__('rds.solve.program_ops', fromlist=['verify_handoff']).verify_handoff(frozen)["ok"] is False
+    # Handoff v2 covered by tests/contracts/v8/test_i4_i5_handoff_harness_plugin.py (`freeze_handoff` retired)
 
     # Tuning stall detection
     rows = [{"id": f"r{i}", "family": "ours", "metric": 0.800 + i * 0.0005} for i in range(4)]
@@ -208,22 +188,22 @@ def test_four_state_calibration_run_spec_and_live_goal_split(tmp_path):
 
 def test_proofline_3x_efficiency_gate_and_formal_check_integration():
     # Short run (<15 min) passes even when >3x floor (anti-over-optimization)
-    short = formal_check.evaluate_efficiency_gate(smoke_step_ms=25.0, floor_step_ms=2.0, est_total_min=5.0)
+    short = _pl.evaluate_efficiency_gate(smoke_step_ms=25.0, floor_step_ms=2.0, est_total_min=5.0)
     assert short["ok"] is True and short["action"] == "pass_short_run"
 
     # Long run <=3x floor passes
-    fast = formal_check.evaluate_efficiency_gate(smoke_step_ms=5.5, floor_step_ms=2.0, est_total_min=45.0)
+    fast = _pl.evaluate_efficiency_gate(smoke_step_ms=5.5, floor_step_ms=2.0, est_total_min=45.0)
     assert fast["ok"] is True and fast["action"] == "pass_efficient" and fast["ratio"] == 2.75
 
     # Long run >3x floor blocks and surfaces tiered ROI recommendations
-    slow = formal_check.evaluate_efficiency_gate(
+    slow = _pl.evaluate_efficiency_gate(
         smoke_step_ms=20.0, floor_step_ms=2.0, est_total_min=60.0, eager_step_ms=5.0, host_sync_ops=2
     )
     assert slow["ok"] is False and slow["action"] == "optimize_before_run" and slow["ratio"] == 10.0
     assert any("host_sync" in r for r in slow["recommendations"])
 
     # External simulator bottleneck exemption passes transparently
-    ext = formal_check.evaluate_efficiency_gate(
+    ext = _pl.evaluate_efficiency_gate(
         smoke_step_ms=20.0, floor_step_ms=2.0, est_total_min=60.0, external_bottleneck="CPU physics simulator 85%"
     )
     assert ext["ok"] is True and ext["action"] == "pass_external_bottleneck"
@@ -271,20 +251,12 @@ def test_doctor_retro_status_stall_and_legacy_project_migration(tmp_path):
         encoding="utf-8",
     )
 
-    # 1. rds status detects stall, legacy statuses, and GOAL gate advisory
+    # 1. rds status detects stall, legacy statuses, and GOAL gate advisory (`doctor.run_project_retro` retired in PR #551)
     st = rds_status.collect_status(tmp_path)
     assert st["stall"] and st["stall"]["flagged"] is True
     assert "rds program split" in st["next_cmd"]
     assert any("legacy status" in a for a in st["advisories"])
     assert any("GOAL.md" in a for a in st["advisories"])
-
-    # 2. doctor --retro catches legacy status, stale >30d patch, GOAL clutter, legacy cards, and stall
-    retro_rows = dict((k, (s, d)) for k, s, d in doctor.run_project_retro(tmp_path))
-    assert retro_rows["program"][0] == "WARN" and "legacy status" in retro_rows["program"][1]
-    assert retro_rows["patches"][0] == "WARN" and "old_patch.py" in retro_rows["patches"][1]
-    assert retro_rows["goal"][0] == "WARN"
-    assert retro_rows["records"][0] == "WARN"
-    assert retro_rows["stall"][0] == "WARN"
 
 
 def test_windows_vram_guard_fraction_and_static_ast_check(tmp_path):
@@ -321,18 +293,3 @@ def test_windows_vram_guard_fraction_and_static_ast_check(tmp_path):
 
     small_win_gpu = rds_resources.compute_resource_guard({"os": "windows", "cpu_logical": 8, "ram_total_gb": 16.0, "gpu": {"name": "GPU", "vram_gb": 10.0}})
     assert small_win_gpu["max_cpu_threads"] == 4 and small_win_gpu["vram_fraction"] == pytest.approx(0.4)
-
-    # Optional HoloCadence-1D cadence_audit stays strictly advisory even at high score (anti-Goodhart)
-    sys.path.insert(0, str(ROOT / "skills" / "paper-write" / "scripts"))
-    from rds.doc import audit_prose as cadence_audit  # noqa: E402
-
-    summ = cadence_audit.summarize_cadence_payload({
-        "routed_ai_prob": 0.96,
-        "paragraphs": [
-            {"index": 1, "para_fused_nonhuman_prob": 0.12, "preview": "Human intro."},
-            {"index": 2, "para_fused_nonhuman_prob": 0.94, "preview": "Uniform cadence paragraph."},
-        ],
-        "switch_points": {"multi_peak_nms": [5, 19]},
-    }, top_k=1)
-    assert summ["ok"] is True and summ["advisory_only"] is True
-    assert summ["document_ai_prob"] == 0.96 and summ["top_paragraphs"][0]["paragraph"] == 2 and summ["switch_points"] == [5, 19]

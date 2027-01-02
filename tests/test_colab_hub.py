@@ -24,9 +24,8 @@ if str(REPO_ROOT) not in sys.path:
 SCRIPTS = REPO_ROOT / "extras/ops"
 SHIM_SCRIPTS = REPO_ROOT / "skills/research-gate/scripts"
 from _colab_test_helpers import make_colab_hub_view  # noqa: E402
-from extras.ops.hub import collector as _hub_collector  # noqa: E402
 hub = make_colab_hub_view()
-center = vars(_hub_collector)
+center = {}
 
 
 def _run_colab(bash, repo, shim, script, *flags):
@@ -168,17 +167,6 @@ def test_obsidian_board_and_command_center_banner(tmp_path, monkeypatch):
     assert "| primary_demo | ★主号 | 5/5 | 2241.03 CU | 21.13/hr | 106.1h |" in board
     assert "| backup_demo | 备号 | 0/5 | 2500.00 CU | 0.00/hr | ∞ |" in board
     assert "active · running · T4" in board and "pending · queued · L4,T4" in board
-
-    project = tmp_path / "project"
-    data = vault / "知识库/_数据"
-    data.mkdir(parents=True)
-    (data / "项目.json").write_text(json.dumps({"test": {"root": str(project)}}), encoding="utf-8")
-    legacy = project / "ledger/COLAB_LIVE_BOARD.md"
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text("Updated: `2026-12-01 19:50:00`\n剩余 `100.00 CU` · 活跃实例 `1`\n", encoding="utf-8")
-    assert center["main"](["--vault", str(vault)]) == 0
-    hub_html = (vault / center["PAGE_HTML"]).read_text(encoding="utf-8")
-    assert "一体化科研工作台" in hub_html and "4741.03" not in hub_html or "test" in hub_html
 
 
 def test_sniping_job_steers_back_to_primary_when_primary_demo_frees_slot(tmp_path, monkeypatch):
@@ -1168,26 +1156,6 @@ def test_colab_runner_handoff_and_poll_loss_detach_preserves_remote_worker(tmp_p
     assert (poll_dir / "remote_content/detach_vm/worker.pid").is_file()
 
 
-def test_command_center_gpu_timestamp_refresh_and_windows_no_popup(tmp_path, monkeypatch):
-    vault = tmp_path / "vault"
-    data = vault / "知识库/_数据"
-    data.mkdir(parents=True)
-    (data / "local_gpu_status.json").write_text(json.dumps({
-        "name": "Local GPU", "status": "ok", "summary": "last run",
-        "updated": "2026-12-02 21:57:11",
-    }), encoding="utf-8")
-    (data / "colab_hub_state.json").write_text(json.dumps({
-        "updated": "2026-12-03 11:52:02", "total_cu": 2000.0, "active_vms": 1, "queued": 0, "cap": 5,
-        "local_gpu": {"name": "Local GPU", "status": "idle", "util_pct": 2.0, "mem_used_mib": 512.0,
-                      "mem_total_mib": 32607.0, "temp_c": 44.0, "active_job": "", "queued": 0},
-        "accounts": [], "leases": [], "jobs": [],
-    }), encoding="utf-8")
-
-    payload = center["collect_hub_payload"](vault, today=center["_dt"].date(2026, 12, 3))
-    assert payload["compute"]["local_gpu"]["updated"] == "2026-12-03 11:52:02"
-    assert payload["compute"]["colab"]["source"] in ("colab_hub_state.json", "hub.db")
-
-
 def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp_path, monkeypatch):
     hub_dir = tmp_path / "hub"
     vault = tmp_path / "vault"
@@ -1333,24 +1301,6 @@ def test_v752_status_readonly_reattach_copack_cancel_drift_and_local_out_dir(tmp
     assert saved["queued_total"] == 25 and saved["jobs_total"] == 25 and saved["jobs_truncated"] is True
     assert len(saved["jobs"]) == 20
     assert saved["local_gpu"]["status"] == "unknown" and saved["local_gpu"]["temp_c"] is None
-
-    # Stale local_gpu_status.json "实时监测 ..." summary is stripped when fresh busy metrics arrive; HTML reflects busy lock & activeComputeN.
-    (vault / "知识库/_数据/local_gpu_status.json").write_text(json.dumps({
-        "name": "RTX 5090", "status": "busy", "summary": "实时监测 util=84% mem=19511MiB",
-        "gpu": "NVIDIA GeForce RTX 5090, 84 %, 19511 MiB, 32607 MiB", "updated": "2026-12-02 21:57:11",
-    }, ensure_ascii=False), encoding="utf-8")
-    (vault / "知识库/_数据/colab_hub_state.json").write_text(json.dumps({
-        "updated": "2026-12-03 13:46:00", "total_cu": 4000.0, "active_vms": 3, "queued": 1,
-        "running_total": 1, "queued_total": 1, "jobs_total": 12, "jobs_truncated": False, "cap": 5,
-        "local_gpu": {"name": "NVIDIA GeForce RTX 5090", "status": "busy", "util_pct": 54.0,
-                      "mem_used_mib": 25100.0, "mem_total_mib": 32607.0, "temp_c": 54.0,
-                      "active_job": "", "queued": 0, "telemetry_ok": True},
-        "accounts": [], "leases": [], "unmanaged_vms": [{"session": "ext1", "account": "a", "gpu": "L4"}], "jobs": [],
-    }, ensure_ascii=False), encoding="utf-8")
-    payload = center["collect_hub_payload"](vault, today=center["_dt"].date(2026, 12, 3))
-    html_out = center["render_hub_html"](payload)
-    assert "一体化科研工作台" in html_out and "hub-data" in html_out
-
 
 def test_v752_colab_runner_preserves_remote_when_download_and_salvage_fail(tmp_path):
     from _colab_test_helpers import _bash_command, _mock_pool, _write

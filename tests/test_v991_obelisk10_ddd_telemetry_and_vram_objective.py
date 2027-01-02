@@ -20,11 +20,11 @@ for _p in (str(SCRIPTS), str(RG_SCRIPTS), str(PW_SCRIPTS)):
         sys.path.insert(0, _p)
 
 import data_shortcut_probe as dsp  # noqa: E402
-import formal_check as fc  # noqa: E402
+from rds.compute import proofline as pl  # noqa: E402
 from rds.memory import obelisk as ob  # noqa: E402
+from rds.solve import formal as fc  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.doc import paper_basis as rpc  # noqa: E402
-from rds.doc import paper_pack as rpip  # noqa: E402
 from rds.compute import swarm_engine as sw  # noqa: E402
 from rds.compute import swarm_runner as sw_rt  # noqa: E402
 from rds.doc import review_readers as sb  # noqa: E402
@@ -91,41 +91,15 @@ def test_obelisk10_no_refresh_cjk_fallback_failures_messages_and_health(
             )
         raise AssertionError(f"Unexpected Obelisk command/script: {cmd}\n{js}")
 
-    # 1. CJK query with --no-refresh & --local triggers SQL INSTR fallback cleanly
+    # 1. CJK query with --no-refresh & --local triggers SQL INSTR fallback cleanly (`telemetry` retired in PR #551)
     sres = ob.recall_search("锐气", project_path=str(tmp_path), no_refresh=True, local_only=True, runner=mock_runner, retry_backoff_s=0.0)
     assert sres["ok"] is True and sres["fallback"] == "sql_instr" and sres["count"] == 1
     assert "--no-refresh" in seen_cmds[0] and "--local" in seen_cmds[0]
 
-    # 2. Obelisk 1.0 memories(includeContent=True)
-    mres = ob.recall_memories("note", project="demo", include_content=True, no_refresh=True, runner=mock_runner, retry_backoff_s=0.0)
-    assert mres["ok"] is True and mres["memories"][0]["content"] == "# Full Markdown\nBody"
-
-    # 3. Domain-filtered failures with canonical tool_use_id join
-    from rds.memory import telemetry as _tel
-    fres = _tel.recall_failures("timeout", project_path=str(tmp_path), domain_only=True, no_refresh=True, runner=mock_runner, retry_backoff_s=0.0)
-    assert fres["ok"] is True and fres["count"] == 2 and fres["failures"][0]["tool_name"] == "bash"
-
-    # 4. Bounded 1.0 messages() window
-    msg_res = _tel.recall_messages(around="u-1", relation="timeline", before_count=2, after_count=2, no_refresh=True, runner=mock_runner)
-    assert msg_res["ok"] is True and msg_res["count"] == 1 and msg_res["messages"][0]["uuid"] == "u-1"
-    bad_rel = _tel.recall_messages(around="u-1", relation="invalid_rel", runner=mock_runner)
-    assert bad_rel["ok"] is False
-
-    # 5. Runtime 1.0 health, compact & trace
-    hl = _tel.inspect_runtime_health(runner=mock_runner)
-    assert hl["ok"] is True and hl["version"] == "1.0.0-rc.1" and hl["supports_1_0"] is True and hl["session_storage_mode"] == "external"
-    cp = _tel.run_compact(incremental=True, runner=mock_runner)
-    assert cp["ok"] is True and cp["parsed"]["freed_bytes"] == 4096
-    tr_ok = _tel.run_trace(["export", "s-1", "--format", "usf"], runner=mock_runner)
-    assert tr_ok["ok"] is True and tr_ok["parsed"]["exported"] is True
-    tr_bad = _tel.run_trace(["unknown-verb"], runner=mock_runner)
-    assert tr_bad["ok"] is False
-
 
 def test_telemetry_error_budget_separates_one_off_noise_from_systemic_recurrence() -> None:
-    # Positive: 1-2 session one-offs stay within error budget (do not freeze velocity)
-    from rds.memory import telemetry as _tel
-    eb_ok = _tel.evaluate_error_budget(
+    # Positive: 1-2 session one-offs stay within error budget (`evaluate_error_budget` moved to `rds.memory.obelisk`)
+    eb_ok = ob.evaluate_error_budget(
         [{"bucket": "lock_or_permission", "errors": 2, "sessions": 1}, {"bucket": "git_or_pr_conflict", "errors": 2, "sessions": 2}],
         recurrence_min_sessions=3,
         cascade_sessions=0,
@@ -136,7 +110,7 @@ def test_telemetry_error_budget_separates_one_off_noise_from_systemic_recurrence
     assert len(eb_ok["systemic_breaches"]) == 0 and len(eb_ok["within_budget_noise"]) == 2
 
     # Negative: >=3 session recurrence, >=50% retry cascades, or >5.0 star-board ratio breaches budget
-    eb_bad = _tel.evaluate_error_budget(
+    eb_bad = ob.evaluate_error_budget(
         [{"bucket": "timeout_or_hang", "errors": 48, "sessions": 7}, {"bucket": "lock_or_permission", "errors": 1, "sessions": 1}],
         recurrence_min_sessions=3,
         cascade_sessions=4,
@@ -258,21 +232,21 @@ def test_semantic_ir_pack_and_per_basis_review_error_budget(tmp_path: Path, caps
 
 def test_vram_vs_time_objective_toggle_natural_fill_and_probe_ergonomics(tmp_path: Path, capsys) -> None:
     # 1. Negative: unbudgeted VRAM OOM blocked before GPU launch
-    oom = fc.evaluate_efficiency_gate(
+    oom = pl.evaluate_efficiency_gate(
         smoke_step_ms=2.0, floor_step_ms=1.0, est_total_min=45.0,
         objective="vram", peak_vram_gb=27.5, vram_cap_gb=24.0,
     )
     assert oom["ok"] is False and oom["action"] == "vram_oom_blocked"
 
     # 2. Positive: --objective vram permits activation-rematerialization latency trade-off (3.8x <= 4.5x)
-    vram_ok = fc.evaluate_efficiency_gate(
+    vram_ok = pl.evaluate_efficiency_gate(
         smoke_step_ms=3.8, floor_step_ms=1.0, est_total_min=45.0,
         objective="vram", peak_vram_gb=18.0, vram_cap_gb=24.0,
     )
     assert vram_ok["ok"] is True and vram_ok["action"] == "pass_vram_tradeoff"
 
     # 3. Negative: --disable-vram-tradeoff (or --objective time) enforces strict 3.0x latency cap
-    vram_off = fc.evaluate_efficiency_gate(
+    vram_off = pl.evaluate_efficiency_gate(
         smoke_step_ms=3.8, floor_step_ms=1.0, est_total_min=45.0,
         objective="vram", peak_vram_gb=18.0, vram_cap_gb=24.0, disable_vram_tradeoff=True,
     )
@@ -284,14 +258,7 @@ def test_vram_vs_time_objective_toggle_natural_fill_and_probe_ergonomics(tmp_pat
     )
     assert rep_fake["ok"] is False and any("FAKETENSOR_NON_NATURAL_FILL" in e for e in rep_fake["errors"])
 
-    # 5. Ergonomic CLI aliases on `rds efficiency` and `rds probe <dir> --json`
-    rc_eff = rds_cli.main([
-        "efficiency", "--gpu", "a100", "--smoke-step-ms", "2.2", "--floor-step-ms", "1.0",
-        "--est-total-min", "30", "--objective", "balanced", "--peak-vram-gb", "3.0", "--vram-cap-gb", "24.0", "--json",
-    ])
-    eff_out = json.loads(capsys.readouterr().out)
-    assert rc_eff == 0 and eff_out["ok"] is True and any("<20%" in w for w in eff_out["warnings"])
-
+    # 5. Ergonomic data_shortcut_probe CLI check (`rds efficiency` CLI retired in PR #551)
     (tmp_path / "ledger").mkdir()
     (tmp_path / "ledger" / "experiments.jsonl").write_text(
         json.dumps({"id": "r1", "family": "F", "metric": 0.80}) + "\n"

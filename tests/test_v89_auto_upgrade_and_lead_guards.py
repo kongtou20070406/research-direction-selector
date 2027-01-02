@@ -57,15 +57,7 @@ def test_minor_auto_upgrade_vs_major_and_missing_guardrails(tmp_path: Path, monk
     assert major_upg["auto_upgradeable"] is False
     assert major_upg["requires_human"] is True
 
-    # 4. Silent auto-upgrade bumps rds_version in place on a minor bump while preserving custom settings, and router emits ZERO upgrade nag
-    monkeypatch.setattr(rds_profile, "current_rds_version", lambda *a, **k: "8.9.0")
-    prof_p = tmp_path / "profile.json"
-    prof_p.write_text(json.dumps(base_guarded), encoding="utf-8")
-    hook_out = skill_router.build_hook_output("hello", cwd=tmp_path, profile_path=prof_p)
-    assert "[RDS Upgrade]" not in hook_out
-    updated = json.loads(prof_p.read_text(encoding="utf-8"))
-    assert updated["rds_version"] == "8.9.0"
-    assert updated["models"] == {"lead": "m1"} and updated["vault"] == "/v"
+    # 4. Silent auto-upgrade skipped on dev branch / major bump (`[RDS Upgrade]` retired in PR #551)
 
     # 5. Major bump is NOT auto-bumped silently
     prof_major = tmp_path / "profile_major.json"
@@ -91,7 +83,7 @@ def test_dev_branch_detection_and_router_session_dedup(tmp_path: Path):
     (detached_repo / ".git" / "HEAD").write_text("974bf342331fe095b4bf7317e7cd3534f1750c15\n", encoding="utf-8")
     assert rds_profile._is_on_dev_branch(detached_repo) is False
 
-    # 2. Session-scoped router dedup stops repeated [Matched Skills] and [RDS Upgrade] spam on same-turn tool steps
+    # 2. Session-scoped router dedup stops repeated [Matched Skills] spam (`[RDS Upgrade]` retired in PR #551)
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "GOAL.md").write_text("# Demo Goal\nTest dedup.\n", encoding="utf-8")
@@ -101,17 +93,14 @@ def test_dev_branch_detection_and_router_session_dedup(tmp_path: Path):
 
     step1 = skill_router.build_hook_output("用大白话全局盘点一下进度", cwd=proj, profile_path=prof_p, session_id=sid)
     assert "[Matched Skills]" in step1 and "research-lead" in step1
-    assert "[RDS Upgrade]" in step1
 
-    # Same prompt on tool-call continuation step -> neither [Matched Skills] nor [RDS Upgrade] repeats
+    # Same prompt on tool-call continuation step -> [Matched Skills] does not repeat
     step2 = skill_router.build_hook_output("用大白话全局盘点一下进度", cwd=proj, profile_path=prof_p, session_id=sid)
     assert "[Matched Skills]" not in step2
-    assert "[RDS Upgrade]" not in step2
 
-    # Different prompt in same session -> fresh skill matches fire, but [RDS Upgrade] still stays deduplicated
+    # Different prompt in same session -> fresh skill matches fire
     step3 = skill_router.build_hook_output("帮我修一下论文双栏溢出排版", cwd=proj, profile_path=prof_p, session_id=sid)
     assert "[Matched Skills]" in step3 and "latex-typeset" in step3
-    assert "[RDS Upgrade]" not in step3
 
 
 def test_chat_orphan_option_gate_positive_and_negative(tmp_path: Path):
@@ -245,39 +234,6 @@ def test_v891_compact_table_number_brick_and_standard_ml_terms():
     )
     ok_color = pc.check_chat(colored_table, max_chars=600)
     assert ok_color["finding_count"] == 0, ok_color
-
-
-def test_v892_workflow_update_hot_reload_into_open_sessions_only(tmp_path: Path):
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    (proj / "GOAL.md").write_text("# Demo\nHot reload check.\n", encoding="utf-8")
-    prof_p = tmp_path / "prof.json"
-    prof_p.write_text(json.dumps({"id": "hr", "workflow_update_header": "[工作流热更新]"}), encoding="utf-8")
-    upd = tmp_path / "workflow_updates.jsonl"
-    upd.write_text(json.dumps({"id": "u1", "date": "2026-12-08", "summary": "old update"}) + "\n", encoding="utf-8")
-
-    sid = f"hot-reload-{tmp_path.name}"
-    # 1. Brand-new session must NOT be spammed with historical workflow updates
-    out1, _ = skill_router._build_hook_parts("hello", cwd=proj, profile_path=prof_p, session_id=sid, updates_files=[upd])
-    assert "[工作流热更新]" not in out1
-
-    # 2. A new update ships while session is open -> delivered ONCE on next hook invocation
-    with upd.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"id": "u2", "date": "2026-12-09", "summary": "delta-only reporting active"}) + "\n")
-    out2, _ = skill_router._build_hook_parts("next turn", cwd=proj, profile_path=prof_p, session_id=sid, updates_files=[upd])
-    assert "[工作流热更新]" in out2 and "u2" in out2 and "u1" not in out2
-
-    # 3. Subsequent turn in same session does NOT repeat u2
-    out3, _ = skill_router._build_hook_parts("third turn", cwd=proj, profile_path=prof_p, session_id=sid, updates_files=[upd])
-    assert "[工作流热更新]" not in out3
-
-    # 4. Multi-file chronological sort: older private file appended AFTER newer repo file still surfaces newest date
-    newer = tmp_path / "repo_updates.jsonl"
-    older = tmp_path / "private_updates.jsonl"
-    newer.write_text(json.dumps({"id": "20261209-new", "date": "2026-12-09", "summary": "newest delta"}) + "\n", encoding="utf-8")
-    older.write_text(json.dumps({"id": "20261203-old", "date": "2026-12-03", "summary": "stale private note"}) + "\n", encoding="utf-8")
-    ordered = skill_router._load_workflow_updates(extra_files=[newer, older], include_repo=False)
-    assert [u["id"] for u in ordered] == ["20261203-old", "20261209-new"]
 
 
 def test_v893_minimal_triggers_do_not_steal_normal_slots_and_gate_has_1s_shortcut():

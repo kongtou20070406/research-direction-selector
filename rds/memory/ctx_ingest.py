@@ -414,26 +414,28 @@ def scan_project_artifacts(
     project_root: Path | str,
     *,
     max_commits: int = 25,
+    include_fingerprints: bool = False,
 ) -> dict[str, Any]:
-    """Read-only idempotent scan of project docs, runs, git log, and raw `.lean` declarations (`OPEN_OBLIGATION`)."""
+    """Read-only idempotent scan of project docs; opt-in `include_fingerprints=True` sweeps runs/git/`.lean`."""
     root = Path(project_root).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"PROJECT_ROOT_NOT_FOUND:{root}")
     proj_slug = _slug(root.name)
     n_before, e_before = _counts(graph)
-    docs = runs = lean_files = lean_obs = skipped_large = 0
+    docs = runs = lean_files = lean_obs = commits = skipped_large = 0
     errors: list[dict[str, str]] = []
     run_dirs: dict[Path, dict[str, Path]] = {}
     lean_paths: list[Path] = []
-    for cur_dir, dirnames, filenames in os.walk(root, onerror=lambda exc: errors.append({"file": str(getattr(exc, "filename", "")), "kind": "walk", "error": f"READ_ERROR:{exc}"})):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
-        dp = Path(cur_dir)
-        for fname in sorted(filenames):
-            fp = dp / fname
-            if fname in ("run_meta.json", "RESULTS.json"):
-                run_dirs.setdefault(dp, {})[fname] = fp
-            elif fname.endswith(".lean"):
-                lean_paths.append(fp)
+    if include_fingerprints:
+        for cur_dir, dirnames, filenames in os.walk(root, onerror=lambda exc: errors.append({"file": str(getattr(exc, "filename", "")), "kind": "walk", "error": f"READ_ERROR:{exc}"})):
+            dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
+            dp = Path(cur_dir)
+            for fname in sorted(filenames):
+                fp = dp / fname
+                if fname in ("run_meta.json", "RESULTS.json"):
+                    run_dirs.setdefault(dp, {})[fname] = fp
+                elif fname.endswith(".lean"):
+                    lean_paths.append(fp)
     with graph.batch():
         for rel in _DOC_FILES:
             fp = root / rel
@@ -457,64 +459,65 @@ def scan_project_artifacts(
                 tags=("project_doc",),
             )
             docs += 1
-        for rdir, files in sorted(run_dirs.items()):
-            rel_dir = rdir.relative_to(root).as_posix()
-            res = ingest_run_artifact(
-                graph,
-                repo_root=root,
-                run_meta_path=files.get("run_meta.json"),
-                results_path=files.get("RESULTS.json"),
-                mode="exploratory",
-                logical_prefix=f"proj:{proj_slug}:run:{_sha16(rel_dir)}",
-            )
-            errors.extend(res["errors"])
-            runs += 1
-        for lp in lean_paths:
-            try:
-                if lp.stat().st_size > _MAX_SCAN_BYTES:
-                    skipped_large += 1
-                    continue
-                raw = lp.read_bytes()
-            except OSError as exc:
-                errors.append({"file": str(lp), "kind": "lean_source", "error": f"READ_ERROR:{exc}"})
-                continue
-            bref = graph.store_blob(raw)
-            rel_p = lp.relative_to(root).as_posix()
-            fnode = graph.add_node(
-                logical_id=f"proj:{proj_slug}:lean_file:{rel_p}",
-                recorded_at=_DET_TIME,
-                media_type="text/x-lean",
-                blob_ref=bref,
-                payload={"kind": "lean_source", "project": proj_slug, "path": rel_p, "status": "OPEN_OBLIGATION"},
-                tags=("lean_source", "open_obligation"),
-            )
-            lean_files += 1
-            src_sha = hashlib.sha256(raw).hexdigest()
-            text = raw.decode("utf-8", errors="replace")
-            for thm in dict.fromkeys(_LEAN_DECL_RE.findall(text)):
-                onode = graph.add_node(
-                    logical_id=f"proj:{proj_slug}:lean:{rel_p}:{thm}",
-                    recorded_at=_DET_TIME,
-                    media_type="application/json",
-                    blob_ref=bref,
-                    payload={
-                        "kind": "proposition", "status": "OPEN_OBLIGATION",
-                        "statement": f"Lean declaration {thm} in {rel_p}",
-                        "formal": {
-                            "language": "lean4", "theorem": thm, "status": "OPEN_OBLIGATION",
-                            "source_path": rel_p, "source_sha256": src_sha,
-                        },
-                    },
-                    tags=("lean_obligation", "open_obligation"),
+        if include_fingerprints:
+            for rdir, files in sorted(run_dirs.items()):
+                rel_dir = rdir.relative_to(root).as_posix()
+                res = ingest_run_artifact(
+                    graph,
+                    repo_root=root,
+                    run_meta_path=files.get("run_meta.json"),
+                    results_path=files.get("RESULTS.json"),
+                    mode="exploratory",
+                    logical_prefix=f"proj:{proj_slug}:run:{_sha16(rel_dir)}",
                 )
-                graph.add_edge(onode.id, fnode.id, "derived_from", role="lean_source", recorded_at=_DET_TIME)
-                lean_obs += 1
-        commits = _scan_git_commits(graph, root, proj_slug, max_commits)
+                errors.extend(res["errors"])
+                runs += 1
+            for lp in lean_paths:
+                try:
+                    if lp.stat().st_size > _MAX_SCAN_BYTES:
+                        skipped_large += 1
+                        continue
+                    raw = lp.read_bytes()
+                except OSError as exc:
+                    errors.append({"file": str(lp), "kind": "lean_source", "error": f"READ_ERROR:{exc}"})
+                    continue
+                bref = graph.store_blob(raw)
+                rel_p = lp.relative_to(root).as_posix()
+                fnode = graph.add_node(
+                    logical_id=f"proj:{proj_slug}:lean_file:{rel_p}",
+                    recorded_at=_DET_TIME,
+                    media_type="text/x-lean",
+                    blob_ref=bref,
+                    payload={"kind": "lean_source", "project": proj_slug, "path": rel_p, "status": "OPEN_OBLIGATION"},
+                    tags=("lean_source", "open_obligation"),
+                )
+                lean_files += 1
+                src_sha = hashlib.sha256(raw).hexdigest()
+                text = raw.decode("utf-8", errors="replace")
+                for thm in dict.fromkeys(_LEAN_DECL_RE.findall(text)):
+                    onode = graph.add_node(
+                        logical_id=f"proj:{proj_slug}:lean:{rel_p}:{thm}",
+                        recorded_at=_DET_TIME,
+                        media_type="application/json",
+                        blob_ref=bref,
+                        payload={
+                            "kind": "proposition", "status": "OPEN_OBLIGATION",
+                            "statement": f"Lean declaration {thm} in {rel_p}",
+                            "formal": {
+                                "language": "lean4", "theorem": thm, "status": "OPEN_OBLIGATION",
+                                "source_path": rel_p, "source_sha256": src_sha,
+                            },
+                        },
+                        tags=("lean_obligation", "open_obligation"),
+                    )
+                    graph.add_edge(onode.id, fnode.id, "derived_from", role="lean_source", recorded_at=_DET_TIME)
+                    lean_obs += 1
+            commits = _scan_git_commits(graph, root, proj_slug, max_commits)
     n_after, e_after = _counts(graph)
     return {
-        "project_root": str(root), "project_slug": proj_slug, "docs_scanned": docs,
-        "runs_ingested": runs, "lean_files_scanned": lean_files, "lean_obligations_created": lean_obs,
-        "commits_scanned": commits, "skipped_large": skipped_large,
+        "project_root": str(root), "project_slug": proj_slug, "include_fingerprints": bool(include_fingerprints),
+        "docs_scanned": docs, "runs_ingested": runs, "lean_files_scanned": lean_files,
+        "lean_obligations_created": lean_obs, "commits_scanned": commits, "skipped_large": skipped_large,
         "nodes_created": n_after - n_before, "edges_created": e_after - e_before, "errors": errors,
     }
 

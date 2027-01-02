@@ -16,8 +16,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -819,3 +821,107 @@ def render_whitebox_delivery_card(
     for n in (notes or [])[:3]:
         lines.append(f"- {n}")
     return project_public_identities("\n".join(lines).rstrip() + "\n", state=state, for_tex=False)
+
+
+_SAFE_BINARY_ASSET_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".ico"})
+_BINARY_BLOAT_EXTS = frozenset({
+    ".pt", ".pth", ".ckpt", ".safetensors", ".npz", ".tar", ".gz", ".onnx", ".gguf", ".bin", ".h5", ".zip", ".7z",
+})
+_SECRET_FILE_RE = re.compile(
+    r"(?:^|/)(?:\.env(?:\..+)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|\.npmrc|\.pypirc|\.netrc|\.git-credentials|"
+    r".*\.(?:pem|key|p12|pfx)|.*(?:secret|credential|api_key|apikey|auth_token|access_token)s?\.(?:json|yaml|yml|toml|ini|cfg|txt))$",
+    re.I,
+)
+
+
+def write_cleanroom_zip_from_pack(
+    root: Path, pack: dict[str, Any], out_zip: Path, *,
+    domain_profile: str = "research", tombstones: list[dict[str, Any]] | None = None,
+    state: dict[str, Any] | None = None, audience: str = "peer_review",
+    allowlist: list[str] | None = None, max_file_bytes: int = 10 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Assemble a sanitized, portable `.zip` handoff bundle (zero host paths/secrets/weights/junctions)."""
+    allow_set = {a.replace("\\", "/").strip("/") for a in (allowlist or []) if a.strip()}
+    aud, out_p, tbs = (audience or "peer_review").strip().lower(), Path(out_zip).expanduser().resolve(), list(tombstones or [])
+    _san = lambda txt: (project_public_identities(s, state=state, for_tex=False) if state else s) if (s := sanitize_text_for_cleanroom(txt, project_root=root)) is not None else ""
+    readme_lines = [
+        f"# Research Handoff Guide — {root.name}", "",
+        f"> **Core Takeaway**: {pack['basis'].get('thesis') or 'Self-contained research handoff bundle (see GOAL.md).'}", "",
+        "## 1. Cold-Start Reading Order",
+        f"- **Domain Profile**: `{domain_profile}` (intended audience: `{aud}`).",
+        "- **Included Contents**: `semantic_ir_pack.md`, `manifest.json`, source code, and falsified dead ends.",
+        "- **Sanitization**: Host paths, symlinks/junctions, `.git` metadata, secrets, and `>10 MB` weight artifacts have been stripped.",
+    ]
+    if tbs:
+        readme_lines.extend(["", "## 2. Falsified Dead-Ends & Un-Prune Triggers"])
+        for tb in tbs[:10]:
+            readme_lines.append(
+                f"- **`{tb.get('id', '?')}`** `{tb.get('hypothesis') or tb.get('mechanism_class') or ''}` — "
+                f"falsified by `{tb.get('falsified_by') or tb.get('evidence_refs') or ''}`; "
+                f"un-prune iff `{tb.get('un_prune_trigger') or tb.get('human_summary') or ''}`"
+            )
+    included: list[str] = []
+    excluded: list[dict[str, str]] = []
+    skip_names = {".git", "__pycache__", ".pytest_cache", ".rds", "node_modules", ".venv", "venv", ".lake", "runs"}
+    fd, tmp_zip_str = tempfile.mkstemp(prefix="rds_cleanroom_", suffix=".zip")
+    os.close(fd)
+    tmp_zip = Path(tmp_zip_str)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("README_START_HERE.md", _san("\n".join(readme_lines) + "\n"))
+            zf.writestr("semantic_ir_pack.md", _san(pack["markdown"]))
+            included.extend(["README_START_HERE.md", "semantic_ir_pack.md"])
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                cur_d, kept_dirs = Path(dirpath), []
+                for dn in sorted(dirnames):
+                    dp = cur_d / dn
+                    if kfs.is_reparse_or_link(dp) or not dp.resolve().is_relative_to(root):
+                        excluded.append({"file": dp.relative_to(root).as_posix(), "reason": "symlink_or_reparse_escape"})
+                    elif dn not in skip_names:
+                        kept_dirs.append(dn)
+                dirnames[:] = kept_dirs
+                for fn in sorted(filenames):
+                    p = cur_d / fn
+                    rel = p.relative_to(root).as_posix()
+                    try:
+                        fst = os.lstat(p)
+                    except OSError:
+                        continue
+                    if p.is_symlink() or kfs.stat_is_reparse_or_link(fst, str(p)) or not p.resolve().is_relative_to(root):
+                        excluded.append({"file": rel, "reason": "symlink_or_reparse_escape"}); continue
+                    if p.resolve() in (out_p, tmp_zip.resolve()):
+                        continue
+                    if fn in skip_names or (set(p.relative_to(root).parts) & {".git", "__pycache__", ".pytest_cache"}):
+                        excluded.append({"file": rel, "reason": "vcs_or_cache_metadata"}); continue
+                    if _SECRET_FILE_RE.search(rel):
+                        excluded.append({"file": rel, "reason": "secret_or_credential"}); continue
+                    if (rel not in allow_set and (p.suffix.lower() in _BINARY_BLOAT_EXTS or fst.st_size > max_file_bytes)) or fst.st_size > max_file_bytes:
+                        excluded.append({"file": rel, "reason": "weight_or_size_cap"}); continue
+                    raw_bytes = p.read_bytes()
+                    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+                        try:
+                            zf.writestr(rel, _san(raw_bytes.decode("utf-16"))); included.append(rel); continue
+                        except UnicodeDecodeError:
+                            pass
+                    if b"\x00" not in raw_bytes[:8192]:
+                        try:
+                            zf.writestr(rel, _san(raw_bytes.decode("utf-8-sig"))); included.append(rel); continue
+                        except UnicodeDecodeError:
+                            pass
+                    if rel in allow_set or p.suffix.lower() in _SAFE_BINARY_ASSET_EXTS:
+                        zf.writestr(rel, raw_bytes); included.append(rel)
+                    else:
+                        excluded.append({"file": rel, "reason": "unsanitized_binary_excluded"})
+            manifest = {
+                "schema": "rds.cleanroom_handoff_manifest.v1", "audience": aud, "domain_profile": domain_profile,
+                "basis_sha16": pack["basis_sha16"], "evidence_sha16": pack["evidence_sha16"],
+                "manifest_counts": pack["manifest_counts"], "tombstones": tbs, "included_files": included, "excluded_files": excluded,
+            }
+            zf.writestr("manifest.json", _san(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"))
+            included.append("manifest.json")
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(tmp_zip), str(out_p))
+    finally:
+        if tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)
+    return {"ok": True, "zip_path": str(out_p), "audience": aud, "included_count": len(included), "excluded_count": len(excluded), "included_files": included, "excluded_files": excluded}

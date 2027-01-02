@@ -30,7 +30,6 @@ from rds.memory import frontier as _fr  # noqa: E402
 from rds.memory import taste as _taste  # noqa: E402
 from rds.memory import tracekb as _tkb  # noqa: E402
 
-main_timeline = _fr.main_timeline
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
 
 DEFAULT_ALIGNMENT_CFG: dict[str, Any] = {
@@ -511,65 +510,6 @@ def digest_frontier(
     return res
 
 
-def digest_timeline(*, hours: int = 72, limit: int = 18, model: str = "", project_root: Path | None = None, profile: dict[str, Any] | None = None, dry_run: bool = False, llm_caller: Any = None) -> dict[str, Any]:
-    root = Path(project_root).expanduser().resolve() if project_root else Path.cwd().resolve()
-    prof = profile if isinstance(profile, dict) else _profile.load_profile()
-    events = _fr.build_timeline(root, profile=prof, hours=hours, limit=limit).get("events") or []
-    target = resolve_worker_target(model=model, profile=prof, allow_network=(llm_caller is None))
-    dig = {"headline": "", "counter_intuitive": [], "collisions": [], "next_checks": []}
-    llm_error = ""
-    if events:
-        raw_txt = ""
-        if llm_caller is not None:
-            try:
-                raw_txt = str(llm_caller(json.dumps(events, ensure_ascii=False), target))
-            except Exception as exc:
-                llm_error = str(exc)[:300]
-        elif target["transport"] != "deterministic":
-            raw_txt, llm_error = _call_http_text(f"Summarize timeline JSON:\n{json.dumps(events, ensure_ascii=False)}", target)
-        parsed = _extract_json_payload(raw_txt) if raw_txt else None
-        if isinstance(parsed, dict) and parsed.get("headline"):
-            dig = {"headline": str(parsed["headline"])[:180], "counter_intuitive": [str(x)[:180] for x in (parsed.get("counter_intuitive") or [])[:3]], "collisions": [str(x)[:180] for x in (parsed.get("collisions") or [])[:3]], "next_checks": [str(x)[:180] for x in (parsed.get("next_checks") or [])[:3]]}
-        else:
-            dig["headline"] = f"[{events[0].get('track')}] {str(events[0].get('summary') or '')[:140]}"
-    out = {"generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "hours": hours, "event_count": len(events), "worker_model": target["model"], "worker_transport": target["transport"], "llm_error": llm_error, "digest": dig}
-    if not dry_run:
-        _fs.atomic_write_json(_last_path(root, "timeline"), out)
-        _fs.atomic_write_json(_status_path(root, "timeline"), {"kind": "timeline", "status": "done", "finished_at": out["generated_at"], "model": target["model"], "llm_error": llm_error})
-    return out
-
-
-def run_frontier_pulse(*, vault: Path | None = None, project_root: Path | None = None, topics: list[str] | None = None, days: int = 30, max_papers: int = 6, hours: int = 72, model: str = "", profile: dict[str, Any] | None = None, rebuild_hub: bool = True, hub_rebuilder: Callable[[Path], Any] | None = None, dry_run: bool = False, fetcher: Any = None, llm_caller: Any = None) -> dict[str, Any]:
-    prof = dict(profile) if isinstance(profile, dict) else dict(_profile.load_profile())
-    if vault is not None:
-        prof["vault"] = str(Path(vault).expanduser().resolve())
-    vpath = Path(str(prof.get("vault") or "")).expanduser() if prof.get("vault") else None
-    root = Path(project_root).expanduser().resolve() if project_root else Path.cwd().resolve()
-    pairs = [(t.split(":", 1)[0].strip() or "global", t.split(":", 1)[1].strip()) if ":" in t else ("global", t.strip()) for t in (topics or []) if str(t).strip()][:4]
-    runs, saved_tot = [], 0
-    for trk, qry in pairs:
-        res = digest_frontier(qry, days=days, max_papers=max_papers, track=trk, scope="vault" if (vpath and vpath.is_dir()) else "auto", model=model, project_root=root, profile=prof, dry_run=dry_run, fetcher=fetcher, llm_caller=llm_caller)
-        saved_tot += int(res.get("saved_count") or 0)
-        runs.append({"track": trk, "query": qry, "unseen": res.get("unseen_count", 0), "saved": res.get("saved_count", 0), "error": res.get("llm_error", "")})
-    tl_res = digest_timeline(hours=hours, model=model, project_root=root, profile=prof, dry_run=dry_run, llm_caller=llm_caller)
-    hub_html = ""
-    if rebuild_hub and not dry_run and vpath and vpath.is_dir():
-        if hub_rebuilder is not None:
-            hub_html = str(hub_rebuilder(vpath))
-        else:
-            import importlib
-
-            try:
-                _hub_mod = importlib.import_module("extras.ops.hub.collector")
-                hub_html = str(_hub_mod.write_hub(vpath))
-            except Exception:
-                hub_html = ""
-    pulse = {"generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "worker_model": tl_res.get("worker_model", "auto"), "topics_run": len(runs), "papers_saved": saved_tot, "frontier_runs": runs, "timeline_headline": (tl_res.get("digest") or {}).get("headline", ""), "hub_html": hub_html, "dry_run": dry_run}
-    if not dry_run:
-        _fs.atomic_write_json(((vpath / ".rds") if (vpath and vpath.is_dir()) else (root / ".rds")) / "frontier_pulse_last.json", pulse)
-    return pulse
-
-
 def spawn_async_job(kind: str, extra_args: list[str], *, project_root: Path | None = None) -> dict[str, Any]:
     root = (project_root or Path.cwd()).resolve()
     log_path = root / ".rds" / f"{kind}_digest_async.log"
@@ -652,7 +592,6 @@ def main_frontier(argv: list[str] | None = None) -> int:
     p_scan = sub.add_parser("scan"); p_scan.add_argument("--query", required=True); p_scan.add_argument("--days", type=int, default=90); p_scan.add_argument("--max-papers", type=int, default=10); p_scan.add_argument("--toolkit", default=""); p_scan.add_argument("--root", type=Path, default=None); p_scan.add_argument("--json", action="store_true")
     p_chk = sub.add_parser("check"); p_chk.add_argument("--query", required=True); p_chk.add_argument("--root", type=Path, default=None); p_chk.add_argument("--json", action="store_true")
     p_dig = sub.add_parser("digest"); p_dig.add_argument("--query", default=""); p_dig.add_argument("--days", type=int, default=90); p_dig.add_argument("--max-papers", type=int, default=8); p_dig.add_argument("--track", default=""); p_dig.add_argument("--model", default=""); p_dig.add_argument("--scope", choices=("auto", "vault", "project"), default="auto"); p_dig.add_argument("--async", dest="run_async", action="store_true"); p_dig.add_argument("--status", action="store_true"); p_dig.add_argument("--dry-run", action="store_true"); p_dig.add_argument("--root", type=Path, default=None); p_dig.add_argument("--json", action="store_true")
-    p_pul = sub.add_parser("pulse"); p_pul.add_argument("--vault", type=Path, default=None); p_pul.add_argument("--root", type=Path, default=None); p_pul.add_argument("--topic", action="append", default=[]); p_pul.add_argument("--days", type=int, default=30); p_pul.add_argument("--max-papers", type=int, default=6); p_pul.add_argument("--hours", type=int, default=72); p_pul.add_argument("--model", default=""); p_pul.add_argument("--no-hub", action="store_true"); p_pul.add_argument("--dry-run", action="store_true"); p_pul.add_argument("--json", action="store_true")
     p_al = sub.add_parser("align"); p_al.add_argument("query", nargs="?", default=""); p_al.add_argument("--days", type=int, default=365); p_al.add_argument("--max-papers", type=int, default=10); p_al.add_argument("--model", default=""); p_al.add_argument("--async", dest="run_async", action="store_true"); p_al.add_argument("--latest", action="store_true"); p_al.add_argument("--status", action="store_true"); p_al.add_argument("--no-save", action="store_true"); p_al.add_argument("--toolkit", default=""); p_al.add_argument("--dry-run", action="store_true"); p_al.add_argument("--root", type=Path, default=None); p_al.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     if args.cmd == "list":
@@ -687,10 +626,6 @@ def main_frontier(argv: list[str] | None = None) -> int:
             return 0
         res = digest_frontier(args.query, days=args.days, max_papers=args.max_papers, track=args.track, scope=args.scope, model=args.model, project_root=args.root, dry_run=args.dry_run)
         print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"FRONTIER DIGEST saved={res['saved_count']}")
-        return 0
-    if args.cmd == "pulse":
-        res = run_frontier_pulse(vault=args.vault, project_root=args.root, topics=args.topic, days=args.days, max_papers=args.max_papers, hours=args.hours, model=args.model, rebuild_hub=not args.no_hub, dry_run=args.dry_run)
-        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"FRONTIER PULSE topics={res['topics_run']} saved={res['papers_saved']}")
         return 0
     if args.cmd == "align":
         root = (args.root or Path.cwd()).resolve()

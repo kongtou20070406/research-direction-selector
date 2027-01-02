@@ -114,76 +114,9 @@ def test_openai_http_backend_read_only_and_workspace_write_guard(tmp_path, monke
     assert json.loads(out_r.read_text(encoding="utf-8")) == {"score_10": 7.5}
 
 
-def test_agent_report_json_and_fresh_home_setup_with_companions(tmp_path, monkeypatch, capsys):
-    # 1. --report-json is non-mutating and includes agent onboarding instructions
-    assert boot.main(["setup", "--report-json"]) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert "detected_provider" in report
-    assert "python_extras" in report
-    assert "companions_catalog" in report
-    assert "step_1_inspect" in report["agent_onboarding_guide"]
-
-    # 2. Brand-new external machine without ~/.claude/skills or Magpie auto-creates skill folder & installs requested packages
-    repo = tmp_path / "rds_repo"
-    (repo / "skills" / "paper-write").mkdir(parents=True)
-    (repo / "skills" / "paper-write" / "SKILL.md").write_text("---\nname: paper-write\n---\n", encoding="utf-8")
-    (repo / ".git" / "hooks").mkdir(parents=True)
-    home = tmp_path / "fresh_user"
-    (home / ".claude").mkdir(parents=True)  # Claude Code installed, but skills/ subdir never created yet
-
-    executed_cmds: list[list[str]] = []
-
-    def fake_install_runner(cmd, check=False, **kwargs):
-        executed_cmds.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(boot.shutil, "which", lambda name: "/usr/bin/npm" if name == "npm" else None)
-    monkeypatch.setattr(boot, "_detect_node_version", lambda: {"ok": True, "version": "22.14.0", "npm": True})
-    monkeypatch.setattr(
-        boot, "_detect_python_extras",
-        lambda: {
-            "core": {"installed": ["pytest"], "missing": []},
-            "paper": {"installed": [], "missing": ["pymupdf", "matplotlib"]},
-            "formal": {"installed": ["sympy"], "missing": ["z3-solver"]},
-        },
-    )
-    monkeypatch.setattr(boot.importlib.util, "find_spec", lambda name: None if name == "proofline" else object())
-
-    res = boot.run_setup(
-        home=home,
-        repo=repo,
-        preset="standard",
-        provider_backend="claude",
-        extras="paper,formal",
-        companions="proofline,obelisk",
-        pointer_path=home / ".config" / "rds" / "profile_path",
-        non_interactive=True,
-        runner=fake_install_runner,
-    )
-    assert res["ok"] and res["steps"] == 1
-    assert (home / ".claude" / "skills" / "paper-write").exists()
-    prof_data = json.loads(Path(res["profile_path"]).read_text(encoding="utf-8"))
-    assert prof_data["provider_backend"] == "claude"
-
-    flat_cmds = [" ".join(c) for c in executed_cmds]
-    assert any("pymupdf" in c and "z3-solver" in c for c in flat_cmds)
-    assert any("git+https://github.com/kongtou20070406/proofline.git" in c for c in flat_cmds)
-    assert any("@obelisk-apps/cli" in c for c in flat_cmds)
-
-    # sync_skills resolves direct agent links cleanly without Magpie
-    links, copies = sync_skills.load_targets(repo=repo, home=home)
-    assert copies == {}
-    assert links["paper-write"] == [home / ".claude" / "skills" / "paper-write"]
-    assert sync_skills.link_state(links["paper-write"][0], repo / "skills" / "paper-write") == "linked"
-
-
 def test_rds_cli_subcommands(tmp_path, capsys):
     assert rds_cli.main(["--help"]) == 0
-    assert "setup" in capsys.readouterr().out
-
-    assert rds_cli.main(["env"]) == 0
-    env_json = json.loads(capsys.readouterr().out)
-    assert env_json["python"]["ok"]
+    assert "init" in capsys.readouterr().out
 
     proj = tmp_path / "demo_probe"
     assert rds_cli.main(["init", str(proj), "--mode", "probe"]) == 0
@@ -195,7 +128,6 @@ def test_rds_cli_subcommands(tmp_path, capsys):
 
 def test_external_en_user_gets_explicit_only_boost_and_capped_routing(tmp_path, monkeypatch):
     from rds.kernel import router as sr
-    from rds.memory import taste as eb
 
     prof = tmp_path / "ext_profile.json"
     prof.write_text(json.dumps({"locale": "en", "gpt_boost": {"until": "2099-01-01"}}), encoding="utf-8")
@@ -203,20 +135,6 @@ def test_external_en_user_gets_explicit_only_boost_and_capped_routing(tmp_path, 
     monkeypatch.delenv("RDS_LOCAL_OVERRIDES", raising=False)
     rds_profile._load_cached.cache_clear()
     assert rds_profile.active_gpt_boost() == {}
-
-    proj = tmp_path / "ext_repo"
-    (proj / ".agents").mkdir(parents=True)
-    (proj / "STATUS.md").write_text("<!-- START -->\n- Step 1 active\n<!-- END -->\n", encoding="utf-8")
-    (proj / ".agents" / "brief.json").write_text(json.dumps({
-        "project": "ext_repo",
-        "mode": "probe",
-        "checklist": "- Run minimal probe",
-        "status": {"file": "STATUS.md", "start": "<!-- START", "end": "<!-- END"},
-        "knowledge": [],
-    }), encoding="utf-8")
-    brief = eb.build_brief(proj, prompt="start probe")
-    assert "Main: Step 1 active" in brief and "G-03" not in brief
-    assert "STATUS 自动区" not in brief
 
     routed = sr.match_skills("Revise abstract, draw a figure diagram, fix overfull hbox table overflow, and run an experiment")
     assert len(routed) <= 2

@@ -19,7 +19,6 @@ if str(SCRIPTS) not in sys.path:
 
 from rds.compute import exec as rds_exec  # noqa: E402  # noqa: E402
 from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
-import rds_swarm_mcp  # noqa: E402
 from rds.compute import swarm_runner as runner_mod  # noqa: E402  # noqa: E402
 from rds.compute import swarm_store as store  # noqa: E402  # noqa: E402
 
@@ -414,24 +413,12 @@ def test_cli_mcp_swarm_health_roundtrip_and_charter_caps(tmp_path: Path, capsys:
     assert hl_out["ok"] is True and hl_out["command"] == "swarm.health"
     assert hl_out["needs_user_alert"] is False
 
-    tools = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
-    tool_map = {t["name"]: t for t in tools}
-    assert "swarm_health" in tool_map
-    assert "global_token_budget" in tool_map["swarm_init"]["inputSchema"]["properties"]
-
-    mcp_res = rds_swarm_mcp.dispatch_tool(
-        "swarm_health", {"swarm_id": sid, "stall_sec": 60, "auto_trip_budget": False}, db_path=dbp,
-    )
-    assert mcp_res["ok"] is True and mcp_res["command"] == "swarm.health"
-
     for rel in (
         "rds/compute/exec.py",
         "rds/compute/harness.py",
         "rds/compute/swarm_store.py",
         "rds/compute/swarm_runner.py",
         "rds/compute/swarm_engine.py",
-        "rds/compute/swarm_engine.py",
-        "scripts/rds_swarm_mcp.py",
     ):
         lines = (ROOT / rel).read_text(encoding="utf-8").splitlines()
         assert len(lines) <= 1000, f"{rel} exceeded 1000-line Charter cap ({len(lines)}L)"

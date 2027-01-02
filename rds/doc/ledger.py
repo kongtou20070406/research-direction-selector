@@ -1,8 +1,7 @@
-"""Monotonic cumulative issue ledger, author locks, Freeze-the-Claim & prior-art dossier (`rds.doc.ledger`).
+"""Monotonic cumulative issue ledger, author locks & Freeze-the-Claim (`rds.doc.ledger`).
 
-Unifies `rds_issue_ledger.py`, `rds_issue_reconcile.py`, and claims/voice/prior-art/ingest logic from
-`rds_paper_claims.py` without circular imports. Uses `rds.kernel.fs`, `rds.kernel.workspace`,
-`rds.doc.tex_parse`, and `rds.memory.frontier`.
+Unifies `rds_issue_ledger.py`, `rds_issue_reconcile.py`, and claims tracking from `rds_paper_claims.py`
+without circular imports. Uses `rds.kernel.fs`, `rds.kernel.workspace`, and `rds.doc.tex_parse`.
 """
 
 from __future__ import annotations
@@ -18,10 +17,6 @@ from typing import Any, Sequence
 from rds.doc import tex_parse
 from rds.kernel import fs as _fs
 from rds.kernel import workspace as _ws
-import importlib as _importlib
-
-def _frontier_mod():
-    return _importlib.import_module('rds.memory.frontier')
 
 SCHEMA_VERSION = "rds-issue-ledger/v1"
 ISSUE_STATUSES = frozenset({"open", "fixed_unverified", "verified_closed", "regressed", "wontfix"})
@@ -42,13 +37,6 @@ CLAIM_VERDICTS = frozenset({"supported", "qualifier_drifted", "partial_evidence"
 OUTLINE_FLAGS = frozenset({"ok", "missing_bridge", "redundant", "misplaced", "multi_job"})
 EVIDENCE_KINDS = frozenset({"table", "figure", "theorem", "experiment", "citation", "ablation", "other"})
 MAX_VOICE_ANCHORS = 6
-_STOP_WORDS = frozenset({
-    "the", "and", "for", "with", "that", "this", "from", "into", "over", "under", "using", "based",
-    "method", "model", "models", "paper", "approach", "learning", "neural", "network", "networks",
-    "data", "results", "show", "shows", "across", "without", "towards", "via", "our", "are", "was",
-})
-_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}")
-_TITLE_RE = re.compile(r"\\title(?:\[[^\]]*\])?\{([^}]{4,240})\}", re.S)
 
 FORMATIVE_REVIEW_CLAUSE = (
     "AAAI-26 NO-SCORE FORMATIVE DIAGNOSTIC MODE (ANTI-PAPER-LAUNDERING):\n"
@@ -596,61 +584,6 @@ def check_ledger_deterministic(
     }
 
 
-def format_claims_and_voice_for_brief(ledger: dict[str, Any]) -> str:
-    claims = [c for c in (ledger.get("claims") or []) if isinstance(c, dict) and c.get("status") != "retracted"]
-    anchors = [v for v in (ledger.get("voice_anchors") or []) if isinstance(v, dict)]
-    lines: list[str] = []
-    if claims:
-        lines.append(f"### Frozen Claim-Evidence Contracts ({len(claims)} — DO NOT DRIFT QUALIFIERS OR DROP GROUNDING)")
-        for c in claims[:20]:
-            q_parts = [f"{k}={v}" for k, v in _norm_qualifiers(c.get("qualifiers")).items() if v]
-            q_s = (' | Qualifiers: ' + ', '.join(q_parts)) if q_parts else ''
-            lines.append(f"- **{c['id']}**: {c.get('proposition', '')}{q_s} | Evidence: {c.get('evidence_ref') or 'unset'} [{c.get('grounding', 'G2')}]")
-    if anchors:
-        lines.append(f"### Author Voice & Framing Anchors ({len(anchors)} — EMULATE THIS REGISTER)")
-        for v in anchors[-MAX_VOICE_ANCHORS:]:
-            v_note = f" ({v['note']})" if v.get("note") else ""
-            lines.extend([
-                f"- **{v['id']}** [{v.get('scope', 'global')}]{v_note}:",
-                f'  - Avoid : "{v.get("before", "")}"',
-                f'  - Prefer: "{v.get("after", "")}"',
-            ])
-    return "\n".join(lines) + ("\n" if lines else "")
-
-
-def format_ledger_for_brief(ledger: dict[str, Any]) -> str:
-    active_locks = [lk for lk in (ledger.get("locks") or []) if isinstance(lk, dict) and lk.get("active", True)]
-    issues = [it for it in (ledger.get("issues") or []) if isinstance(it, dict) and it.get("status") != "wontfix"]
-    extra_md = format_claims_and_voice_for_brief(ledger).rstrip()
-    if not active_locks and not issues and not extra_md:
-        return ""
-    open_reg = sorted(
-        [it for it in issues if it.get("status") in ("regressed", "open")],
-        key=lambda x: (0 if x.get("status") == "regressed" else 1, -int(x.get("recurrence_count") or 0), str(x.get("id") or "")),
-    )
-    closed = [it for it in issues if it.get("status") in _CLOSED_STATUSES]
-    lines = ["## Cumulative Anti-Regression Ledger (Target ALL Items in One Pass)"]
-    if active_locks:
-        lines.append("### Immutable Author Locks (NEVER VIOLATE)")
-        for lk in active_locks[:20]:
-            ex = f' | exact="{str(lk["exact"])[:80]}"' if lk.get("exact") else ""
-            lines.append(f"- **{lk['id']}** [{lk.get('target', 'other')}]: {lk.get('rule', '')}{ex}")
-    if open_reg:
-        lines.append(f"### Open & Regressed Issues ({len(open_reg)} — FIX ALL IN THIS PASS)")
-        for it in open_reg[:30]:
-            st_lbl = f"REGRESSED x{int(it.get('recurrence_count') or 0)}" if it.get("status") == "regressed" else "OPEN"
-            rl = f" | Rule: {it['rule']}" if it.get("rule") else ""
-            lines.append(f"- **{it['id']}** [{st_lbl} | {it.get('scope', 'global')} | {it.get('kind', 'other')}]: {it.get('summary', '')}{rl}")
-    if closed:
-        lines.append(f"### Verified-Closed Invariants ({len(closed)} — DO NOT REGRESS)")
-        for it in closed[:25]:
-            kp = f" | Keep: {it['rule']}" if it.get("rule") else ""
-            lines.append(f"- **{it['id']}** [CLOSED | {it.get('scope', 'global')}]: {it.get('summary', '')}{kp}")
-    if extra_md:
-        lines.append(extra_md)
-    return "\n".join(lines) + "\n"
-
-
 def select_claims_for_prompt(ledger: dict[str, Any], *, max_claims: int = 30, max_chars: int = 5_000) -> tuple[str, list[str]]:
     claims = [c for c in (ledger.get("claims") or []) if isinstance(c, dict) and c.get("status") != "retracted"]
     if not claims:
@@ -733,201 +666,6 @@ def load_ledger_prompt_context(target: Path) -> tuple[dict[str, Any] | None, str
     return (ledger, format_ledger_for_reader_prompt(ledger)) if existed else (None, "")
 
 
-def load_ledger_brief_payload(paper_dir: Path | None) -> dict[str, Any] | None:
-    if paper_dir is None:
-        return None
-    ledger, lpath, existed = load_ledger(paper_dir)
-    if not existed:
-        return None
-    return {"path": str(lpath), "loaded": True, "locks": ledger.get("locks") or [], "issues": ledger.get("issues") or [], "markdown": format_ledger_for_brief(ledger)}
-
-
-def build_prior_art_dossier(target: Path, manuscript_text: str, *, max_items: int = 6, live_arxiv: bool = False) -> tuple[list[dict[str, Any]], str]:
-    resolved = target.expanduser().resolve()
-    pdir = resolved if resolved.is_dir() else resolved.parent
-    ws = _ws.discover_workspace(pdir)
-    proj = Path(ws["project_root"]).resolve() if ws.get("project_root") else pdir
-    m = _TITLE_RE.search(manuscript_text or "")
-    title = re.sub(r"\s+", " ", re.sub(r"\\[a-zA-Z]+\{([^}]*)\}", r"\1", m.group(1))).strip() if m else ""
-    counts: dict[str, int] = {}
-    for tok in _WORD_RE.findall(f"{title} {(manuscript_text or '')[:3500]}"):
-        if (low := tok.lower()) not in _STOP_WORDS and len(low) >= 4:
-            counts[low] = counts.get(low, 0) + (3 if low in title.lower() else 1)
-    terms = [k for k, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]]
-    if not terms:
-        return [], ""
-    query_str = " ".join(terms[:6])
-    entries, seen_keys = [], set()
-    for root_cand in dict.fromkeys((pdir, pdir.parent, proj)):
-        for row in _frontier_mod().load_frontier(root_cand):
-            ek = _frontier_mod().normalize_paper_id(str(row.get("id") or row.get("title") or ""))
-            if ek and ek not in seen_keys:
-                seen_keys.add(ek)
-                entries.append(row)
-    _fm = _frontier_mod()
-    scored = [
-        (sc, r) for r in entries
-        if (sc := _fm._score_tokens(query_str, f"{r.get('title', '')} {r.get('finding', '')} {r.get('mechanism', '')} {r.get('tags', '')}")) > 0
-    ]
-    scored.sort(key=lambda x: (x[0], str(x[1].get("date") or ""), str(x[1].get("title") or "")), reverse=True)
-    picks = [
-        {
-            "id": str(r.get("id") or ""), "title": str(r.get("title") or "").strip()[:140],
-            "date": str(r.get("date") or ""), "finding": str(r.get("finding") or r.get("mechanism") or "").strip()[:220],
-            "source": "frontier_local",
-        }
-        for _, r in scored[:max_items]
-    ]
-    if live_arxiv and len(picks) < max_items:
-        seen_ids = {_fm.normalize_paper_id(p["id"] or p["title"]) for p in picks}
-        try:
-            fetched = _fm.fetch_arxiv_recent(title or query_str, days=365, max_results=max_items, timeout=12)
-        except Exception:
-            fetched = []
-        for fr in fetched:
-            key = _fm.normalize_paper_id(str(fr.get("id") or fr.get("title") or ""))
-            if key and key not in seen_ids:
-                seen_ids.add(key)
-                picks.append({
-                    "id": str(fr.get("id") or ""), "title": str(fr.get("title") or "").strip()[:140],
-                    "date": str(fr.get("date") or ""), "finding": str(fr.get("summary") or fr.get("finding") or "").strip()[:220],
-                    "source": "arxiv_live",
-                })
-                if len(picks) >= max_items:
-                    break
-    if not picks:
-        return [], ""
-    lines = [
-        "--- GROUNDED PRIOR-ART DOSSIER (EXTERNAL PUBLISHED WORK ONLY) ---",
-        "Use these verified published papers to check baseline fairness, novelty framing, and field conventions "
-        "(do NOT fabricate unseen field norms; flag strawman baselines if a cited prior already uses a stronger setup):",
-    ]
-    for p in picks:
-        pid = f"[{p['id']}] " if p.get("id") else ""
-        pdt = f" ({str(p['date'])[:10]})" if p.get("date") else ""
-        lines.append(f"  - {pid}{p['title']}{pdt}: {p['finding']}")
-    lines.append("--- END PRIOR-ART DOSSIER ---")
-    return picks, "\n".join(lines)[:3_500]
-
-
-def prepare_review_context(
-    target: Path, text: str, *, iso_dir: Path, with_prior_art: bool = True, live_prior_art: bool = False
-) -> tuple[list[dict[str, Any]], str, dict[str, Any], str]:
-    pa_items, pa_text = build_prior_art_dossier(target, text, live_arxiv=live_prior_art) if with_prior_art else ([], "")
-    if pa_text:
-        (iso_dir / "prior_art_dossier.md").write_text(pa_text + "\n", encoding="utf-8")
-    ledger_obj, _, _ = load_ledger(target)
-    return pa_items, pa_text, ledger_obj, format_claims_for_prompt(ledger_obj)
-
-
-def reconcile_reader_with_ledger(
-    target: Path, *, manuscript_sha: str, main_text: str, global_raw: Any,
-    defect_families: list[dict[str, Any]], unresolved_provenance: list[dict[str, Any]],
-    sync_ledger: bool = True, audited_issue_ids: Sequence[str] | None = None, audited_lock_ids: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Reconcile Stage 2 semantic verdicts + 0-token guards with `.rds/issue_ledger.json` (fail-closed)."""
-    ledger, lpath, existed = load_ledger(target)
-    det = check_ledger_deterministic(target, main_text=main_text, update_on_regression=False, manuscript_sha=manuscript_sha)
-    det_reg_ids = {r["id"].upper() for r in det["regressions"]}
-    det_open_ids = {r["id"].upper() for r in det["open_guard_hits"]}
-    det_lock_ids = {b["id"].upper() for b in det["lock_breaches"]}
-    active_locks = [lk for lk in ledger["locks"] if isinstance(lk, dict) and lk.get("active", True)]
-    audit_issues = [it for it in ledger["issues"] if isinstance(it, dict) and it.get("status") in _ACTIVE_AUDIT_STATUSES]
-    if audited_issue_ids is None or audited_lock_ids is None:
-        _, p_iss, p_lk = select_ledger_for_reader_prompt(ledger)
-    else:
-        p_iss, p_lk = list(audited_issue_ids), list(audited_lock_ids)
-    exp_iss = {i.strip().upper() for i in (p_iss if audited_issue_ids is None else audited_issue_ids)}
-    exp_lk = {k.strip().upper() for k in (p_lk if audited_lock_ids is None else audited_lock_ids)}
-
-    def _parse_map(raw: Any, valid: frozenset[str]) -> dict[str, dict[str, str]]:
-        return {
-            str(x["id"]).strip().upper(): {"verdict": v, "evidence": str(x.get("evidence") or "").strip()[:200]}
-            for x in (raw if isinstance(raw, list) else [])
-            if isinstance(x, dict) and x.get("id") and (v := str(x.get("verdict") or "").strip().lower()) in valid
-        }
-    lv_map = _parse_map(global_raw.get("ledger_verdicts") if isinstance(global_raw, dict) else None, LEDGER_VERDICTS)
-    lk_map = _parse_map(global_raw.get("lock_verdicts") if isinstance(global_raw, dict) else None, LOCK_VERDICTS)
-    missing_iss = [str(it["id"]) for it in audit_issues if str(it["id"]).upper() in exp_iss and str(it["id"]).upper() not in lv_map]
-    missing_lk = [str(lk["id"]) for lk in active_locks if str(lk["id"]).upper() in exp_lk and str(lk["id"]).upper() not in lk_map]
-    omitted_iss = [str(it["id"]) for it in audit_issues if str(it["id"]).upper() not in exp_iss]
-    omitted_lk = [str(lk["id"]) for lk in active_locks if str(lk["id"]).upper() not in exp_lk]
-    violated_lk = [str(lk["id"]) for lk in active_locks if lk_map.get(str(lk["id"]).upper(), {}).get("verdict") == "violated" or str(lk["id"]).upper() in det_lock_ids]
-    regressed_ids: list[str] = []
-    closed_ids: list[str] = []
-    false_overrides: list[str] = []
-    upserted_ids: list[str] = []
-    now, mutated = _utc_now(), False
-    for it in audit_issues:
-        iid, prev_st, sem = str(it["id"]).upper(), str(it.get("status") or "open"), lv_map.get(str(it["id"]).upper())
-        sem_v, ev = (sem["verdict"], sem["evidence"]) if sem else ("", "")
-        if prev_st in _CLOSED_STATUSES:
-            if sem_v in ("regressed", "still_open") or iid in det_reg_ids:
-                regressed_ids.append(str(it["id"]))
-                if sync_ledger:
-                    _apply_issue_mark(it, "regressed", note=ev or "regression detected", source="reader", now=now, manuscript_sha=manuscript_sha)
-                    mutated = True
-            elif prev_st == "fixed_unverified" and sem_v in ("holds", "fixed") and iid not in det_reg_ids and iid not in det_open_ids:
-                closed_ids.append(str(it["id"]))
-                if sync_ledger:
-                    _apply_issue_mark(it, "verified_closed", note=ev or "verified closed", source="reader", now=now, manuscript_sha=manuscript_sha)
-                    mutated = True
-        elif sem_v == "fixed":
-            if iid in det_open_ids:
-                false_overrides.append(str(it["id"]))
-            else:
-                closed_ids.append(str(it["id"]))
-                if sync_ledger:
-                    _apply_issue_mark(it, "verified_closed", note=ev or "verified fixed", source="reader", now=now, manuscript_sha=manuscript_sha)
-                    mutated = True
-    for fam in defect_families:
-        if not isinstance(fam, dict) or not str(fam.get("family") or "").strip():
-            continue
-        fkey = _slug_key(str(fam["family"]))
-        if not sync_ledger:
-            for ex in ledger["issues"]:
-                if fkey and _slug_key(str(ex.get("family_key") or "")) == fkey and ex.get("status") in _CLOSED_STATUSES and str(ex["id"]) not in regressed_ids:
-                    regressed_ids.append(str(ex["id"]))
-            continue
-        secs = fam.get("sections") if isinstance(fam.get("sections"), list) else []
-        item, created, reg_hit = _upsert_family_issue(
-            ledger, family_key=str(fam["family"]), kind=str(fam.get("kind") or "other").strip().lower(),
-            scope=", ".join(str(s) for s in secs[:3]) or "global",
-            summary=str(fam.get("summary") or fam["family"]).strip(),
-            source="reader", manuscript_sha=manuscript_sha, now=now,
-        )
-        if created:
-            upserted_ids.append(str(item["id"])); mutated = True
-        if reg_hit and str(item["id"]) not in regressed_ids:
-            regressed_ids.append(str(item["id"])); mutated = True
-    if sync_ledger:
-        for up in unresolved_provenance:
-            if not isinstance(up, dict) or not str(up.get("item") or "").strip():
-                continue
-            item_name = str(up["item"]).strip()
-            item, created, reg_hit = _upsert_family_issue(
-                ledger, family_key=f"provenance_{item_name}", kind="setup",
-                scope=str(up.get("location") or "global").strip(),
-                summary=f"Unresolved provenance: {item_name} ({str(up.get('needed') or 'verify source').strip()})",
-                source="reader", manuscript_sha=manuscript_sha, now=now,
-            )
-            if created:
-                upserted_ids.append(str(item["id"])); mutated = True
-            if reg_hit and str(item["id"]) not in regressed_ids:
-                regressed_ids.append(str(item["id"])); mutated = True
-        if mutated or (not existed and upserted_ids):
-            save_ledger_atomic(lpath, ledger)
-    complete = not missing_iss and not missing_lk
-    return {
-        "ok": complete and not regressed_ids and not violated_lk, "complete": complete, "ledger_existed_before": existed,
-        "ledger_path": str(lpath), "audited_issues": len(audit_issues) - len(omitted_iss), "audited_locks": len(active_locks) - len(omitted_lk),
-        "total_active_issues": len(audit_issues), "total_active_locks": len(active_locks), "omitted_ledger_ids": omitted_iss,
-        "omitted_lock_ids": omitted_lk, "regressed_ids": regressed_ids, "violated_lock_ids": violated_lk,
-        "missing_ledger_ids": missing_iss, "missing_lock_ids": missing_lk, "closed_ids": closed_ids,
-        "false_closure_overrides": false_overrides, "upserted_ids": upserted_ids, "deterministic_check": det,
-    }
-
-
 def reconcile_claims_with_ledger(
     target: Path, *, claim_rows: list[dict[str, Any]], main_text: str, audited_claim_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
@@ -990,7 +728,3 @@ def __getattr__(name: str) -> Any:
         import importlib
         return getattr(importlib.import_module("rds.doc.review_prefix"), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def main(argv: list[str] | None = None) -> int:
-    return _importlib.import_module("rds.doc.ledger_cli").main(argv)

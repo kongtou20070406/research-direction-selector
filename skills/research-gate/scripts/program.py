@@ -9,7 +9,7 @@ if _ROOT not in sys.path:
 from rds.solve.program import *  # noqa: F401,F403
 from rds.solve.program import main  # noqa: F401
 from rds.solve.program_ops import (  # noqa: F401
-    check_prior_art, decompose_proposition, freeze_handoff,
+    check_prior_art, decompose_proposition,
     pack_handoff, split_goal_or_proposition, verify_handoff,
 )
 if __name__ == "__main__":

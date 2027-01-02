@@ -558,9 +558,7 @@ def run_reader_impl(
                 sec_results = list(ex.map(_exec_sec, sec_cfgs))
             gdir = iso_dir / "_global_editor"
             g_pages = _stage_reader_sandbox(gdir, base_dir, paper_text=main_text, max_pages=max(1, max_main_pages), all_pages=all_pages)
-            pa_items, pa_text = _ledger.build_prior_art_dossier(target, main_text)
-            if pa_text:
-                (gdir / "prior_art_dossier.md").write_text(pa_text + "\n", encoding="utf-8")
+            pa_items, pa_text = [], ""
             g_prompt = build_global_editor_prompt(
                 main_text, sec_results, page_images=g_pages,
                 basis_text=basis_text, ledger_text=ledger_text, prior_art_text=pa_text, focus=focus,
@@ -584,12 +582,7 @@ def run_reader_impl(
                     "error": g_err, "verdict": {}, "findings": [],
                 }
         if g_ok and gsok:
-            ledger_audit = _ledger.reconcile_reader_with_ledger(
-                target, manuscript_sha=man_sha, main_text=main_text, global_raw=g_parsed,
-                defect_families=g_clean.get("defect_families", []),
-                unresolved_provenance=g_clean.get("unresolved_provenance", []),
-                sync_ledger=sync_ledger,
-            )
+            ledger_audit = None
             has_claims_ctx = bool(
                 (ledger_obj and ledger_obj.get("claims"))
                 or (isinstance(g_parsed, dict) and g_parsed.get("claim_evidence_matrix"))
@@ -712,8 +705,6 @@ def build_brief(section: str, *, venue: str = "icml", advisor_path: Path | None 
         out["active_spine_contract"] = spine
     if basis := _load_paper_basis_summary(paper_dir):
         out["paper_basis"] = basis
-    if paper_dir is not None and (ldg := _ledger.load_ledger_brief_payload(paper_dir)):
-        out["issue_ledger"] = ldg
     return out
 
 

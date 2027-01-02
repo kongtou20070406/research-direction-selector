@@ -25,8 +25,6 @@ from rds.memory import obelisk as obelisk_cli  # noqa: E402  # noqa: E402
 from rds.compute import quota as quota_router  # noqa: E402  # noqa: E402
 from rds.compute import quota as quota_store  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-from rds.compute import fleet as cf  # noqa: E402  # noqa: E402
-from rds.compute import fleet as cl  # noqa: E402  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
 from rds.memory import frontier_align as fa  # noqa: E402  # noqa: E402
 from rds.memory import frontier_align as rds_frontier_cli  # noqa: E402  # noqa: E402
@@ -36,11 +34,9 @@ from rds.compute import harness_route as hr  # noqa: E402  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
 from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
 from rds.compute import swarm_iface as rds_swarm_cli  # noqa: E402  # noqa: E402
-import rds_swarm_mcp  # noqa: E402
 from rds.compute import swarm_runner as rds_swarm_runner  # noqa: E402  # noqa: E402
 from rds.compute import swarm_store as sw_store  # noqa: E402  # noqa: E402
 from rds.compute import swarm_engine as rds_swarm_tree  # noqa: E402  # noqa: E402
-from rds.kernel import update as rds_update  # noqa: E402  # noqa: E402
 from rds.kernel import workspace as rds_workspace  # noqa: E402  # noqa: E402
 import sync_skills  # noqa: E402
 
@@ -206,41 +202,6 @@ def test_p1_workspace_status_colon_brief_project_and_git_oserror(tmp_path: Path,
 
 
 # P1: rds_compute_fleet exclusive CPU lease not shadowed by additive lease
-
-def test_p1_compute_fleet_exclusive_cpu_lease_not_shadowed(tmp_path: Path):
-    lpath = tmp_path / "leases.json"
-    fleet = [{
-        "name": "local", "transport": "local", "reachable": True,
-        "cpu_logical": 16, "load_1m": 1.0, "ram_avail_gb": 64.0, "gpus": [],
-    }]
-    # Exclusive CPU lease (cpu_cores=0, ram_gb=0) followed by additive CPU lease (cpu_cores=2)
-    r1 = cl.reserve_slot("local", None, task="excl", owner="owner-a", cpu_cores=0, ram_gb=0.0, lease_path=lpath, pid=None)
-    assert r1["ok"]
-    # Simulate an existing additive lease alongside the exclusive lease in the same file
-    leases = cl.load_leases(lease_path=lpath)
-    add_lease = dict(leases[0], lease_id="add-1", owner="owner-b", task="additive", cpu_cores=2, ram_gb=2.0)
-    leases.append(add_lease)
-    cl._save_raw_leases(lpath, leases)
-
-    # Positive: third owner MUST still be blocked by owner-a's exclusive lease
-    blocked = cf.preflight_compute(
-        gpus_needed=0, min_cpu=1, owner="owner-c", reserve=False, lease_path=lpath, fleet_override=fleet,
-    )
-    assert not blocked["ok"]
-    assert any("owner-a" in c for c in blocked["conflicts"])
-
-    # Negative control 1: same owner (owner-a) is NOT self-blocked
-    same_owner = cf.preflight_compute(
-        gpus_needed=0, min_cpu=1, owner="owner-a", reserve=False, lease_path=lpath, fleet_override=fleet,
-    )
-    assert same_owner["ok"]
-
-    # Negative control 2: after releasing exclusive lease, additive lease alone leaves capacity for owner-c
-    cl.release_slot(r1["lease"]["lease_id"], lease_path=lpath)
-    allowed = cf.preflight_compute(
-        gpus_needed=0, min_cpu=2, owner="owner-c", reserve=False, lease_path=lpath, fleet_override=fleet,
-    )
-    assert allowed["ok"]
 
 
 # P1: rds_swarm 3 races (kill/prune/health pid re-read, launch_id guard, pending_mentions drain)
@@ -586,151 +547,11 @@ def test_p1_harness_gemini_delta_stream_and_stderr_tail_classification(tmp_path:
 
 # P1: rds_swarm_mcp._read_message arbitrary header order
 
-def test_p1_swarm_mcp_read_message_header_order_and_validation():
-    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
-
-    # Positive 1: Content-Type before lowercase content-length
-    raw_ct_first = (
-        b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
-        + f"content-length: {len(payload)}\r\n\r\n".encode("ascii")
-        + payload
-    )
-    msg, framed = rds_swarm_mcp._read_message(io.BytesIO(raw_ct_first))
-    assert framed is True and msg == {"jsonrpc": "2.0", "id": 1, "method": "ping"}
-
-    # Positive 2: Content-Length first
-    raw_cl_first = f"Content-Length: {len(payload)}\r\nContent-Type: application/json\r\n\r\n".encode("ascii") + payload
-    msg2, framed2 = rds_swarm_mcp._read_message(io.BytesIO(raw_cl_first))
-    assert framed2 is True and msg2 == msg
-
-    # Positive 3: unframed JSONL
-    msg3, framed3 = rds_swarm_mcp._read_message(io.BytesIO(payload + b"\n"))
-    assert framed3 is False and msg3 == msg
-
-    # Negative: missing Content-Length raises ValueError
-    raw_missing = b"Content-Type: application/json\r\n\r\n" + payload
-    with pytest.raises(ValueError, match="Content-Length"):
-        rds_swarm_mcp._read_message(io.BytesIO(raw_missing))
-
-    # Negative: negative Content-Length raises ValueError
-    raw_neg = b"Content-Length: -5\r\n\r\n"
-    with pytest.raises(ValueError, match="Content-Length"):
-        rds_swarm_mcp._read_message(io.BytesIO(raw_neg))
-
 
 # P1: rds_update _probe_self + branch guard + sync_commands_cli
 
-def test_p1_rds_update_probe_self_branch_guard_and_sync_hooks(tmp_path: Path, monkeypatch):
-    fake_repo = tmp_path / "rds_repo"
-    fake_repo.mkdir()
-    (fake_repo / "pyproject.toml").write_text('[project]\nname = "rds"\nversion = "99.0.0"\n', encoding="utf-8")
-    (fake_repo / "companions.json").write_text(
-        json.dumps({"self": {"name": "rds", "branch": "main"}, "companions": {}}),
-        encoding="utf-8",
-    )
-
-    def _mk_git_runner(branch: str):
-        def _run(cmd, **_kw):
-            if "rev-parse" in cmd and "--is-inside-work-tree" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
-            if "rev-parse" in cmd and "--abbrev-ref" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{branch}\n", stderr="")
-            if "rev-parse" in cmd and "--short" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="abc1234\n", stderr="")
-            if "status" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-            if "pull" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="Already up to date.\n", stderr="")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-        return _run
-
-    # Positive: _probe_self uses caller profile + fake_repo pyproject version
-    rep_old = rds_update.check_updates(
-        repo_root=fake_repo, only=["rds"], profile={"rds_version": "1.0.0"}, runner=_mk_git_runner("main"),
-    )
-    assert rep_old["components"][0]["profile_upgrade"]["needed"] is True
-
-    # Negative: matching profile version reports needed=False
-    rep_cur = rds_update.check_updates(
-        repo_root=fake_repo, only=["rds"], profile={"rds_version": "99.0.0"}, runner=_mk_git_runner("main"),
-    )
-    assert rep_cur["components"][0]["profile_upgrade"]["needed"] is False
-
-    # Negative: apply_updates fails closed on clean feature branch
-    res_wrong = rds_update.apply_updates(
-        repo_root=fake_repo, only=["rds"], profile={"rds_version": "99.0.0"},
-        sync_comp_skills=False, runner=_mk_git_runner("feat/topic"),
-    )
-    assert res_wrong["ok"] is False
-    assert res_wrong["actions"][0]["action"] == "skipped_wrong_branch"
-
-    # Positive: apply_updates on main invokes sync_copies + sync_commands_cli + auto_upgrade_local_profile
-    called: list[str] = []
-    monkeypatch.setattr(sync_skills, "sync_copies", lambda **_kw: called.append("sync_copies"))
-    monkeypatch.setattr(sync_skills, "sync_commands_cli", lambda **_kw: called.append("sync_commands_cli") or 0)
-    monkeypatch.setattr(sync_skills, "auto_upgrade_local_profile", lambda **_kw: called.append("auto_upgrade") or 0)
-
-    res_ok = rds_update.apply_updates(
-        repo_root=fake_repo, only=["rds"], profile={"rds_version": "99.0.0"},
-        home=tmp_path, sync_comp_skills=False, runner=_mk_git_runner("main"),
-    )
-    assert res_ok["ok"] is True
-    assert called == ["sync_copies", "sync_commands_cli", "auto_upgrade"]
-
 
 # P2 regressions + cliff split facade re-exports
-
-def test_p2_polish_done_polish_check_and_kb_non_dict_brief(tmp_path: Path, monkeypatch, capsys):
-    pdir = tmp_path / "paper"
-    pdir.mkdir()
-    (pdir / "main.tex").write_text("\\documentclass{article}\n", encoding="utf-8")
-
-    # _cmd_polish_done: negative (missing snapshot) vs positive (existing snapshot)
-    assert rds_cli._cmd_polish_done([str(pdir)]) == 0
-    assert "No active polish snapshot" in capsys.readouterr().out
-
-    snap = pdir / ".gate_cache" / "polish_snapshot.json"
-    snap.parent.mkdir(parents=True)
-    snap.write_text("{}", encoding="utf-8")
-    assert rds_cli._cmd_polish_done([str(pdir)]) == 0
-    assert "POLISH SNAPSHOT CLEARED" in capsys.readouterr().out
-    assert not snap.exists()
-
-    # cmd_polish_check: invalid --scope-allowance and trailing --stage return exit 2
-    assert rds_cli._cmd_polish_check([str(pdir), "--scope-allowance=abc"]) == 2
-    capsys.readouterr()
-    assert rds_cli._cmd_polish_check([str(pdir), "--stage"]) == 2
-    capsys.readouterr()
-
-    # cmd_polish_check positive: = form flags parsed cleanly
-    seen_kw: dict = {}
-
-    class _FakePD:
-        def compare_git_ref(self, _eff, ref, **kw):
-            seen_kw["ref"] = ref
-            seen_kw.update(kw)
-            return {"passed": True, "errors": [], "warnings": []}
-
-    monkeypatch.setattr(__import__("rds.doc.audit_behavior", fromlist=["compare_git_ref"]), "compare_git_ref", _FakePD().compare_git_ref)
-    rc = rds_cli._cmd_polish_check([str(pdir), "--stage=story", "--since=HEAD~1", "--scope-allowance=2", "--json"])
-    assert rc == 0
-    capsys.readouterr()
-    assert seen_kw["ref"] == "HEAD~1"
-    assert seen_kw["stage"] == "story"
-    assert seen_kw["scope_allowance"] == 2
-
-    # Non-dict .agents/brief.json does not crash _cmd_kb or doctor
-    proj = tmp_path / "proj"
-    (proj / ".agents").mkdir(parents=True)
-    (proj / ".agents" / "brief.json").write_text("[]", encoding="utf-8")
-    (proj / "cards").mkdir(parents=True)
-    (proj / "cards" / "card1.md").write_text("# card\n", encoding="utf-8")
-    monkeypatch.setattr(rds_workspace, "discover_workspace", lambda *_a, **_kw: {"project_root": str(proj)})
-    assert rds_cli._cmd_kb(["query"]) in (0, 2)
-    capsys.readouterr()
-    doc_rows = doctor.run_project_retro(proj)
-    assert isinstance(doc_rows, list) and any(k == "records" for k, _, _ in doc_rows)
 
 
 def test_p2_quota_lock_openai_http_failover_obelisk_newest_and_fs_util(tmp_path: Path, monkeypatch):
@@ -778,25 +599,7 @@ def test_p2_quota_lock_openai_http_failover_obelisk_newest_and_fs_util(tmp_path:
     assert seen_models == ["model-a"]
     assert getattr(p_err, "attempts", 0) == 1
 
-    # obelisk_bridge.memory_sync_plan keeps newest active memory (DESC order -> first wins)
-    nb = tmp_path / "NOTEBOOK.md"
-    nb.write_text("# NB\n", encoding="utf-8")
-    fake_rows = {
-        "total_active": 2,
-        "memories": [
-            {"id": "mem-new", "path": str(nb), "summary": "newest", "anchors": [], "created_at": "2026-02-02"},
-            {"id": "mem-old", "path": str(nb), "summary": "oldest", "anchors": [], "created_at": "2026-01-01"},
-        ],
-    }
-    monkeypatch.setattr(
-        obelisk_bridge, "run_obelisk_script",
-        lambda *_a, **_kw: {"ok": True, "parsed": fake_rows, "stderr": ""},
-    )
-    plan = obelisk_bridge.memory_sync_plan(project_root=tmp_path, include_vault=False)
-    assert len(plan["synced"]) == 1
-    assert plan["synced"][0]["memory_id"] == "mem-new"
-
-    # bootstrap.install_global_cli_shim tolerates bad PATH entry raising OSError
+    # bootstrap.install_global_cli_shim tolerates bad PATH entry raising OSError (`memory_sync_plan` retired in PR #551)
     real_resolve = Path.resolve
 
     def _racy_resolve(self, *a, **kw):
@@ -824,7 +627,6 @@ def test_cliff_split_facades_reexport_symbols():
     assert bootstrap.upgrade_local_profile is bootstrap_profile.upgrade_local_profile
     assert bootstrap.init_project is bootstrap_profile.init_project
     assert rds_swarm.main is rds_swarm_cli.main
-    assert obelisk_bridge.memory_sync_plan is obelisk_cli.memory_sync_plan
     assert quota_router.record_rate_limit is quota_store.record_rate_limit
     assert __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier is rds_frontier_cli.main_frontier
     # Cold-process rds_cli._load_domain uses canonical module names (no circular double-load on splits)

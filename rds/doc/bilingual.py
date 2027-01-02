@@ -964,36 +964,17 @@ def run_cli(
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
-
     ap = argparse.ArgumentParser(prog="bilingual_html", description="Build bilingual / Chinese easy-read PDF.")
     ap.add_argument("target", nargs="?", type=Path, default=Path("."))
-    ap.add_argument("--en", type=Path, default=None)
-    ap.add_argument("--bib", type=Path, default=None)
-    ap.add_argument("--cache", type=Path, default=None)
-    ap.add_argument("--apply-zh", type=Path, default=None)
-    ap.add_argument("--export-pending", type=Path, default=None)
-    ap.add_argument("--prune-cache", action="store_true")
-    ap.add_argument("--chunk-chars", type=int, default=0)
-    ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--out-dir", type=Path, default=None)
-    ap.add_argument("--title", default="")
-    ap.add_argument("--bilingual", action="store_true")
-    ap.add_argument("--quiet-pending", action="store_true")
-    ap.add_argument("--no-pdf", "--no-compile", dest="compile_pdf", action="store_false")
+    for flg in ("--en", "--bib", "--cache", "--apply-zh", "--export-pending", "--out", "--out-dir", "--emit-tex"): ap.add_argument(flg, type=Path, default=None)
+    ap.add_argument("--prune-cache", action="store_true"); ap.add_argument("--chunk-chars", type=int, default=0)
+    ap.add_argument("--title", default=""); ap.add_argument("--bilingual", action="store_true")
+    ap.add_argument("--quiet-pending", action="store_true"); ap.add_argument("--no-pdf", "--no-compile", dest="compile_pdf", action="store_false")
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--emit-tex", type=Path, default=None)
     args = ap.parse_args(argv)
-    try:
-        rc, payload = run_cli(
-            args.target, en=args.en, bib=args.bib, cache=args.cache, apply_zh=args.apply_zh,
-            export_pending=args.export_pending, prune_cache=args.prune_cache, chunk_chars=args.chunk_chars,
-            out=args.out, out_dir=args.out_dir, title=args.title, bilingual=args.bilingual,
-            quiet_pending=args.quiet_pending, compile_pdf=args.compile_pdf, emit_tex=args.emit_tex,
-        )
+    try: rc, payload = run_cli(args.target, en=args.en, bib=args.bib, cache=args.cache, apply_zh=args.apply_zh, export_pending=args.export_pending, prune_cache=args.prune_cache, chunk_chars=args.chunk_chars, out=args.out, out_dir=args.out_dir, title=args.title, bilingual=args.bilingual, quiet_pending=args.quiet_pending, compile_pdf=args.compile_pdf, emit_tex=args.emit_tex)
     except (OSError, ValueError) as exc:
-        print(f"bilingual_html: {exc}", file=sys.stderr)
-        return 2
+        print(f"bilingual_html: {exc}", file=sys.stderr); return 2
     if rej := payload.get("rejected_translations"):
         print("bilingual_html: rejected " + "; ".join(f"{r.get('hash')}: {r.get('reason')}" for r in rej), file=sys.stderr)
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return int(rc)
+    print(json.dumps(payload, ensure_ascii=False, indent=2)); return int(rc)

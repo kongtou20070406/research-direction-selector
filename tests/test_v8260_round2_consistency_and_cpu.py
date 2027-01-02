@@ -36,13 +36,11 @@ from rds.doc import audit_claims as mf  # noqa: E402
 from rds.doc import gate as paper_gate  # noqa: E402
 import program  # noqa: E402
 import rds_cli  # noqa: E402
-from rds.compute import fleet as cf  # noqa: E402
-from rds.compute import fleet as cl  # noqa: E402
+from rds.compute import hardware as cl  # noqa: E402
 from rds.compute import exec as rds_exec  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402
 from rds.memory import frontier_align as fa  # noqa: E402
 from rds.memory import frontier_align as fw  # noqa: E402
-from rds.compute import fleet as rds_gpuhub  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
 from rds.kernel import workspace as rds_workspace  # noqa: E402
 from rds.doc import review_panel as rp  # noqa: E402
@@ -246,21 +244,8 @@ def test_review_history_peak_sha_unapproved_rollback_pitch_gate_and_run_dir(tmp_
     assert ok_r is True and raw_r == "FRESH_STDOUT"
 
 
-def test_ab_compare_invalid_votes_and_multi_round_code_audit_conservation(tmp_path: Path) -> None:
-    # B7: 5 invalid/unknown winner replies yield incomplete (ok=False), NOT tie/keep_baseline
-    cand = tmp_path / "cand"
-    base = tmp_path / "base"
-    cand.mkdir(); base.mkdir()
-    (cand / "main.tex").write_text("\\section{Intro}\nNew.\n", encoding="utf-8")
-    (base / "main.tex").write_text("\\section{Intro}\nOld.\n", encoding="utf-8")
-    def _bad_cmp_runner(cmd, **kw):
-        out_p = Path(cmd[cmd.index("-o") + 1])
-        out_p.write_text(json.dumps({"winner": "X", "summary": "nonsense"}), encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-    res_c = rp.run_compare(cand, base, out_dir=tmp_path / "cmp_out", rounds=3, max_rounds=5, runner=_bad_cmp_runner)
-    assert res_c["ok"] is False and res_c["verdict"] == "incomplete" and res_c["completed"] is False
-
-    # B8: C1 survives 2 consecutive empty rechecks; malformed issue & unknown resolved_id & missing recheck file rejected
+def test_multi_round_code_audit_conservation(tmp_path: Path) -> None:
+    # B8: C1 survives 2 consecutive empty rechecks; malformed issue & unknown resolved_id & missing recheck file rejected (`run_compare` retired)
     cdir = tmp_path / "code"
     cdir.mkdir()
     (cdir / "train.py").write_text("loss = 0\n", encoding="utf-8")
@@ -319,50 +304,13 @@ def test_dirty_union_revert_pure_isolation_and_deadline_meta(tmp_path: Path, mon
     assert "--tools" in cl_cmd and cl_cmd[cl_cmd.index("--tools") + 1] == ""
 
 
-def test_compute_leases_corrupt_store_cpu_ram_additive_and_fifo_timeout(tmp_path: Path, monkeypatch) -> None:
+def test_compute_leases_corrupt_store(tmp_path: Path) -> None:
     lp = tmp_path / "leases.json"
-    # C2: corrupt leases.json fails closed without overwriting
+    # C2: corrupt leases.json fails closed without overwriting (`fleet`/`gpuhub` retired in PR #551)
     lp.write_text("{broken", encoding="utf-8")
     r_bad = cl.reserve_slot("local", 0, owner="B", lease_path=lp)
     assert r_bad["ok"] is False and r_bad.get("corrupt_store") is True
     assert lp.read_text(encoding="utf-8") == "{broken"
-
-    # C3: dead PID rejected by bind_lease_pid; same-owner duplicate GPU lease requires renew_lease_id
-    lp.unlink()
-    r1 = cl.reserve_slot("local", 0, owner="A", ttl_min=60, lease_path=lp)
-    assert r1["ok"] is True
-    lid = r1["lease"]["lease_id"]
-    monkeypatch.setattr(cl, "_pid_alive", lambda pid: False if pid == 999999 else True)
-    assert cl.bind_lease_pid(lid, 999999, lease_path=lp)["ok"] is False
-    assert cl.reserve_slot("local", 0, owner="A", ttl_min=60, lease_path=lp)["ok"] is False
-    assert cl.reserve_slot("local", 0, owner="A", ttl_min=60, renew_lease_id=lid, lease_path=lp)["ok"] is True
-    cl.release_slot(lid, lease_path=lp)
-
-    # First-class CPU+RAM additive concurrency on 24-core (85% cap = 20 cores) / 64 GB host
-    fleet_cpu = [{"name": "local", "reachable": True, "dedicated": True, "cpu_logical": 24, "load_1m": 1.0, "ram_total_gb": 64.0, "ram_avail_gb": 60.0, "gpus": [{"index": 0, "name": "RTX 5090", "total_vram_gb": 32.0, "used_vram_gb": 0.0, "free_vram_gb": 32.0, "util_pct": 0.0, "active_apps": []}]}]
-    c1 = cf.preflight_compute(gpus_needed=0, min_cpu=8, min_ram_gb=16.0, host="local", owner="cpu1", reserve=True, lease_path=lp, fleet_override=fleet_cpu)
-    c2 = cf.preflight_compute(gpus_needed=0, min_cpu=8, min_ram_gb=16.0, host="local", owner="cpu2", reserve=True, lease_path=lp, fleet_override=fleet_cpu)
-    c3 = cf.preflight_compute(gpus_needed=0, min_cpu=8, min_ram_gb=16.0, host="local", owner="cpu3", reserve=True, lease_path=lp, fleet_override=fleet_cpu)
-    assert c1["ok"] is True and c2["ok"] is True and c3["ok"] is False  # 8+8=16 <= 20, +8=24 > 20 blocked!
-    # GPU job requesting 4 cores + 20GB RAM fits (16+4=20, 32+20=52 <= 60), while 5 cores blocks
-    g_no = cf.preflight_compute(gpus_needed=1, min_vram_gb=8.0, min_cpu=5, min_ram_gb=10.0, host="local", owner="gpu1", reserve=True, lease_path=lp, fleet_override=fleet_cpu)
-    g_ok = cf.preflight_compute(gpus_needed=1, min_vram_gb=8.0, min_cpu=4, min_ram_gb=20.0, host="local", owner="gpu1", reserve=True, lease_path=lp, fleet_override=fleet_cpu)
-    assert g_no["ok"] is False and g_ok["ok"] is True
-
-    # C5: GPUHub A100 40GB parsing, window_open=False blocked, and 78GB on 80GB (usable 76GB) rejected statically
-    norm_cls = rds_gpuhub._normalize_class_list([
-        {"class": "a100", "gpu_name": "NVIDIA A100 40GB", "total": 2, "free": 1, "window_open": False},
-        {"class": "h100", "gpu_name": "NVIDIA H100 80GB", "total": 2, "free": 0, "window_open": True},
-    ])
-    assert norm_cls[0]["vram_gb"] == 40.0 and norm_cls[0]["window_open"] is False
-    ok_78, _ = cf.check_hardware_feasibility([{"name": "gpuhub:h100", "transport": "gpuhub", "reachable": True, "static_total_gpus": 2, "gpu_vram_gb": 80.0, "vram_known": True, "gpus": []}], min_vram_gb=78.0, gpus_needed=1, host="gpuhub:h100")
-    assert ok_78 is False
-
-    # C4: FIFO normal timeout returns WAIT_TIMEOUT (NOT CANCELLED)
-    lp2 = tmp_path / "leases_fifo.json"
-    busy_fleet = [{"name": "local", "reachable": True, "dedicated": True, "cpu_logical": 8, "load_1m": 0.0, "ram_total_gb": 32.0, "ram_avail_gb": 30.0, "gpus": [{"index": 0, "name": "RTX 5090", "total_vram_gb": 32.0, "used_vram_gb": 28.0, "free_vram_gb": 4.0, "util_pct": 90.0, "active_apps": [{"pid": 1}]}]}]
-    w_res = cf.wait_for_compute(min_vram_gb=8.0, gpus_needed=1, host="local", wait_timeout_min=0.002, poll_sec=0.02, settle_sec=0.0, lease_path=lp2, fleet_fn=lambda: busy_fleet)
-    assert w_res["ok"] is False and w_res["error_code"] == "WAIT_TIMEOUT"
 
 
 def test_colab_unified_lease_path_and_share_local_copacking(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -484,15 +432,7 @@ def test_program_seal_permutation_frontier_hooks_and_share_privacy(tmp_path: Pat
     al = res1["alignment"]
     assert "9999.99999" not in json.dumps(al) and len(al["new_papers_to_save"]) == 0 and len(al["prior_weaknesses_and_our_edge"]) == 1
 
-    # D7: experience_brief delta detects NOTEBOOK edits when BELIEFS exists; frontier hook skips unrelated formatting prompt; unknown state_trigger fails closed
+    # Unknown state_trigger fails closed (`build_brief` NOTEBOOK delta superseded by Graph-First PreInvocation delta)
     proj_h = tmp_path / "proj_h"
     proj_h.mkdir()
-    (proj_h / "BELIEFS.md").write_text("# Beliefs\nCore belief 1.\n", encoding="utf-8")
-    (proj_h / "NOTEBOOK.md").write_text("# Notebook\nFact A.\n", encoding="utf-8")
-    b1 = experience_brief.build_brief(proj_h, session_id="s_d7", delta_only=True)
-    assert b1 != ""
-    assert experience_brief.build_brief(proj_h, session_id="s_d7", delta_only=True) == ""
-    (proj_h / "NOTEBOOK.md").write_text("# Notebook\nFact B updated.\n", encoding="utf-8")
-    b3 = experience_brief.build_brief(proj_h, session_id="s_d7", delta_only=True)
-    assert "Fact B updated" in b3
     assert skill_router._state_predicate_matches("unknown_predicate", proj_h) is False

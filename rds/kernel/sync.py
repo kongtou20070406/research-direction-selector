@@ -1,4 +1,4 @@
-"""Keep installed skills, slash commands, and this repo as one source."""
+"""Keep installed skills and this repo as one source."""
 
 from __future__ import annotations
 
@@ -13,15 +13,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-import rds.kernel.command_sync as _cmd_sync
 import rds.kernel.fs as _fs
 import rds.kernel.profile as _profile
-
-write_skill_entry = _cmd_sync.write_skill_entry
-replace_skill_entry = _cmd_sync.replace_skill_entry
-remove_skill_entry = _cmd_sync.remove_skill_entry
-restore_removed_skill_entry = _cmd_sync.restore_removed_skill_entry
-rollback_locked_target = _cmd_sync.rollback_locked_target
 
 REPO = Path(__file__).resolve().parents[2]
 TARGETS = REPO / "scripts" / "sync_targets.json"
@@ -148,11 +141,6 @@ def status(repo: Path = REPO, targets: Path = TARGETS, fetch: bool = False) -> i
             bad += bool(diffs)
             state = "matches repo" if not diffs else f"{len(diffs)} differences: run `magpie library sync`, or merge edits made in the copy into the repo first"
             print(f"{'OK ' if not diffs else 'BAD'} copy  {skill:20s} {state}  {place}")
-    if targets == TARGETS:
-        cmd_lines, cmd_bad = _cmd_sync.commands_status(repo)
-        for line in cmd_lines:
-            print(line)
-        bad += cmd_bad
     if fetch:
         git("fetch", "--quiet", repo=repo)
     branch = git("rev-parse", "--abbrev-ref", "HEAD", repo=repo)
@@ -295,7 +283,6 @@ export PYTHONDONTWRITEBYTECODE=1
 (
   "$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
   "$PY" -B scripts/sync_skills.py auto-upgrade >/dev/null 2>&1 || true
-  "$PY" -B scripts/sync_skills.py sync-commands >/dev/null 2>&1 || true
   if command -v magpie >/dev/null 2>&1; then
     magpie library sync >/dev/null 2>&1 || true
   else
@@ -313,7 +300,6 @@ export PYTHONDONTWRITEBYTECODE=1
 (
   "$PY" -B scripts/sync_skills.py pre-sync >/dev/null 2>&1 || true
   "$PY" -B scripts/sync_skills.py auto-upgrade >/dev/null 2>&1 || true
-  "$PY" -B scripts/sync_skills.py sync-commands >/dev/null 2>&1 || true
   if command -v magpie >/dev/null 2>&1; then
     magpie library sync >/dev/null 2>&1 || true
   else
@@ -365,29 +351,13 @@ def install_hook(repo: Path = REPO) -> int:
     return 0
 
 
-def sync_commands_cli(repo: Path = REPO, *, home: Path | None = None) -> int:
-    """Mirror `commands/*.md` into active agent command/skill dirs."""
-    res = _cmd_sync.sync_commands(repo, home=home)
-    for e in res["source_errors"]:
-        print(f"ERROR cmd source: {e}")
-    for p in res["written"]:
-        print(f"SYNCED cmd {p}")
-    for p in res["removed"]:
-        print(f"REMOVED stale cmd {p}")
-    for p in res["conflicts"]:
-        print(f"REFUSED cmd {p}: unmanaged, symlinked, or locally modified; merge or move aside before syncing")
-    if not res["source_errors"] and not res["written"] and not res["removed"] and not res["conflicts"]:
-        print(f"COMMANDS IN SYNC ({len(res['commands'])} commands across {len(res['targets'])} target dir(s))")
-    return 1 if (res["source_errors"] or res["conflicts"]) else 0
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument(
         "command",
         nargs="?",
         default="status",
-        choices=["status", "link", "hook", "pre-sync", "auto-upgrade", "sync-copies", "sync-commands"],
+        choices=["status", "link", "hook", "pre-sync", "auto-upgrade", "sync-copies"],
     )
     ap.add_argument("--fetch", action="store_true", help="git fetch before reporting ahead/behind")
     args = ap.parse_args(argv)
@@ -403,8 +373,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sync-copies":
         sync_copies()
         return 0
-    if args.command == "sync-commands":
-        return sync_commands_cli()
     return status(fetch=args.fetch)
 
 

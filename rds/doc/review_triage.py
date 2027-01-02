@@ -334,115 +334,12 @@ def _belongs_to_canon_root(tp: Path, canon_root: Path) -> bool:
     return True
 
 
-def _legacy_history_paths(target_path: Path, canon_root: Path, canon_file: Path, root: Path) -> list[Path]:
-    raw_targets: list[Path] = [target_path.expanduser().resolve()]
-    if canon_root.is_dir():
-        dirs: list[Path] = []
-        for b in (canon_root, canon_root / "latex"):
-            if not b.is_dir() or not _belongs_to_canon_root(b.resolve(), canon_root):
-                continue
-            dirs.append(b)
-            try:
-                dirs.extend(p for p in b.iterdir() if p.is_dir() and _is_section_subdir_name(p.name) and _belongs_to_canon_root(p.resolve(), canon_root))
-            except OSError:
-                pass
-        for d in dirs:
-            raw_targets.append(d.resolve())
-            try:
-                raw_targets.extend(rp for p in d.iterdir() if p.is_file() and p.suffix.lower() in (".tex", ".pdf", ".md") and _belongs_to_canon_root((rp := p.resolve()), canon_root))
-            except OSError:
-                pass
-    seen, out = {canon_file}, []
-    for rt in raw_targets:
-        if not _belongs_to_canon_root(rt, canon_root):
-            continue
-        hp = _hash_history_path(rt, root)
-        if hp not in seen:
-            seen.add(hp); out.append(hp)
-    return out
-
-
-def _merge_legacy_candidates(base: dict[str, Any] | None, cand: dict[str, Any]) -> dict[str, Any]:
-    if base is None:
-        return dict(cand)
-    out = dict(cand) if get_prev_review_round(cand) >= get_prev_review_round(base) else dict(base)
-    out["review_round"] = max(get_prev_review_round(base), get_prev_review_round(cand))
-    bg, cg = int(base.get("rollback_gen") or 0), int(cand.get("rollback_gen") or 0)
-    out["rollback_gen"] = max(bg, cg)
-    bp = p if (p := str(base.get("pending_rollback") or "").strip().lower()) in ("method", "novelty") else ""
-    cp = p if (p := str(cand.get("pending_rollback") or "").strip().lower()) in ("method", "novelty") else ""
-    out["pending_rollback"] = bp if bg > cg else (cp if cg > bg else ("method" if "method" in (bp, cp) else ("novelty" if "novelty" in (bp, cp) else "")))
-    ar = {k: v for src in (cand, base) if isinstance(src.get("active_reservations"), dict) for k, v in src["active_reservations"].items()}
-    if ar:
-        out["active_reservations"] = ar
-    b_sc = float(base["best_score_6"]) if _is_valid_score(base.get("best_score_6")) else None
-    c_sc = float(cand["best_score_6"]) if _is_valid_score(cand.get("best_score_6")) else None
-    if b_sc is not None and (c_sc is None or b_sc > c_sc):
-        out["best_score_6"], out["best_manuscript_sha"] = round(b_sc, 2), str(base.get("best_manuscript_sha") or base.get("manuscript_sha") or "")
-    elif c_sc is not None:
-        out["best_score_6"], out["best_manuscript_sha"] = round(c_sc, 2), str(cand.get("best_manuscript_sha") or cand.get("manuscript_sha") or "")
-    b_th = base.get("tier_history") if isinstance(base.get("tier_history"), dict) else {}
-    c_th = cand.get("tier_history") if isinstance(cand.get("tier_history"), dict) else {}
-    if b_th or c_th:
-        mth: dict[str, dict[str, Any]] = {}
-        for tk in set(b_th) | set(c_th):
-            bs, cs = b_th.get(tk), c_th.get(tk)
-            if not isinstance(bs, dict):
-                mth[tk] = dict(cs)
-            elif not isinstance(cs, dict):
-                mth[tk] = dict(bs)
-            else:
-                br, cr = int(bs.get("round") or 0), int(cs.get("round") or 0)
-                slot = dict(cs if cr >= br else bs); slot["round"] = max(br, cr)
-                bb = float(bs["best"]) if _is_valid_score(bs.get("best")) else None
-                cb = float(cs["best"]) if _is_valid_score(cs.get("best")) else None
-                if bb is not None and (cb is None or bb > cb):
-                    slot["best"], slot["best_sha"] = round(bb, 2), str(bs.get("best_sha") or bs.get("sha") or "")
-                    slot["sha"] = slot["best_sha"]
-                elif cb is not None:
-                    slot["best"], slot["best_sha"] = round(cb, 2), str(cs.get("best_sha") or cs.get("sha") or "")
-                    slot["sha"] = slot["best_sha"]
-                mth[tk] = slot
-        out["tier_history"] = mth
-    return out
-
-
 def read_history_state(target_path: Path, *, history_dir: Path | None = None) -> tuple[str, dict[str, Any] | None, bool]:
     canon_file = history_file_for_target(target_path, history_dir)
     st, direct = _read_json_state(canon_file)
     if st == "corrupt":
         return "corrupt", None, False
-    if st == "ok" and direct is not None and direct.get("migrated_v") == 1:
-        return "ok", direct, False
-    if not canon_file.parent.is_dir():
-        return ("ok", direct, True) if st == "ok" else ("missing", None, False)
-    canon_root = canonical_paper_root(target_path)
-    merged: dict[str, Any] | None = dict(direct) if st == "ok" and direct is not None else None
-    checked = {canon_file}
-    for lp in _legacy_history_paths(target_path, canon_root, canon_file, canon_file.parent):
-        checked.add(lp)
-        lst, lobj = _read_json_state(lp)
-        if lst == "corrupt":
-            return "corrupt", None, False
-        if lst == "ok" and lobj is not None:
-            merged = _merge_legacy_candidates(merged, lobj)
-    try:
-        for jp in canon_file.parent.glob("*.json"):
-            if jp in checked or jp.name.startswith("budget_"):
-                continue
-            obj = _read_json_state(jp)[1]
-            tgt = str((obj or {}).get("target") or "").strip()
-            if obj is None or not tgt:
-                continue
-            try:
-                tp = Path(tgt).expanduser().resolve(strict=False)
-            except OSError:
-                continue
-            if _belongs_to_canon_root(tp, canon_root):
-                merged = _merge_legacy_candidates(merged, obj)
-    except OSError:
-        pass
-    return ("ok", merged, True) if merged is not None else ("missing", None, False)
+    return ("ok", direct, False) if (st == "ok" and direct is not None) else ("missing", None, False)
 
 
 def load_review_history(target_path: Path, *, prior_summary: Path | None = None, history_dir: Path | None = None) -> dict[str, Any] | None:
@@ -763,32 +660,6 @@ def save_review_history(
                 recommended_track=rec_track, loop_decision=loop_dec, next_tier=planned_next,
             )
         return rr_val
-
-
-def record_manual_rollback(target_path: Path, to_tier: str, *, reason: str = "", history_dir: Path | None = None) -> dict[str, Any]:
-    dest = {"tier1": "method", "method": "method", "tier2": "novelty", "novelty": "novelty"}.get((to_tier or "").strip().lower(), "method")
-    p = history_file_for_target(target_path, history_dir)
-    with _fs.program_lock(p):
-        st, prev_obj, _ = read_history_state(target_path, history_dir=history_dir)
-        if st == "corrupt":
-            return {"ok": False, "action": "manual_rollback", "hard_stop": "CORRUPT_REVIEW_HISTORY", "exit_code": 2, "message": f"HARD STOP (CORRUPT_REVIEW_HISTORY): {p} is corrupt."}
-        prev = prev_obj or {}
-        from_tier = str(prev.get("active_tier") or prev.get("current_tier") or "exposition")
-        hist = (list(prev["rollback_history"]) if isinstance(prev.get("rollback_history"), list) else []) + [{"from_tier": from_tier, "to_tier": dest, "reason": reason.strip() or "author requested rollback"}]
-        tier_hist = {k: dict(v) for k, v in (prev.get("tier_history") or {}).items() if isinstance(v, dict)}
-        slot = dict(tier_hist.get(dest) or {}); slot["round"] = 0; tier_hist[dest] = slot
-        next_gen = int(prev.get("rollback_gen") or 0) + 1
-        snap = {
-            "target": str(canonical_paper_root(target_path)), "manuscript_sha": prev.get("manuscript_sha", ""),
-            "consensus_score_6": prev.get("consensus_score_6"), "composite_score_6": prev.get("composite_score_6"),
-            "best_score_6": prev.get("best_score_6"), "best_manuscript_sha": prev.get("best_manuscript_sha", ""),
-            "review_round": 0, "rollback_gen": next_gen, "migrated_v": 1, "active_tier": dest, "current_tier": dest,
-            "planned_next_tier": dest, "pending_rollback": "", "tier_history": tier_hist, "active_reservations": {},
-            "tier_scores": dict(prev.get("tier_scores") or {}), "rollback_history": hist[-20:],
-            "triage": prev.get("triage") if isinstance(prev.get("triage"), dict) else {"evidence_blockers": []},
-        }
-        _fs.atomic_write_json(p, snap)
-    return {"ok": True, "action": "manual_rollback", "from_tier": from_tier, "current_tier": dest, "active_tier": dest, "rollback_gen": next_gen, "best_score_6": snap["best_score_6"], "reason": hist[-1]["reason"]}
 
 
 def build_triage(

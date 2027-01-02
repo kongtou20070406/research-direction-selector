@@ -137,22 +137,3 @@ def test_review_panel_blank_bundle_taste_injection_triage_and_ab_veto(tmp_path):
     res = review_panel.run_panel(pdir, out_dir=tmp_path / "rev_out", runner=fake_review_runner, history_dir=tmp_path / "hist")
     assert res["ok"] is True and res["consensus_score_6"] == 3.5
     assert res["triage"]["recommended_gate"] == "return_to_experiment_loop"
-
-    # Mock runner for Gate 3 AB compare triggering soundness regression veto
-    v2 = tmp_path / "v2.tex"
-    v2.write_text("\\section{Intro}\nWe thoroughly prove global optimality without proof.\n", encoding="utf-8")
-    def fake_cmp_runner(cmd, **kw):
-        # Always flag whichever side contains "without proof" as soundness regression
-        pr = kw.get("input") or ""
-        marker_a = pr.split("=== MANUSCRIPT B ===")[0]
-        bad_side = "A" if "without proof" in marker_a else "B"
-        good_side = "B" if bad_side == "A" else "A"
-        reply = json.dumps({
-            "winner": good_side, "soundness_winner": good_side, "clarity_winner": good_side,
-            "soundness_regression_in": bad_side, "reasons": ["Unsupported global optimality claim"],
-        })
-        return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
-
-    cmp_res = review_panel.run_compare(v2, pdir / "main.tex", out_dir=tmp_path / "cmp_out", rounds=3, runner=fake_cmp_runner)
-    assert cmp_res["verdict"] == "revert_soundness_regression"
-    assert cmp_res["counts"]["candidate_soundness_regressions"] == 3

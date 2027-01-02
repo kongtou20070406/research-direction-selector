@@ -253,10 +253,8 @@ def test_v940_cli_routing_and_charter_caps(tmp_path: Path, capsys) -> None:
     assert data["granularity"] == "section" and data["complete"] is True and len(data["sections"]) >= 3
 
     reader_lines = (ROOT / "rds" / "doc" / "review_readers.py").read_text(encoding="utf-8-sig").splitlines()
-    advisor_lines = (ROOT / "rds" / "doc" / "review_advisor.py").read_text(encoding="utf-8-sig").splitlines()
     assert len(reader_lines) <= 1_000
     assert [i + 1 for i, ln in enumerate(reader_lines) if len(ln) > 180] == []
-    assert len(advisor_lines) <= 950
     assert len((ROOT / "skills" / "paper-write" / "SKILL.md").read_bytes()) <= 2_816
     assert len((ROOT / "skills" / "paper-write" / "references" / "writing-craft.md").read_bytes()) <= 4_608
 

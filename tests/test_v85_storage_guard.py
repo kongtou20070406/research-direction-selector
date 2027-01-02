@@ -15,7 +15,6 @@ for _p in (str(ROOT / "scripts"), str(ROOT / "extras" / "ops")):
         sys.path.insert(0, _p)
 
 from rds.kernel import fs as rds_storage  # noqa: E402  # noqa: E402
-from extras.ops.hub import markdown as research_hub_md  # noqa: E402  # noqa: E402
 
 
 def test_storage_tier_selection_prefers_non_system_ssd_and_hdd():
@@ -77,40 +76,6 @@ def test_scan_agent_scratch_counts_real_files_and_detects_heavy_weights(tmp_path
     assert empty_res["total_gb"] == 0.0 and empty_res["heavy_files"] == 0
 
 
-def test_hub_overview_md_and_ai_summary_surface_storage_guard():
-    payload = {
-        "vault_name": "DemoVault",
-        "vault_root": "/tmp/vault",
-        "generated_at": "2026-12-08 21:55",
-        "projects": [],
-        "programs": [],
-        "knowledge": [],
-        "colab": {"counts": {"running": 0, "queued": 0}, "jobs": []},
-        "ai_quota": {"accounts": []},
-        "resource_guard": {"max_cpu_threads": 16, "cpu_logical": 32, "process_priority": "below_normal", "min_free_ram_gb": 16.0, "vram_fraction": 0.5, "min_free_vram_gb": 6.0},
-        "storage_guard": {
-            "hot_weights_root": "D:/rds_hot",
-            "hot_media": "SSD",
-            "cold_archive_root": "E:/ResearchArchive",
-            "cold_media": "HDD",
-            "system_scratch_max_gb": 5.0,
-            "volumes": [
-                {"mount": "C:/", "media": "SSD", "free_gb": 300.0, "total_gb": 1900.0},
-                {"mount": "D:/", "media": "SSD", "free_gb": 450.0, "total_gb": 1900.0},
-                {"mount": "E:/", "media": "HDD", "free_gb": 5500.0, "total_gb": 7450.0},
-            ],
-            "alerts": ["系统盘 Agent scratch 占用 12.0 GB (> 5 GB 上限)"],
-        },
-    }
-    ov = research_hub_md.render_global_overview_md(payload)
-    assert "**磁盘红线**" in ov and "12.0 GB" in ov
-    assert "D:/rds_hot" in ov and "E:/ResearchArchive" in ov and "`E:/` HDD 剩 5500/7450 GB" in ov
-
-    ai = research_hub_md.summarize_hub_for_ai(payload)
-    assert ai["compute"]["storage_guard"]["hot_weights_root"] == "D:/rds_hot"
-    assert len(ai["compute"]["storage_guard"]["alerts"]) == 1
-
-
 def test_major_minor_upgrade_reinit_detection_and_nondestructive_upgrade(tmp_path):
     import bootstrap  # noqa: E402
     from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
@@ -128,10 +93,7 @@ def test_major_minor_upgrade_reinit_detection_and_nondestructive_upgrade(tmp_pat
     prof_p.write_text(json.dumps({"id": "custom", "rds_version": "8.3.0", "vault": "/my/vault", "models": {"lead": "m1"}}), encoding="utf-8")
     ptr_p.write_text(str(prof_p), encoding="utf-8")
 
-    # Hook emits upgrade guidance before upgrade
-    hook_before = skill_router.build_hook_output("hello", cwd=tmp_path, profile_path=prof_p)
-    assert "[RDS Upgrade]" in hook_before and "setup --upgrade --yes" in hook_before
-
+    # Non-destructive upgrade preserves custom settings, adds new guardrails, and bumps rds_version (`[RDS Upgrade]` hook retired in PR #551)
     state, out_p, added = bootstrap.upgrade_local_profile(prof_p, pointer_path=ptr_p)
     assert state == "upgraded" and out_p == prof_p.resolve()
     upgraded = json.loads(prof_p.read_text(encoding="utf-8"))

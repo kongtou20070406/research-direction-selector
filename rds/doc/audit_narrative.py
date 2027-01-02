@@ -14,9 +14,7 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-import rds.doc.audit_behavior as audit_behavior
 import rds.doc.audit_prefix as audit_prefix
-import rds.doc.audit_theory as audit_theory
 import rds.doc.tex_parse as tex_parse
 import rds.kernel.workspace as kws
 
@@ -336,6 +334,77 @@ def check_prose_table_parity(tex_text: str) -> dict[str, Any]:
     return {"ok": not findings, "finding_count": len(findings), "findings": findings}
 
 
+_HEAVY_INLINE_OP_RE = re.compile(r"(?:=|\\le\b|\\leq\b|\\ge\b|\\geq\b|\\sum\b|\\int\b|\\prod\b|\\implies\b|\\iff\b|\\to\b|\\mapsto\b)")
+_TRIVIAL_ABS_MATH_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:\\times\s*\d+|%|\\\%|\^\{\\circ\})?$")
+_ABS_TWO_COL_RE = re.compile(
+    r"\\documentclass\s*\[[^\]]*\btwocolumn\b[^\]]*\]"
+    r"|\\usepackage(?:\[[^\]]*\])?\{[^}]*\b(?:icml\d*|cvpr|iccv|aaai\d*|acl|emnlp|naacl|kdd|siggraph|ieee\w*)\b[^}]*\}", re.I,
+)
+_ABS_ABBR_RE = re.compile(r"\b(et al|e\.g|i\.e|vs|Eq|Eqs|Fig|Figs|Tab|Sec|Thm|Prop|Lem|Def|App|cf)\.", re.I)
+
+
+def scan_abstract_math_soup(abs_raw: str) -> str:
+    """Return diagnostic reason when an Abstract packs display math or heavy inline formula soup."""
+    if _DISPLAY_EQ_RE.search(abs_raw):
+        return "display math inside Abstract"
+    spans = [(m.group(1) if m.group(1) is not None else m.group(2)).strip() for m in _INLINE_MATH_RE.finditer(abs_raw)]
+    non_triv = [s for s in spans if not _TRIVIAL_ABS_MATH_RE.fullmatch(s)]
+    long_eqs = [s for s in non_triv if len(s) >= 24 and _HEAVY_INLINE_OP_RE.search(s)]
+    return f"{len(non_triv)} inline math spans ({len(long_eqs)} inline equations >=24c)" if (len(non_triv) >= 5 or len(long_eqs) >= 2) else ""
+
+
+def measure_abstract(raw_tex: str) -> dict[str, Any]:
+    """Single-source Abstract gauge: hyphen-split words, sentence lengths, side-clause stuffing & arXiv 1,920-char budget."""
+    clean = tex_parse.strip_tex_comments(raw_tex or "")
+    if not (m_abs := _ABS_RE.search(clean)):
+        return {"present": False, "words": 0, "band": "none", "gauge": "no \\begin{abstract} found"}
+    abs_inner = tex_parse.strip_cites(m_abs.group(1)).strip()
+    paras = [p.strip() for p in re.split(r"(?:\r?\n\s*){2,}|\\par\b", abs_inner) if tex_parse.latex_to_text(p).strip()]
+    n_paras = max(1, len(paras))
+    em_dashes = len(re.findall(r"(?<!-)-{3}(?!-)|—|\u2014", abs_inner))
+    plain_s = re.sub(r"\\(?:textbf|textit|emph|textsc|texttt)\*?(?:\[[^\]]*\])?\{", " {", abs_inner)
+    abs_plain = " ".join(tex_parse.latex_to_text(re.sub(r"\\\\", " ", plain_s)).split())
+    dash_split = re.sub(r"--+|—|\u2014", " ", abs_plain)
+    side_ins = len(re.findall(r"\([^()]{20,}\)", abs_plain)) + (em_dashes + 1) // 2
+    words = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", dash_split))
+    lex_w = len(re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?", abs_plain))
+    zh_c, arxiv_c = len(re.findall(r"[\u4e00-\u9fff]", abs_plain)), len(abs_plain)
+    sents = [s.replace("_DOT_", ".").strip() for s in re.split(r"(?<=[.!?。！？])\s+", _ABS_ABBR_RE.sub(lambda m: m.group(1) + "_DOT_", dash_split)) if s.strip()]
+    max_sw = max((len(re.findall(r"[A-Za-z0-9][A-Za-z0-9_'-]*", s)) for s in sents), default=0)
+    two_col = bool(_ABS_TWO_COL_RE.search(clean))
+    overlong = bool(words > 250 or zh_c > 380 or arxiv_c > 1_920 or n_paras > 1 or (lex_w > 268 and arxiv_c > 1_750) or (two_col and words > 235))
+    stuffed = bool(max_sw >= 52 or (words >= 185 and side_ins >= 4))
+    band = "overlong" if overlong else ("warn" if (words > 200 or stuffed or arxiv_c > 1_700) else "crisp")
+    tag = "OVERLONG — relocate sub-extensions to §1/Body" if band == "overlong" else ("TRIM -> 130-190w target" if band == "warn" else "OK: 130-190w target")
+    p_note = f" | {n_paras} paras" if n_paras > 1 else ""
+    return {
+        "present": True, "words": words, "lexical_words": lex_w, "zh_chars": zh_c, "arxiv_chars": arxiv_c,
+        "paragraphs": n_paras, "sentences": len(sents), "max_sent_words": max_sw, "side_insertions": side_ins,
+        "is_two_col": two_col, "band": band,
+        "gauge": f"{words}w | {len(sents)} sents (max {max_sw}w){p_note} | {arxiv_c}/1920 arXiv chars [{tag}]",
+    }
+
+
+def scan_abstract_length(raw_tex: str) -> list[tuple[str, str]]:
+    """Emit calibrated Abstract length, paragraph, arXiv 1,920-char & clause-stuffing diagnostics."""
+    g = measure_abstract(raw_tex)
+    if not g.get("present"):
+        return []
+    out: list[tuple[str, str]] = []
+    w, lw, zh, ac, np_, msw, si = g["words"], g["lexical_words"], g["zh_chars"], g["arxiv_chars"], g["paragraphs"], g["max_sent_words"], g["side_insertions"]
+    if ac > 1_920:
+        out.append(("NARR-ABS-ARXIV-CHAR-CAP", f"abstract: Abstract is {ac} plain-text chars (>1,920 arXiv submission cap, {w}w); relocate side extensions to <=185w"))
+    if np_ > 1:
+        out.append(("NARR-ABS-MULTIPARA", f"abstract: Abstract spans {np_} paragraphs; top venues require a single 4-6 sentence paragraph"))
+    if w > 250 or zh > 380 or (lw > 268 and ac > 1_750):
+        out.append(("NARR-ABSTRACT-OVERLONG", f"abstract: Abstract is {w}w/{zh}zh ({ac} chars; >250w/380zh ceiling); compress toward 140-190 words by moving sub-extensions to §1/Body"))
+    elif g["is_two_col"] and w > 200:
+        out.append(("NARR-ABS-2COL-LONG", f"abstract: 2-column Abstract is {w}w (>200w target); trim bookkeeping/secondary numbers to <=200w while keeping 4-beat zero-math flow"))
+    if msw >= 52 or (w >= 185 and si >= 4):
+        out.append(("NARR-ABS-STUFFING", f"abstract: Abstract packs a {msw}w sentence / {si} parenthetical-or-dash side clauses; keep 4-6 crisp sentences (max <=42w) without `(including ...)` lists"))
+    return out
+
+
 def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run deterministic narrative, concept-hygiene, overclaim & structural-spine checks."""
     conf = cfg or {}
@@ -464,12 +533,10 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
         if _ABS_CI_RE.search(_UNIT_RANGE_RE.sub("[RANGE]", abs_raw)): _emit(warnings, "NARR-ABS-CI", "abstract: raw CI interval in Abstract")
         if _ABS_PVAL_RE.search(abs_raw): _emit(warnings, "NARR-ABS-PVAL", "abstract: raw p-value in Abstract")
         if _DEC4_RE.search(abs_raw): _emit(warnings, "NARR-ABS-4DEC", "abstract: 4-decimal numeral in Abstract")
-        if abs_soup := audit_theory.scan_abstract_math_soup(abs_raw): _emit(warnings, "NARR-ABS-MATH-SOUP", f"abstract: formula clutter ({abs_soup})")
-        for ac, am in audit_theory.scan_abstract_length(combined_clean[: abs_m.start()] + f"\\begin{{abstract}}{abs_raw}\\end{{abstract}}" + combined_clean[abs_m.end() :]):
+        if abs_soup := scan_abstract_math_soup(abs_raw): _emit(warnings, "NARR-ABS-MATH-SOUP", f"abstract: formula clutter ({abs_soup})")
+        for ac, am in scan_abstract_length(combined_clean[: abs_m.start()] + f"\\begin{{abstract}}{abs_raw}\\end{{abstract}}" + combined_clean[abs_m.end() :]):
             _emit(warnings, ac, am)
     audit_prefix.check_front_door_readability(main_body, lambda c, m: _emit(warnings, c, m), latex_to_text_fn=tex_parse.latex_to_text)
-    for lh in audit_behavior.check_lab_report_register(main_body):
-        _emit(warnings, "LAB-REPORT-REGISTER", str(lh.get("message") or "").removeprefix("LAB-REPORT-REGISTER ").strip())
 
     comb_prose = tex_parse.mask_inline_math(re.sub(r"(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]", " ", re.sub(r"\\begin\{(equation|align|gather|multline)\*?\}.*?\\end\{\1\*?\}", " ", _TABLE_ENV_RE.sub(" ", combined_clean), flags=re.S)), " MATH ")
     comb_plain = tex_parse.latex_to_text(re.sub(r"\\(?:ref|cref|Cref|autoref|eqref)\*?\{[^}]+\}\s*\([a-zA-Z0-9]+\)", "REF", comb_prose))
@@ -503,18 +570,13 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
         if len(ours_v) >= 4: _emit(warnings, "TAB-OURS-FRAGMENTATION", f"{len(ours_v)} distinct 'Ours' method variants across main tables")
         if len(main_tables) >= 3 and not _ABLATION_CUE_RE.search(main_body): _emit(warnings, "TAB-NO-DEDICATED-ABLATION", f"{len(main_tables)} main tables but no dedicated Ablation/Control table")
     _check_tables_and_parity(ordered_clean, len(main_body), lambda c, m: _emit(warnings, c, m))
-    exp_ml = audit_theory.check_theory_exposition([(r, c) for r, c in clean_files if _norm_rel_tex(r) not in app_rels], main_body, lambda c, m: _emit(warnings, c, m), cfg=conf)
     w_codes, up_sugs = {w.split(" ", 1)[0] for w in warnings}, []
     if conf.get("deadline_freeze") is not True:
-        if t1 := (w_codes & {"THEOREM-CHECKLIST", "THEOREM-BLOAT", "THEORY-EXPOSITION-RISK"}):
-            up_sugs.append({"kind": "elevate_theory", "trigger": ",".join(sorted(t1)), "suggestion": "Run `rds review --mode theory-audit` before sentence-editing.", "why": "Bloated theorems usually signal a low-level object."})
         if "TAB-OURS-FRAGMENTATION" in w_codes:
             up_sugs.append({"kind": "simplify_method", "trigger": "TAB-OURS-FRAGMENTATION", "suggestion": "Run `rds review --mode method-audit` to unify ad-hoc variants.", "why": "Fragmented method rows hurt both method and story."})
-        if t2 := (w_codes & {"CONCEPT-COINED-JARGON", "CONCEPT-AD-HOC-CLASS-CODE", "CONCEPT-TITLECASE-COINAGE"}):
+        if t2 := (w_codes & {"CONCEPT-TITLECASE-COINAGE"}):
             up_sugs.append({"kind": "align_canonical_terms", "trigger": ",".join(sorted(t2)), "suggestion": "Replace coined metaphors/class codes with canonical textbook terms.", "why": "Canonical terminology removes reviewer friction."})
-        if t3 := (w_codes & {"INTRO-SHOPPING-LIST", "THEOREM-MAIN-OVERLOAD"}):
-            up_sugs.append({"kind": "prune_main_spine", "trigger": ",".join(sorted(t3)), "suggestion": "Select 3-5 load-bearing headline claims for main text.", "why": "Overloading main text starves every theorem of intuition."})
-    return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits), "exposition_ml": exp_ml, "upstream_suggestions": up_sugs}
+    return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits), "exposition_ml": {}, "upstream_suggestions": up_sugs}
 
 
 def check_paper_dir(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -547,6 +609,4 @@ def check_paper_dir(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> di
         out = check_narrative_texts(pairs, cfg=cfg)
     else:
         out = check_narrative_texts([(p.relative_to(paper_dir).as_posix(), txt) for p in texs if not _is_tikz(txt := p.read_text(encoding="utf-8-sig", errors="replace"))], cfg=cfg)
-    dis = {str(x).strip().upper() for x in ((cfg or {}).get("disable_narrative_checks") or (cfg or {}).get("narrative_checks_allow") or [])}
-    out["warnings"].extend(f"{c} {m}" for c, m in audit_theory.scan_blueprint_hygiene(paper_dir)["warnings"] if c.upper() not in dis)
     return out

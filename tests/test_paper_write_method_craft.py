@@ -42,12 +42,6 @@ def test_review_panel_archetype_inference_and_method_vs_discovery_prompts():
     assert "archetype=discovery" in dp
     assert "Method-First Review" not in dp
 
-    mpitch = review_panel.build_pitch_prompt(method_tex, venue="ACL")
-    assert "ACL/EMNLP" in mpitch and "Mamba and ViT" not in mpitch
-    assert "Mamba and ViT" in review_panel.build_pitch_prompt(method_tex, venue="ICML")
-    for key in ("open_problem", "why_prior_fail", "one_change", "lab_bookkeeping", "ready_to_draft"):
-        assert f'"{key}"' in mpitch
-
 
 def test_narrative_checks_toc_contrib_label_and_checklist_question():
     # Positive: clean claim-verb contribution headers and direct opening -> zero new warnings
@@ -417,16 +411,6 @@ def test_automated_tier_progression_scoreboard_and_tier3_rollback(tmp_path):
     assert tri_esc["scoreboard"]["loop_decision"] == "pause_for_human_rollback"
     assert tri_esc["scoreboard"]["next_tier"] == "method"
     assert tri_esc["scoreboard"]["escalation_needed"] == "rollback_to_tier1"
-
-    # 3. Explicit author manual rollback resets current_tier and review_round while preserving best_score_6
-    hdir = tmp_path / "hist"
-    pdir = tmp_path / "paper"
-    pdir.mkdir()
-    rtl.save_review_history(pdir, {"consensus_score_6": 4.8, "best_score_6": 5.0, "review_round": 2, "scoreboard": sb2}, history_dir=hdir)
-    rb = rtl.record_manual_rollback(pdir, "tier1", reason="unify algorithm before final polish", history_dir=hdir)
-    assert rb["ok"] is True and rb["current_tier"] == "method" and rb["best_score_6"] == 5.0
-    loaded = rtl.load_review_history(pdir, history_dir=hdir)
-    assert loaded is not None and loaded["review_round"] == 0 and loaded["current_tier"] == "method"
 
 
 def test_table_discipline_and_abstract_length_checks():

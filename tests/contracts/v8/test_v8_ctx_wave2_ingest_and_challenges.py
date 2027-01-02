@@ -115,12 +115,12 @@ def test_ingest_run_artifact_scan_project_and_obelisk_shared_hitting_sets(tmp_pa
     (proj / "proofs").mkdir()
     (proj / "proofs" / "demo.lean").write_text("theorem demo_ok : True := by trivial\n", encoding="utf-8")
     g_sc = cg.ContextGraph(tmp_path / "g_scan")
-    s1 = ci.scan_project_artifacts(g_sc, proj, max_commits=0)
+    s1 = ci.scan_project_artifacts(g_sc, proj, max_commits=0, include_fingerprints=True)
     assert s1["docs_scanned"] == 2 and s1["lean_obligations_created"] == 1
     lean = ca.export_lean_obligations(g_sc)
     assert lean["artifact"]["verified_receipts"] == []
     assert len(lean["artifact"]["open_obligations"]) == 1
-    s2 = ci.scan_project_artifacts(g_sc, proj, max_commits=0)
+    s2 = ci.scan_project_artifacts(g_sc, proj, max_commits=0, include_fingerprints=True)
     assert s2["nodes_created"] == 0 and s2["edges_created"] == 0
 
     # 3. ingest_obelisk_sessions: recurring assumption maps to shared asm_shared:* node and connects hitting sets
@@ -425,7 +425,7 @@ def test_w2_p1_01_to_07_ingest_and_stats_regressions(tmp_path: Path, monkeypatch
         return orig_read_bytes(self)
 
     monkeypatch.setattr(Path, "read_bytes", _deny_lean)
-    sc_res = ci.scan_project_artifacts(cg.ContextGraph(tmp_path / "w2_p1_perm"), proj, max_commits=0)
+    sc_res = ci.scan_project_artifacts(cg.ContextGraph(tmp_path / "w2_p1_perm"), proj, max_commits=0, include_fingerprints=True)
     monkeypatch.undo()
     assert any("PermissionError" in e["error"] or "denied" in e["error"] for e in sc_res["errors"])
 

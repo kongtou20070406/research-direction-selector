@@ -28,9 +28,9 @@ from rds.compute.harness_route import (
     ALL_HARNESSES, CAPABILITY_TIERS, OPTIONAL_HARNESSES, SUPPORTED_HARNESSES, VALID_HARNESS_OPTS,
     HarnessProbeResult, HarnessQuotaSnapshot, ParsedStreamResult, SpawnRequest,
     _default_model_for_harness, _model_preferred_harness, agy_executable, classify_role_bucket,
-    freehand_unsandboxed_allowed, gemini_executable, guard_freehand_sandbox, harness_executable,
-    infer_harness_for_model, is_model_compatible_with_harness, load_custom_harnesses,
-    next_escalation_tier, probe_harnesses, read_pi_configured_models, resolve_redteam_pair, select_harness,
+    gemini_executable, harness_executable, infer_harness_for_model,
+    is_model_compatible_with_harness, load_custom_harnesses, next_escalation_tier,
+    probe_harnesses, read_pi_configured_models, resolve_redteam_pair, select_harness,
 )
 
 BUILTIN_HARNESSES = SUPPORTED_HARNESSES
@@ -116,7 +116,7 @@ def _append_nonempty(texts: list[str], val: Any) -> None:
 
 
 def parse_stream(harness: str, raw: str) -> dict[str, Any]:
-    """Parse JSONL/JSON output from `pi`, `agy`, `codex`, `claude`, `gemini`, `freehand`, or custom CLI."""
+    """Parse JSONL/JSON output from `pi`, `agy`, `codex`, `claude`, `gemini`, or custom CLI."""
     h = (harness or "pi").strip().lower()
     texts, tool_calls, usage = [], [], _empty_usage()
     session_id, stop_reason, error_message, events, delta_buf = None, "", "", [], []
@@ -134,10 +134,6 @@ def parse_stream(harness: str, raw: str) -> dict[str, Any]:
                         events.append(ev)
 
     has_result = any(str(x.get("type") or "") == "result" for x in events)
-    has_fh_sum = any(
-        str(x.get("type") or "") in ("result", "final", "turn.completed") and any(k in x for k in ("usage", "meter", "stats"))
-        for x in events
-    )
 
     def _flush() -> None:
         if delta_buf:
@@ -170,19 +166,6 @@ def parse_stream(harness: str, raw: str) -> dict[str, Any]:
                         break
             if isinstance(ev.get("usage"), dict):
                 _metering.merge_stream_usage(usage, ev["usage"])
-        elif h == "freehand":
-            role_ev = str(ev.get("role") or "").strip().lower()
-            if etype in ("tool_call", "tool_use", "command"):
-                tool_calls.append({"name": str(ev.get("name") or ev.get("tool") or etype), "args": ev.get("args") or ev.get("arguments") or ev.get("command")})
-            elif (
-                etype in ("assistant", "message", "result", "final", "turn.completed")
-                or (not etype and isinstance(ev.get("text"), str))
-            ) and role_ev in ("", "assistant", "model"):
-                _append_nonempty(texts, ev.get("text") or ev.get("content") or ev.get("result") or ev.get("response"))
-            if (etype in ("result", "final", "turn.completed") or not has_fh_sum) and any(k in ev for k in ("usage", "meter", "stats")):
-                _metering.merge_stream_usage(usage, ev.get("usage") or ev.get("meter") or ev.get("stats"))
-            elif not has_fh_sum and etype in ("meter", "usage"):
-                _metering.merge_stream_usage(usage, ev)
         elif h == "codex" or (h not in ("claude", "gemini") and etype.startswith(("thread.", "item.", "turn."))):
             if etype == "item.completed" and isinstance(item := ev.get("item"), dict):
                 itype = str(item.get("type") or "")
@@ -263,16 +246,6 @@ def _codex_provider_flags(*, fast: bool | None = None, effort: str = "") -> list
     if effort:
         flags.extend(["-c", f'model_reasoning_effort="{effort}"'])
     return flags
-
-
-def build_freehand_spawn_cmd(exe: list[str], *, model: str = "", write_enabled: bool = False, allow_unsandboxed: bool = False) -> tuple[list[str], bool, str | None]:
-    guard_freehand_sandbox(write_enabled=write_enabled, allow_unsandboxed=allow_unsandboxed)
-    return [*exe, *(["--model", model] if model else []), "-p", "-", "--json"], True, None
-
-
-def build_freehand_resume_cmd(exe: list[str], session_id: str, *, model: str = "", write_enabled: bool = False, allow_unsandboxed: bool = False) -> tuple[list[str], bool]:
-    guard_freehand_sandbox(write_enabled=write_enabled, allow_unsandboxed=allow_unsandboxed)
-    return [*exe, *(["--model", model] if model else []), "--resume", session_id, "-p", "-", "--json"], True
 
 
 class ResumeUnsupportedError(ValueError):
@@ -372,12 +345,6 @@ def _build_cli_cmd(
             *(["--model", eff_model] if eff_model else []), *(["--yolo"] if write_enabled else []),
         ]
         return cmd, True, resume_sid
-
-    if h == "freehand":
-        if resume_sid:
-            cmd, use_in = build_freehand_resume_cmd(exe, resume_sid, model=eff_model, write_enabled=write_enabled, allow_unsandboxed=allow_unsandboxed)
-            return cmd, use_in, resume_sid
-        return build_freehand_spawn_cmd(exe, model=eff_model, write_enabled=write_enabled, allow_unsandboxed=allow_unsandboxed)
 
     if h in cmap:
         spec = cmap[h]
@@ -482,7 +449,7 @@ def spawn(
     sum_cost, any_known_cost, any_unk_cost, sum_el = 0.0, False, False, 0.0
     for idx, (h, h_model) in enumerate(pair_chain):
         h_sdir = _metering.resolve_harness_session_dir(session_dir, h, role, session_id if idx == 0 else "")
-        if h_sdir is not None and h in ("pi", "freehand"):
+        if h_sdir is not None and h == "pi":
             h_sdir.mkdir(parents=True, exist_ok=True)
         raw_diag: list[str] = []
         try:
@@ -504,11 +471,10 @@ def spawn(
                     session_dir=h_sdir, session_id=session_id if idx == 0 else "", system_prompt=system_prompt,
                     json_schema=json_schema, fast=fast, effort=effort, which_fn=which_fn, custom_map=cmap,
                 )
-                x_env = {"FREEHAND_SESSION": str(h_sdir)} if (h == "freehand" and h_sdir is not None) else None
                 res = _exec_cmd(
                     cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=h_model, role=role,
                     timeout=timeout, idle_timeout=idle_timeout, effort=effort, fallback_sid=alloc_sid,
-                    on_spawn=on_spawn, on_activity=on_activity, runner=runner, extra_env=x_env, _raw_diag=raw_diag,
+                    on_spawn=on_spawn, on_activity=on_activity, runner=runner, _raw_diag=raw_diag,
                 )
         except PermissionError as exc:
             res = _fail_result(h, role, h_model, 126, 0.0, None, f"PermissionError: {exc}")
@@ -553,8 +519,6 @@ def resume(
     h = (harness or "pi").strip().lower()
     cmap = load_custom_harnesses(path=custom_path) if (h not in ALL_HARNESSES or custom_path is not None) else {}
     h_sdir = _metering.resolve_harness_session_dir(session_dir, h, role, session_id)
-    if h_sdir is not None and h == "freehand":
-        Path(h_sdir).mkdir(parents=True, exist_ok=True)
     raw_diag: list[str] = []
     if h in cmap and (cmap[h]["protocol"] == "openai-compat" or not cmap[h].get("supports_resume")):
         err_msg = f"RESUME_UNSUPPORTED: custom harness `{h}` does not support resume"
@@ -574,11 +538,10 @@ def resume(
                 allow_unsandboxed=allow_unsandboxed, with_mcp=with_mcp, session_dir=h_sdir,
                 fast=fast, effort=effort, which_fn=which_fn, custom_map=cmap,
             )
-            x_env = {"FREEHAND_SESSION": str(h_sdir)} if (h == "freehand" and h_sdir is not None) else None
             res = _exec_cmd(
                 cmd, harness=h, prompt=prompt, use_stdin=use_stdin, cwd=cwd, model=model, role=role,
                 timeout=timeout, idle_timeout=idle_timeout, effort=effort, fallback_sid=validate_session_id(session_id),
-                on_spawn=on_spawn, on_activity=on_activity, runner=runner, extra_env=x_env, _raw_diag=raw_diag,
+                on_spawn=on_spawn, on_activity=on_activity, runner=runner, _raw_diag=raw_diag,
             )
     except ResumeUnsupportedError as exc:
         return {**_fail_result(h, role, model, None, 0.0, validate_session_id(session_id), str(exc)), "error_code": "RESUME_UNSUPPORTED"}
@@ -646,11 +609,11 @@ class CliHarnessAdapter:
         h = (name or "").strip().lower()
         if h not in ALL_HARNESSES:
             raise ValueError(f"unsupported built-in harness: {name}")
-        self.name, self.sandboxed_readonly = h, (h != "freehand")
+        self.name, self.sandboxed_readonly = h, True
 
     def probe(self, *, include_version: bool = True, include_auth: bool = True, timeout: float = 4.0) -> HarnessProbeResult:
-        rep = probe_harnesses(include_version=include_version, include_auth=include_auth, include_optional=(self.name == "freehand"), include_custom=False, timeout=timeout)
-        info = rep["harnesses"].get(self.name) or rep["optional_harnesses"].get(self.name) or {}
+        rep = probe_harnesses(include_version=include_version, include_auth=include_auth, include_optional=False, include_custom=False, timeout=timeout)
+        info = rep["harnesses"].get(self.name) or {}
         return HarnessProbeResult(
             name=self.name, installed=bool(info.get("installed")), auth_ok=bool(info.get("auth_ok")),
             available=bool(info.get("available")), status=str(info.get("status") or "MISSING"),

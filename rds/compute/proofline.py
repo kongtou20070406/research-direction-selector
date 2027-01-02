@@ -1,29 +1,18 @@
-"""Single source of truth for Proofline zero-GPU discovery, GPU spec registry, and Layer-4 efficiency gates.
-
-Consolidates:
-- Proofline checkout discovery, C++23 `_native` fail-closed probe, and v2.3 capability inspection
-- Canonical GPU hardware spec registry + Colab tier overrides (A100-40G, G4-48G, L4-22.5G, T4-15G)
-- Layer-4 hardware Roofline diagnose/optimize/reconcile/benchmark_pair + 3x efficiency & VRAM-tradeoff gates.
-"""
+"""Single source of truth for Proofline zero-GPU discovery, GPU spec registry, and efficiency gate."""
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import importlib.util
-import io
-import json
 import math
 import os
-import re
-import runpy
-import shutil
-import subprocess
 import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+
+from rds.kernel import profile as _kprof
 
 sys.dont_write_bytecode = True
 
@@ -48,19 +37,6 @@ GPU_ARCH_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("mi300x", 1307.0, 163.0, 5300.0),
 )
 
-GPUHUB_CLASS_DEFAULTS: dict[str, tuple[str, float]] = {
-    "a100": ("NVIDIA A100 80GB", 80.0),
-    "a100-80g": ("NVIDIA A100 80GB", 80.0),
-    "a100-40g": ("NVIDIA A100 40GB", 40.0),
-    "a6000": ("NVIDIA RTX A6000", 48.0),
-    "h100": ("NVIDIA H100 80GB", 80.0),
-    "h200": ("NVIDIA H200 141GB", 141.0),
-    "l40s": ("NVIDIA L40S", 48.0),
-    "l4": ("NVIDIA L4", 24.0),
-    "4090": ("NVIDIA GeForce RTX 4090", 24.0),
-    "5090": ("NVIDIA GeForce RTX 5090", 32.0),
-}
-
 # Colab-specific tier limits: (VRAM GiB, BF16 FLOP/s, HBM bandwidth bytes/s).
 COLAB_GPU_LIMITS: dict[str, tuple[float, float, float]] = {
     "H100": (80.0, 989e12, 3.35e12),
@@ -82,9 +58,8 @@ PROOFLINE_FIELDS: frozenset[str] = frozenset({
     "n_kernels",
 })
 
-from rds.kernel import profile as _kprof
-
-_PL_PYPROJECT_VER_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.M)
+_EXPLICIT_ROOTS_ADDED: set[Path] = set()
+_NATIVE_PROOF_CACHE: dict[Path, dict[str, Any]] = {}
 
 
 def _profile_str(key: str, default: str = "") -> str:
@@ -131,10 +106,6 @@ def candidate_proofline_roots(repo_root: Path | None = None) -> tuple[list[Path]
             if (sib / "proofline" / "__init__.py").is_file() and sib not in roots:
                 roots.append(sib)
     return roots, False
-
-
-_EXPLICIT_ROOTS_ADDED: set[Path] = set()
-_NATIVE_PROOF_CACHE: dict[Path, dict[str, Any]] = {}
 
 
 def _stash_native_proofline() -> None:
@@ -201,9 +172,7 @@ def _purge_stale_explicit_roots(keep: Path | None = None) -> None:
 def _probe_proofline_module(mod: Any) -> bool:
     """Verify lazy proofline exports (and any required C++ _native backend) actually load."""
     try:
-        has_presets = hasattr(mod, "GPU_PRESETS")
-        has_parse = hasattr(mod, "parse_device_spec")
-        if not (has_presets or has_parse):
+        if not (hasattr(mod, "GPU_PRESETS") or hasattr(mod, "parse_device_spec")):
             return False
         for attr in ("diagnose", "workload_from_module"):
             getattr(mod, attr, None)
@@ -290,124 +259,6 @@ def load_proofline(
         return None
 
 
-def _read_proofline_version_from_root(root: Path | None) -> str:
-    if root is None:
-        return ""
-    pp = root / "pyproject.toml"
-    if pp.is_file():
-        m = _PL_PYPROJECT_VER_RE.search(pp.read_text(encoding="utf-8-sig", errors="replace"))
-        if m:
-            return m.group(1).strip()
-    init_p = root / "proofline" / "__init__.py"
-    if init_p.is_file():
-        m = re.search(
-            r'__version__\s*=\s*["\']([^"\']+)["\']',
-            init_p.read_text(encoding="utf-8-sig", errors="replace"),
-        )
-        if m:
-            return m.group(1).strip()
-    return ""
-
-
-def probe_proofline_capabilities(repo_root: Path | None = None) -> dict[str, object]:
-    """Inspect Proofline install, C++23 native backend health, v2.3+ capabilities, and self-hosted skill dir."""
-    roots, is_explicit = candidate_proofline_roots(repo_root)
-    _purge_stale_explicit_roots(keep=(roots[0] if (is_explicit and roots) else None))
-    cli_path = shutil.which("proofline") or ""
-    spec = importlib.util.find_spec("proofline") if not is_explicit else None
-    source_root: Path | None = None
-    if roots and (roots[0] / "proofline" / "__init__.py").is_file():
-        source_root = roots[0].resolve()
-    elif spec and spec.origin:
-        orig = Path(spec.origin).resolve()
-        if orig.parent.name == "proofline":
-            source_root = orig.parent.parent
-
-    installed = bool(source_root is not None or spec is not None or cli_path)
-    skill_dir = ""
-    if source_root is not None and (source_root / "proofline" / "skills" / "proofline" / "SKILL.md").is_file():
-        skill_dir = str((source_root / "proofline" / "skills" / "proofline").resolve())
-
-    mod = load_proofline(repo_root=repo_root)
-    usable = mod is not None
-    version = str(getattr(mod, "__version__", "") or "") if usable else _read_proofline_version_from_root(source_root)
-    native_engine = False
-    error = ""
-    caps = {
-        "diagnose": False,
-        "optimize_module": False,
-        "capture": False,
-        "compile_export": False,
-        "config_solve": False,
-        "skill_cli": bool(cli_path or skill_dir),
-        "concurrent_workloads": False,
-    }
-    if usable and mod is not None:
-        try:
-            importlib.import_module("proofline._native")
-            native_engine = True
-        except Exception:
-            native_engine = False
-        for key, attrs in (
-            ("diagnose", ("diagnose",)),
-            ("optimize_module", ("optimize_module",)),
-            ("capture", ("capture",)),
-            ("compile_export", ("compile", "export_source")),
-            ("config_solve", ("load_config", "solve")),
-            ("concurrent_workloads", ("analyze_concurrent_workloads", "ConcurrentWorkloadSpec")),
-        ):
-            try:
-                caps[key] = all(hasattr(mod, a) for a in attrs)
-            except Exception:
-                caps[key] = False
-        if not skill_dir:
-            mod_file = getattr(mod, "__file__", "")
-            if mod_file:
-                cand_sk = Path(mod_file).resolve().parent / "skills" / "proofline"
-                if (cand_sk / "SKILL.md").is_file():
-                    skill_dir = str(cand_sk)
-                    caps["skill_cli"] = True
-
-    has_native_project = bool(
-        source_root is not None
-        and ((source_root / "CMakeLists.txt").is_file() or (source_root / "proofline" / "_native").exists())
-    )
-    needs_native_rebuild = bool(installed and not usable and has_native_project)
-    rebuild_hint = ""
-    if needs_native_rebuild and source_root is not None:
-        rebuild_hint = f'python -m pip install -e "{source_root}"'
-        error = "proofline C++23 _native extension not built for active Python"
-    elif installed and not usable:
-        error = "proofline found but failed lazy/native usability probe"
-
-    return {
-        "installed": installed,
-        "usable": usable,
-        "version": version,
-        "source_root": str(source_root) if source_root is not None else "",
-        "cli_path": cli_path,
-        "native_engine": native_engine,
-        "needs_native_rebuild": needs_native_rebuild,
-        "rebuild_hint": rebuild_hint,
-        "skill_dir": skill_dir,
-        "capabilities": caps,
-        "error": error,
-    }
-
-
-def format_proofline_env_status(repo_root: Path | None = None) -> tuple[str, str]:
-    """Return `(level, label)` describing Proofline runtime/native-build health for `rds doctor`."""
-    pr = probe_proofline_capabilities(repo_root=repo_root)
-    if pr["usable"]:
-        ver_s = f"(v{pr['version']})" if pr.get("version") else ""
-        return ("OK", f"proofline=OK{ver_s}")
-    if pr["needs_native_rebuild"]:
-        return ("WARN", f"proofline=REBUILD_NEEDED(run `{pr['rebuild_hint']}`)")
-    if pr["installed"]:
-        return ("WARN", "proofline=UNUSABLE")
-    return ("OK", "proofline=missing")
-
-
 def proofline_gpu_for_tier(proofline: Any, gpu_tier: str, *, local_preset: str = ""):
     """Resolve Proofline GPU preset for a Colab/local tier preserving Colab hardware capacities."""
     tier = (gpu_tier or "A100").strip().upper()
@@ -447,106 +298,6 @@ def proofline_gpu_for_tier(proofline: Any, gpu_tier: str, *, local_preset: str =
     return presets.get(tier.lower(), presets["a100"])
 
 
-def parse_shape(raw: str) -> tuple[int, ...]:
-    dims = tuple(int(tok.strip()) for tok in (raw or "").split(",") if tok.strip())
-    if not dims or any(d <= 0 for d in dims):
-        raise ValueError(f"invalid --input-shape: {raw!r}")
-    return dims
-
-
-def load_target_model(py_module: Path, target_name: str):
-    ns = runpy.run_path(str(py_module))
-    obj = ns.get(target_name)
-    if obj is None or not callable(obj):
-        raise ValueError(f"proofline target {target_name!r} not found or not callable in {py_module}")
-    return obj()
-
-
-def load_target_spec(spec: str, fallback_module: Path | None = None):
-    """Load `file.py:factory` (or bare `factory` inside `fallback_module`), safe for Windows drive letters."""
-    raw = str(spec or "").strip()
-    is_bare_win_path = len(raw) >= 2 and raw[1] == ":" and raw.count(":") == 1
-    if ":" in raw and not is_bare_win_path:
-        mod_s, fn = raw.rsplit(":", 1)
-        if mod_s and fn and fn.strip().isidentifier():
-            return load_target_model(Path(mod_s), fn.strip())
-    if fallback_module is not None and raw and raw.isidentifier():
-        return load_target_model(fallback_module, raw)
-    raise ValueError(
-        f"invalid target spec {spec!r}; pass 'path/to/mod.py:factory' or combine bare factory with --py-module"
-    )
-
-
-def extract_proofline_bounds(pl: Any, model: Any, shape: tuple[int, ...], gpu_obj: Any, dtype: str) -> dict[str, Any]:
-    """Extract Roofline + microarch bounds cleanly across Proofline v1.x (ZH phase_report) and v2.0+ (diagnose)."""
-    info: dict[str, Any] = {
-        "floor_step_ms": None,
-        "eager_step_ms": None,
-        "host_sync_ops": 0,
-        "phase_report": {},
-        "error": "",
-    }
-    t_fwd_us = t_train_us = t_abs_us = t_eager_us = 0.0
-    bottleneck = ""
-    diag_err: Exception | None = None
-    if hasattr(pl, "diagnose"):
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                diag = pl.diagnose(model, shape, gpu=gpu_obj, dtype=dtype)
-            if isinstance(diag, dict):
-                t_fwd_us = float(diag.get("T_stage_fwd_us") or 0.0)
-                t_train_us = float(diag.get("T_stage_train_us") or t_fwd_us or 0.0)
-                t_eager_us = float(diag.get("T_eager_us") or 0.0)
-                bottleneck = str(diag.get("binding") or diag.get("dominant_wall") or "")
-                rf = diag.get("roofline") if isinstance(diag.get("roofline"), dict) else {}
-                info["host_sync_ops"] = int(diag.get("host_sync_ops") or rf.get("host_sync_ops") or 0)
-                pr_keys = (
-                    "T_stage_fwd_us", "T_stage_train_us", "T_eager_us", "T_microarch_floor_us",
-                    "binding", "dominant_wall", "wave_efficiency", "fits_in_vram",
-                )
-                info["phase_report"] = {k: diag.get(k) for k in pr_keys if k in diag}
-                if isinstance(diag.get("top_prescriptions"), list):
-                    info["top_prescriptions"] = diag["top_prescriptions"][:3]
-        except Exception as exc:
-            diag_err = exc
-    if t_train_us <= 0.0 and hasattr(pl, "phase_report"):
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                rep = pl.phase_report(model, shape, gpu=gpu_obj, dtype=dtype)
-            if isinstance(rep, dict):
-                t_fwd_us = float(rep.get("T_stage_fwd_us") or (float(rep.get("理论最短_前向_秒") or 0.0) * 1e6) or 0.0)
-                t_train_us = float(
-                    rep.get("T_stage_train_us") or (float(rep.get("理论最短_训练一步_秒") or 0.0) * 1e6) or t_fwd_us or 0.0
-                )
-                t_abs_us = float(rep.get("T_abs_floor_us") or (float(rep.get("绝对极限_前向_秒") or 0.0) * 1e6) or 0.0)
-                t_eager_us = float(rep.get("T_eager_us") or 0.0)
-                bottleneck = str(rep.get("bottleneck") or rep.get("约束瓶颈") or bottleneck)
-                info["host_sync_ops"] = int(rep.get("host_sync_ops") or info["host_sync_ops"] or 0)
-                info["phase_report"] = {
-                    "T_stage_fwd_us": round(t_fwd_us, 4),
-                    "T_stage_train_us": round(t_train_us, 4),
-                    **({"T_abs_floor_us": round(t_abs_us, 4)} if t_abs_us > 0 else {}),
-                    **({"T_eager_us": round(t_eager_us, 4)} if t_eager_us > 0 else {}),
-                    **({"bottleneck": bottleneck} if bottleneck else {}),
-                }
-        except Exception as exc:
-            if diag_err is None:
-                diag_err = exc
-    if t_train_us <= 0.0 and diag_err is not None:
-        info["error"] = f"proofline bounds extraction failed: {diag_err}"
-    if info["host_sync_ops"] == 0 and hasattr(pl, "analyze"):
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                an = pl.analyze(model, shape, gpu_obj, quiet=True, dtype=dtype)
-            if isinstance(an, dict):
-                info["host_sync_ops"] = int(an.get("host_sync_ops") or 0)
-        except Exception:
-            pass
-    info["floor_step_ms"] = round(t_train_us / 1000.0, 6) if t_train_us > 0 else None
-    info["eager_step_ms"] = round(t_eager_us / 1000.0, 6) if t_eager_us > 0 else None
-    return info
-
-
 def evaluate_efficiency_gate(
     *,
     smoke_step_ms: float | None,
@@ -582,51 +333,32 @@ def evaluate_efficiency_gate(
         vram_util = round(float(peak_vram_gb) / float(vram_cap_gb), 3)
         if peak_vram_gb > vram_cap_gb:
             return {
-                "ok": False,
-                "action": "vram_oom_blocked",
-                "objective": obj,
-                "peak_vram_gb": round(float(peak_vram_gb), 3),
-                "vram_cap_gb": round(float(vram_cap_gb), 3),
-                "vram_utilization": vram_util,
-                "disable_vram_tradeoff": bool(disable_vram_tradeoff),
+                "ok": False, "action": "vram_oom_blocked", "objective": obj,
+                "peak_vram_gb": round(float(peak_vram_gb), 3), "vram_cap_gb": round(float(vram_cap_gb), 3),
+                "vram_utilization": vram_util, "disable_vram_tradeoff": bool(disable_vram_tradeoff),
                 **({"distribution_warning": dist_warn} if dist_warn else {}),
                 "recommendations": [
                     f"Predicted/smoke peak VRAM ({peak_vram_gb:.2f} GB) exceeds cap ({vram_cap_gb:.2f} GB).",
-                    "Enable activation checkpointing/rematerialization, fused backward, or micro-batching "
-                    "(`--objective vram` / `proofline fit`).",
+                    "Enable activation checkpointing/rematerialization, fused backward, or micro-batching (`--objective vram` / `proofline fit`).",
                 ],
             }
         if vram_util < 0.20 and (est_total_min <= 0 or est_total_min >= min_gate_min):
-            vram_advisory = (
-                f"VRAM utilization is {round(vram_util * 100, 1)}% (<20%); "
-                "check `proofline fit` for larger batch or multi-slot concurrency."
-            )
+            vram_advisory = f"VRAM utilization is {round(vram_util * 100, 1)}% (<20%); check `proofline fit` for larger batch or multi-slot concurrency."
 
     vram_tradeoff_active = (obj == "vram") and (not disable_vram_tradeoff)
     eff_ratio_cap = round(max(max_floor_ratio, max_floor_ratio * 1.5), 3) if vram_tradeoff_active else max_floor_ratio
     meta_extra = {
-        "objective": obj,
-        "disable_vram_tradeoff": bool(disable_vram_tradeoff),
-        **({"vram_utilization": vram_util, "peak_vram_gb": peak_vram_gb, "vram_cap_gb": vram_cap_gb}
-           if vram_util is not None else {}),
+        "objective": obj, "disable_vram_tradeoff": bool(disable_vram_tradeoff),
+        **({"vram_utilization": vram_util, "peak_vram_gb": peak_vram_gb, "vram_cap_gb": vram_cap_gb} if vram_util is not None else {}),
         **({"vram_advisory": vram_advisory} if vram_advisory else {}),
         **({"distribution_warning": dist_warn} if dist_warn else {}),
     }
-
     has_ratio = bool(smoke_step_ms and floor_step_ms and floor_step_ms > 0)
     raw_ratio = round(float(smoke_step_ms) / float(floor_step_ms), 3) if has_ratio else None
     if est_total_min > 0 and est_total_min < min_gate_min:
-        return {
-            "ok": True, "action": "pass_short_run", "ratio": raw_ratio,
-            "est_total_min": est_total_min, "min_gate_min": min_gate_min,
-            **meta_extra, "recommendations": [],
-        }
+        return {"ok": True, "action": "pass_short_run", "ratio": raw_ratio, "est_total_min": est_total_min, "min_gate_min": min_gate_min, **meta_extra, "recommendations": []}
     if external_bottleneck.strip():
-        return {
-            "ok": True, "action": "pass_external_bottleneck", "ratio": raw_ratio,
-            "external_bottleneck": external_bottleneck.strip(),
-            **meta_extra, "recommendations": [],
-        }
+        return {"ok": True, "action": "pass_external_bottleneck", "ratio": raw_ratio, "external_bottleneck": external_bottleneck.strip(), **meta_extra, "recommendations": []}
     if smoke_step_ms is None or floor_step_ms is None or floor_step_ms <= 0 or smoke_step_ms <= 0:
         return {
             "ok": True, "action": "skipped_missing_timing", "ratio": None,
@@ -638,10 +370,8 @@ def evaluate_efficiency_gate(
     if ratio <= eff_ratio_cap:
         act = "pass_vram_tradeoff" if (vram_tradeoff_active and ratio > max_floor_ratio) else "pass_efficient"
         return {
-            "ok": True, "action": act,
-            "smoke_step_ms": round(float(smoke_step_ms), 4),
-            "floor_step_ms": round(float(floor_step_ms), 4),
-            "ratio": ratio, "max_floor_ratio": eff_ratio_cap,
+            "ok": True, "action": act, "smoke_step_ms": round(float(smoke_step_ms), 4),
+            "floor_step_ms": round(float(floor_step_ms), 4), "ratio": ratio, "max_floor_ratio": eff_ratio_cap,
             **meta_extra, "recommendations": [],
         }
 
@@ -658,295 +388,7 @@ def evaluate_efficiency_gate(
         "If an external CPU simulator dominates (>70%), pass --external-bottleneck '<reason>' to document the exemption explicitly.",
     ])
     return {
-        "ok": False, "action": "optimize_before_run",
-        "smoke_step_ms": round(float(smoke_step_ms), 4),
-        "floor_step_ms": round(float(floor_step_ms), 4),
-        "ratio": ratio, "max_floor_ratio": eff_ratio_cap,
+        "ok": False, "action": "optimize_before_run", "smoke_step_ms": round(float(smoke_step_ms), 4),
+        "floor_step_ms": round(float(floor_step_ms), 4), "ratio": ratio, "max_floor_ratio": eff_ratio_cap,
         **meta_extra, "recommendations": recs,
     }
-
-
-def _check_triton_lint(pl: Any, triton_lint: Path, *, strict: bool, out: dict[str, Any]) -> None:
-    lint_path = Path(triton_lint)
-    if not lint_path.is_file():
-        err = f"triton lint target not found: {lint_path}"
-        out["triton_lint"] = {"target": str(lint_path), "checked": False, "ok": False, "error": err}
-        out["ok"], out["error"] = False, err
-        return
-    if pl is None or not hasattr(pl, "lint_triton_kernel"):
-        out["triton_lint"] = {"target": str(lint_path), "skipped": True}
-        if strict:
-            out["ok"], out["error"] = False, "proofline.lint_triton_kernel unavailable under --strict"
-        return
-    with contextlib.redirect_stdout(io.StringIO()):
-        lrep = pl.lint_triton_kernel(str(lint_path))
-    if isinstance(lrep, dict):
-        findings = list(lrep.get("findings") or lrep.get("errors") or [])
-        has_err = any(
-            not isinstance(f, dict) or str(f.get("severity") or "error").lower() in ("error", "fail", "critical", "")
-            for f in findings
-        )
-        lint_ok = bool(lrep.get("ok")) if "ok" in lrep else (not has_err)
-    elif isinstance(lrep, (list, tuple)):
-        findings = list(lrep)
-        lint_ok = not any(
-            not isinstance(f, dict) or str(f.get("severity") or "error").lower() in ("error", "fail", "critical", "")
-            for f in findings
-        )
-    else:
-        findings, lint_ok = [], bool(lrep)
-    out["triton_lint"] = {"target": str(lint_path), "checked": True, "ok": lint_ok, "findings": findings}
-    if not lint_ok:
-        out["ok"] = False
-        out["error"] = f"lint_triton_kernel failed on {lint_path.name} ({len(findings)} finding(s))"
-
-
-def _check_verify_ptx(pl: Any, verify_ptx: str, *, strict: bool, out: dict[str, Any]) -> None:
-    if pl is not None and hasattr(pl, "verify_ptx_kernel") and Path(verify_ptx).suffix.lower() == ".ptx":
-        vrep, label = pl.verify_ptx_kernel(verify_ptx), "verify_ptx"
-    elif pl is not None and hasattr(pl, "verify_triton_kernel"):
-        vrep, label = pl.verify_triton_kernel(verify_ptx), "verify_triton_kernel"
-    else:
-        out["verify_ptx"] = {"target": verify_ptx, "skipped": True}
-        if strict:
-            out["ok"], out["error"] = False, "proofline verify-ptx unavailable under --strict"
-        return
-    st = str(vrep.get("status") or "ok").lower()
-    out["verify_ptx"] = {"target": verify_ptx, "status": st}
-    if st in ("fail", "parse_error") or (strict and (st == "inconclusive" or vrep.get("analysis_complete") is False)):
-        out["ok"], out["error"] = False, f"{label} failed: {st}"
-
-
-def run_proofline_hardware(
-    *,
-    hardware: str,
-    py_module: Path | None,
-    proofline_target: str = "",
-    input_shape: str = "",
-    dtype: str = "bf16",
-    blueprint: bool = False,
-    emit_tensorlean: bool = False,
-    blueprint_out: Path | None = None,
-    optimize: bool = False,
-    optimize_depth: str = "warp",
-    emit_triton: bool = False,
-    optimize_out: Path | None = None,
-    reconcile_ncu: Path | None = None,
-    reconcile_ptxas: Path | None = None,
-    reconcile_sass: Path | None = None,
-    reconcile_inductor_cache: Path | None = None,
-    bench_candidate: str = "",
-    bench_backend: str = "cpu",
-    max_regression_pct: float | None = None,
-    allow_shared_gpu: bool = False,
-    triton_lint: Path | None = None,
-    verify_ptx: str = "",
-    strict: bool = False,
-    root: Path | None = None,
-    import_fn=None,
-) -> dict[str, Any]:
-    """Run zero-GPU Proofline Layer-4 hardware roofline, optimization, reconcile, paired bench, lint, and PTX checks."""
-    prev_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    try:
-        pl = import_fn(root=root) if import_fn is not None else load_proofline(repo_root=root)
-        pl_probe = probe_proofline_capabilities(repo_root=root)
-        out: dict[str, Any] = {
-            "ok": True,
-            "hardware": hardware,
-            "proofline_version": (
-                str(getattr(pl, "__version__", "")) if pl is not None
-                else (str(pl_probe.get("version") or "") or None)
-            ),
-            "proofline_capabilities": pl_probe["capabilities"],
-            "needs_native_rebuild": bool(pl_probe.get("needs_native_rebuild")),
-            "rebuild_hint": str(pl_probe.get("rebuild_hint") or ""),
-            "floor_step_ms": None,
-            "eager_step_ms": None,
-            "host_sync_ops": 0,
-        }
-        has_reconcile = any((reconcile_ncu, reconcile_ptxas, reconcile_sass, reconcile_inductor_cache))
-        gpu_obj = model = shape = opt_plan = None
-
-        if pl is not None and py_module and proofline_target and input_shape:
-            shape = parse_shape(input_shape)
-            gpu_obj, _ = pl.parse_device_spec(hardware or "a100")
-            model = load_target_model(py_module, proofline_target)
-            binfo = extract_proofline_bounds(pl, model, shape, gpu_obj, dtype)
-            out.update({
-                "floor_step_ms": binfo["floor_step_ms"],
-                "eager_step_ms": binfo["eager_step_ms"],
-                "host_sync_ops": binfo["host_sync_ops"],
-                "phase_report": binfo["phase_report"],
-            })
-            if binfo.get("error"):
-                out["ok"], out["error"] = False, binfo["error"]
-            if binfo.get("top_prescriptions"):
-                out["top_prescriptions"] = binfo["top_prescriptions"]
-            if blueprint and hasattr(pl, "plan_fusion_blueprint"):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    bp = pl.plan_fusion_blueprint(
-                        model, shape, gpu=gpu_obj, dtype=dtype, include_backward=True, emit_tensorlean=emit_tensorlean
-                    )
-                status = str(bp.get("status") or "ok")
-                out["blueprint"] = {"status": status, "kernels": len(bp.get("kernels") or [])}
-                if blueprint_out is not None:
-                    blueprint_out.mkdir(parents=True, exist_ok=True)
-                    (blueprint_out / f"{py_module.stem}.blueprint.json").write_text(
-                        json.dumps(bp, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8"
-                    )
-                if status == "trace_error" or (strict and status == "infeasible"):
-                    out["ok"], out["error"] = False, f"blueprint status={status}"
-            if optimize:
-                if hasattr(pl, "optimize_module"):
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        opt_plan = pl.optimize_module(
-                            model, shape, gpu=gpu_obj, dtype=dtype, depth=optimize_depth,
-                            include_backward=True, emit_triton=emit_triton, use_z3=strict,
-                            ncu_csv=str(reconcile_ncu) if reconcile_ncu else None,
-                            ptxas_log=str(reconcile_ptxas) if reconcile_ptxas else None,
-                            sass_dump=str(reconcile_sass) if reconcile_sass else None,
-                            inductor_cache=str(reconcile_inductor_cache) if reconcile_inductor_cache else None,
-                        )
-                    out["optimize"] = {
-                        "depth": opt_plan.get("depth", optimize_depth),
-                        "arch": opt_plan.get("arch"),
-                        "device": opt_plan.get("device"),
-                        "bounds_summary_us": opt_plan.get("bounds_summary_us"),
-                        "pareto_count": len(opt_plan.get("pareto_frontier") or []),
-                        "has_triton_scaffold": bool(opt_plan.get("triton_scaffold")),
-                        "evidence_tiers": opt_plan.get("evidence_tiers"),
-                    }
-                    dest_dir = optimize_out or blueprint_out
-                    if dest_dir is not None:
-                        dest_dir.mkdir(parents=True, exist_ok=True)
-                        (dest_dir / f"{py_module.stem}.optimize.json").write_text(
-                            json.dumps(opt_plan, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8"
-                        )
-                        if emit_triton and isinstance(opt_plan.get("triton_scaffold"), str) and opt_plan["triton_scaffold"].strip():
-                            (dest_dir / f"{py_module.stem}.triton_scaffold.py").write_text(
-                                opt_plan["triton_scaffold"], encoding="utf-8"
-                            )
-                else:
-                    out["optimize"] = {"skipped": True, "note": "proofline.optimize_module requires Proofline >=2.0.0"}
-                    if strict:
-                        out["ok"], out["error"] = False, "proofline.optimize_module unavailable under --strict"
-        elif hardware and not (has_reconcile or bench_candidate or triton_lint or verify_ptx):
-            cli_bin = shutil.which("proofline")
-            cli_cmd = [cli_bin] if cli_bin else ([sys.executable, "-m", "proofline.cli"] if pl is not None else [])
-            if not cli_cmd:
-                out["skipped"] = True
-                out["note"] = (
-                    f"proofline native backend needs rebuild; run `{out['rebuild_hint']}`."
-                    if out["needs_native_rebuild"]
-                    else "proofline not installed; install companion for Layer 4 Roofline."
-                )
-            elif py_module and proofline_target:
-                cmd = [*cli_cmd, "check", f"{py_module}:{proofline_target}", "--gpu", hardware]
-                if input_shape:
-                    cmd.extend(["--input", input_shape])
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, check=False
-                )
-                out.update({
-                    "ok": proc.returncode == 0,
-                    "returncode": proc.returncode,
-                    "stdout": (proc.stdout or "").strip()[:800],
-                    "stderr": (proc.stderr or "").strip()[:800],
-                })
-            else:
-                out["skipped"] = True
-                out["note"] = (
-                    "provide --py-module + --proofline-target + --input-shape "
-                    "(or --reconcile-* / --bench-candidate) for Proofline Layer 4."
-                )
-
-        if strict and blueprint and "blueprint" not in out:
-            out["ok"] = False
-            out["error"] = out.get("error") or "--blueprint under --strict requires Proofline plus --py-module, --proofline-target, and --input-shape"
-        if strict and optimize and "optimize" not in out:
-            out["ok"] = False
-            out["error"] = out.get("error") or "--optimize under --strict requires Proofline >=2.0.0 plus --py-module, --proofline-target, and --input-shape"
-
-        if has_reconcile:
-            missing_ev = [
-                str(p) for p in (reconcile_ncu, reconcile_ptxas, reconcile_sass, reconcile_inductor_cache)
-                if p is not None and not p.exists()
-            ]
-            if missing_ev:
-                out["ok"], out["error"] = False, f"missing hardware evidence path(s): {', '.join(missing_ev)}"
-            elif pl is not None and hasattr(pl, "reconcile_hardware_evidence"):
-                if gpu_obj is None and hardware and hasattr(pl, "parse_device_spec"):
-                    gpu_obj, _ = pl.parse_device_spec(hardware)
-                with contextlib.redirect_stdout(io.StringIO()):
-                    rec = pl.reconcile_hardware_evidence(
-                        plan=opt_plan, ncu_csv=reconcile_ncu, sass_dump=reconcile_sass,
-                        inductor_cache=reconcile_inductor_cache, ptxas_log=reconcile_ptxas, device=gpu_obj,
-                    )
-                rec_keys = ("ok", "status", "summary", "sources", "findings", "evidence_tiers", "matched_kernels")
-                out["reconcile"] = (
-                    {k: rec.get(k) for k in rec_keys if isinstance(rec, dict) and k in rec} or {"checked": True}
-                )
-                if isinstance(rec, dict) and rec.get("ok") is False:
-                    out["ok"], out["error"] = False, f"reconcile_hardware_evidence failed: {rec.get('status') or 'mismatch'}"
-            else:
-                out["reconcile"] = {"skipped": True, "note": "proofline.reconcile_hardware_evidence requires Proofline >=2.0.0"}
-                if strict:
-                    out["ok"], out["error"] = False, "proofline.reconcile_hardware_evidence unavailable under --strict"
-
-        if bench_candidate:
-            if pl is not None and hasattr(pl, "benchmark_pair") and py_module is not None and proofline_target and shape is not None:
-                eff_backend = (bench_backend or "cpu").strip().lower()
-                if eff_backend in ("cuda", "auto"):
-                    if prev_cuda is None:
-                        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-                    else:
-                        os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda
-                try:
-                    base_bench_model = (
-                        load_target_model(py_module, proofline_target) if eff_backend in ("cuda", "auto") else model
-                    )
-                    cand_model = load_target_spec(bench_candidate, fallback_module=py_module)
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        brep = pl.benchmark_pair(
-                            base_bench_model, cand_model, shape,
-                            dtype=("fp32" if eff_backend == "cpu" and dtype == "bf16" else dtype),
-                            backend=(None if eff_backend == "auto" else eff_backend),
-                            flush_l2=(eff_backend != "cpu"),
-                            allow_shared_gpu=allow_shared_gpu,
-                            check_parity=True,
-                            max_regression_pct=max_regression_pct,
-                        )
-                finally:
-                    os.environ["CUDA_VISIBLE_DEVICES"] = ""
-                bench_keys = (
-                    "ok", "verdict", "performance_verdict", "parity_status", "parity_passed",
-                    "gate_passed", "speedup_valid", "evidence_tier", "baseline_us", "candidate_us", "paired_comparison",
-                )
-                out["bench"] = {k: brep.get(k) for k in bench_keys if isinstance(brep, dict) and k in brep}
-                parity_bad = isinstance(brep, dict) and brep.get("parity_passed") is False
-                gate_bad = isinstance(brep, dict) and max_regression_pct is not None and brep.get("gate_passed") is False
-                if parity_bad or gate_bad or (isinstance(brep, dict) and brep.get("ok") is False):
-                    out["ok"] = False
-                    out["error"] = (
-                        f"benchmark_pair failed (parity_passed={brep.get('parity_passed')}, "
-                        f"gate_passed={brep.get('gate_passed')}, verdict={brep.get('verdict')})"
-                    )
-            else:
-                out["bench"] = {
-                    "skipped": True,
-                    "note": "benchmark_pair requires Proofline >=2.0.0 plus --py-module, --proofline-target, and --input-shape",
-                }
-                if strict:
-                    out["ok"], out["error"] = False, "proofline.benchmark_pair unavailable or missing baseline spec under --strict"
-
-        if triton_lint is not None:
-            _check_triton_lint(pl, triton_lint, strict=strict, out=out)
-        if verify_ptx:
-            _check_verify_ptx(pl, verify_ptx, strict=strict, out=out)
-        return out
-    finally:
-        if prev_cuda is None:
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        else:
-            os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda

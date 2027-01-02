@@ -1,10 +1,8 @@
-"""Compound CLI orchestration handlers extracted from `rds.kernel.cli` (`review`, `polish-check`, `ask`, `verify`)."""
+"""Compound CLI orchestration handlers extracted from `rds.kernel.cli` (`review`, `ask`, `verify`)."""
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import io
 import json
 import shutil
 import sys
@@ -39,15 +37,10 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
         mv = tok.split("=", 1)[1] if "=" in tok else (rest[idx + 1] if idx + 1 < len(rest) else "")
         step = 1 if "=" in tok else 2
         trimmed = rest[:idx] + rest[idx + step :]
-        if mv == "advisor":
-            return int(cli._load_domain("rds.doc.review_advisor").main(trimmed) or 0)
         if mv == "causal":
             return int(cli._load_domain("rds.doc.cli").main_causal(trimmed) or 0)
         if mv in ("method-audit", "theory-audit"):
             return int(cli._load_domain("rds.solve.audit").main(["--mode", mv, *trimmed]) or 0)
-        if mv == "challenge":
-            print("rds review: `--mode challenge` was retired; use `rds ask` or `rds review --mode advisor`.", file=sys.stderr)
-            return 2
     if cli._is_help(rest):
         return int(cli._load_domain("rds.doc.review_panel").main(["--help"]) or 0)
 
@@ -67,252 +60,54 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
         eff = _safe_child_path(pdir_res, ws.get("pdf"), ".pdf") or pdir
 
     norm: list[str] = []
-    want_blank = skip_pitch = False
-    tmp_snap_dirs: list[Path] = []
-    i = 0
-    try:
-        while i < len(flags):
-            tok = flags[i]
-            if tok == "--blank":
-                want_blank = True
-                norm.append("--blank-bundle")
-            elif tok == "--skip-pitch":
-                skip_pitch = True
-            elif tok == "--cross":
-                norm.append("--cross-family")
-            elif tok in ("--stanford", "--no-challenge"):
-                norm.append(tok)
-            elif tok == "--compare":
-                if i + 1 < len(flags) and not flags[i + 1].startswith("-"):
-                    norm.extend(["--compare", flags[i + 1]])
-                    i += 1
-                else:
-                    snap_p = Path(ws["polish_snapshot"]) if ws["polish_snapshot"] else None
-                    if snap_p is None or not snap_p.is_file():
-                        print("rds review --compare: pass <prev_target> or run `rds polish-start` before polishing.", file=sys.stderr)
-                        return 2
-                    try:
-                        snap = json.loads(snap_p.read_text(encoding="utf-8-sig"))
-                        if not isinstance(snap, dict):
-                            raise ValueError("polish_snapshot.json root must be a JSON object")
-                    except (OSError, ValueError) as exc:
-                        print(f"rds review --compare: unreadable polish snapshot ({exc}); re-run `rds polish-start`.", file=sys.stderr)
-                        return 2
-                    snap_dir = Path(tempfile.mkdtemp(prefix="rds_cmp_base_"))
-                    tmp_snap_dirs.append(snap_dir)
-                    tmp_snap_tex = snap_dir / "baseline_snapshot.tex"
-                    tmp_snap_tex.write_text(str(snap.get("raw_text") or ""), encoding="utf-8")
-                    norm.extend(["--compare", str(tmp_snap_tex)])
-            else:
-                norm.append(tok)
-            i += 1
+    want_blank = False
+    for tok in flags:
+        if tok == "--blank":
+            want_blank = True
+            norm.append("--blank-bundle")
+        elif tok == "--cross":
+            norm.append("--cross-family")
+        elif tok != "--skip-pitch":
+            norm.append(tok)
 
-        mode_toks = [t for t in norm if t == "--mode" or t.startswith("--mode=")]
-        if len(mode_toks) > 1:
-            print("rds review: duplicate --mode flag is not allowed.", file=sys.stderr)
-            return 2
-        if mode_toks and "=" in mode_toks[0]:
-            eff_mode = mode_toks[0].split("=", 1)[1]
-        elif "--mode" in norm and norm.index("--mode") + 1 < len(norm):
-            eff_mode = norm[norm.index("--mode") + 1]
-        else:
-            eff_mode = "review"
-
-        force_extra_round = "--force-extra-round" in norm
-        if force_extra_round:
-            norm = [t for t in norm if t != "--force-extra-round"]
-        skip_advisory = want_blank or skip_pitch or any(f in norm for f in ("--compare", "--dry-run", "--prepare-only"))
-        pb_mod = cli._load_domain("rds.doc.paper_basis")
-        if hasattr(pb_mod, "check_cli_review_budget"):
-            if blk_msg := pb_mod.check_cli_review_budget(
-                pdir, eff_mode, norm, want_blank=want_blank, force_extra_round=force_extra_round, eff_target=eff
-            ):
-                print(blk_msg, file=sys.stderr)
-                return 2
-        if eff_mode in ("review", "freeze") and not skip_advisory:
-            p_raw = _fs.read_json_safe(Path(ws["latest_pitch"])) if ws.get("latest_pitch") else None
-            p_inner = p_raw.get("pitch") if isinstance(p_raw, dict) else None
-            ready = isinstance(p_raw, dict) and p_raw.get("ok") is not False and isinstance(p_inner, dict) and p_inner.get("ready_to_draft") is True
-            if not ready:
-                print("NOTE (Stage 0 advisory): no ready_to_draft pitch receipt found; consider running `rds pitch` on a 1-page blueprint first.", file=sys.stderr)
-
-        if eff_mode == "review" and not any(f in norm for f in ("--scored", "--formative", "--compare", "--blank-bundle")):
-            norm.append("--formative")
-        argv = [str(eff), *norm]
-        cfg_pdf = _safe_child_path(pdir_res, gcfg.get("pdf"), ".pdf") if (main_tex and eff.resolve() == main_tex) else None
-        cand_pdf = (
-            (cfg_pdf or (eff.with_suffix(".pdf") if eff.with_suffix(".pdf").is_file() else None))
-            if eff.suffix.lower() == ".tex"
-            else _safe_child_path(pdir_res, ws.get("pdf"), ".pdf")
-        )
-        has_pdf_flag = any(t == "--pdf" or t.startswith("--pdf=") for t in norm)
-        want_pdf = want_blank or eff_mode in ("review", "freeze", "closeread", "reader", "outline")
-        if cand_pdf and cand_pdf.is_file() and eff.suffix.lower() != ".pdf" and not has_pdf_flag and want_pdf:
-            argv.extend(["--pdf", str(cand_pdf)])
-        if not want_blank and "--out-dir" not in norm:
-            lbl = "compare" if "--compare" in norm else (eff_mode if eff_mode in ("closeread", "reader", "outline") else "review")
-            argv.extend(["--out-dir", str(_ws.make_run_dir(pdir, lbl))])
-        return int(cli._load_domain("rds.doc.review_panel").main(argv) or 0)
-    finally:
-        for d in tmp_snap_dirs:
-            shutil.rmtree(d, ignore_errors=True)
-
-
-def cmd_polish_check(cli: Any, rest: list[str]) -> int:
-    if cli._is_help(rest):
-        print("Usage: rds polish-check [target] [--stage science|story|language|visual] [--since REF] [--compare] [--dry-run] [--json]")
-        return 0
-    target, flags = cli._pop_target(rest)
-    pdir, ws = cli._resolve_paper_dir(target)
-    eff = target if (target and target.is_file()) else pdir
-    want_json, want_compare, dry_run = "--json" in flags, "--compare" in flags, "--dry-run" in flags
-    allow_cite, allow_math, no_silent_delete = "--allow-cite-changes" in flags, "--allow-math-changes" in flags, "--no-silent-delete" in flags
-
-    since_ref: str | None = None
-    stage, scope_allowance, compare_flags = "language", 0, []
-    local_val_flags = {"--since", "--stage", "--scope-allowance"}
-    cmp_val_flags = {"--n", "--max-rounds", "--venue", "--seed", "--model", "--effort", "--focus"}
-    bool_only = {"--json", "--compare", "--dry-run", "--allow-cite-changes", "--allow-math-changes", "--no-silent-delete"}
-
-    def _pc_err(msg: str) -> int:
-        if want_json:
-            print(json.dumps({"ok": False, "fact_lock_ok": False, "error": msg, "requires_human": False}, ensure_ascii=False, indent=2))
-        else:
-            print(f"polish-check: {msg}", file=sys.stderr)
+    mode_toks = [t for t in norm if t == "--mode" or t.startswith("--mode=")]
+    if len(mode_toks) > 1:
+        print("rds review: duplicate --mode flag is not allowed.", file=sys.stderr)
         return 2
-
-    i = 0
-    while i < len(flags):
-        tok = flags[i]
-        eq_key, has_eq, eq_val = tok.partition("=")
-        if not has_eq and tok in (local_val_flags | cmp_val_flags):
-            if i + 1 >= len(flags):
-                return _pc_err(f"{tok} requires a value")
-            opt_k, opt_v, step = tok, flags[i + 1], 2
-        elif has_eq and eq_key in (local_val_flags | cmp_val_flags):
-            if not eq_val:
-                return _pc_err(f"{eq_key} requires a value")
-            opt_k, opt_v, step = eq_key, eq_val, 1
-        else:
-            opt_k, opt_v, step = "", "", 1
-        if opt_k == "--since":
-            since_ref = opt_v
-        elif opt_k == "--stage":
-            stage = opt_v
-        elif opt_k == "--scope-allowance":
-            try:
-                scope_allowance = int(opt_v)
-            except ValueError:
-                return _pc_err(f"invalid integer for --scope-allowance: {opt_v!r}")
-        elif opt_k in cmp_val_flags:
-            compare_flags.extend([opt_k, opt_v])
-        elif tok not in bool_only:
-            compare_flags.append(tok)
-        i += step
-
-    pd = cli._load_domain("rds.doc.audit_behavior")
-    kw = dict(stage=stage, scope_allowance=scope_allowance, allow_cite_changes=allow_cite, allow_math_changes=allow_math, require_delete_approval=no_silent_delete)
-    try:
-        if since_ref:
-            diff_res = pd.compare_git_ref(eff, since_ref, **kw)
-        elif ws["polish_snapshot"]:
-            diff_res = pd.check_polish_snapshot(eff, Path(ws["polish_snapshot"]), **kw)
-        else:
-            diff_res = pd.compare_git_ref(eff, "HEAD", **kw)
-    except (OSError, RuntimeError, ValueError) as exc:
-        if want_json:
-            print(json.dumps({"ok": False, "fact_lock_ok": False, "error": str(exc), "requires_human": False}, ensure_ascii=False, indent=2))
-        else:
-            print(f"polish-check: {exc}", file=sys.stderr)
-        return 2
-
-    fact_ok = bool(diff_res.get("passed"))
-    p_errs, p_warns = list(diff_res.get("errors") or []), list(diff_res.get("warnings") or [])
-    try:
-        il_mod = cli._load_domain("rds.doc.ledger")
-        lpath = il_mod.resolve_ledger_path(eff)
-        if lpath.exists() or lpath.is_symlink():
-            lchk = il_mod.check_ledger_deterministic(eff)
-            if not lchk.get("clean_for_regression", True):
-                fact_ok = False
-                p_errs.extend(f"lock_breach[{b['id']}]: {b['rule']}" for b in (lchk.get("lock_breaches") or []))
-                p_errs.extend(f"regression[{r['id']}]: {r['summary']}" for r in (lchk.get("regressions") or []))
-                p_errs.extend(f"claim_breach[{c['id']}]: {c['proposition']}" for c in (lchk.get("claim_breaches") or []))
-    except (OSError, ValueError) as exc:
-        fact_ok = False
-        p_errs.append(f"issue_ledger: {exc}")
-
-    deleted_sents: list[dict[str, Any]] = list((diff_res.get("metrics") or {}).get("deleted_sentences") or [])
-    try:
-        beh = cli._load_domain("rds.doc.audit_behavior").check_manuscript_behavior(eff, record=True, intent=stage)
-        if not deleted_sents:
-            deleted_sents = list(beh.get("deleted_sentences") or [])
-        for be in beh.get("errors") or []:
-            if "BEHAV-LOSSY-SQUEEZE" in str(be):
-                fact_ok = False
-                if be not in p_errs:
-                    p_errs.append(be)
-        for bw in beh.get("warnings") or []:
-            if bw not in p_warns:
-                p_warns.append(bw)
-    except (OSError, ValueError):
-        pass
-
-    del_preview = "; ".join(f"[{d['pid']}] {d['sentence'][:70]}" for d in deleted_sents[:3])
-    out: dict[str, Any] = {
-        "ok": fact_ok, "fact_lock_ok": fact_ok, "errors": p_errs, "warnings": p_warns,
-        "deleted_sentences": deleted_sents, "compare": None, "requires_human": bool(deleted_sents),
-        "human_prompt": f"Confirm Keep / Relocate / Delete for {len(deleted_sents)} deleted sentence(s): {del_preview}" if deleted_sents else None,
-        "ai_action": (
-            "Sentence(s) were deleted; NEVER drop sentences silently—show the Keep/Relocate/Delete list to the researcher."
-            if deleted_sents
-            else (
-                "Fact lock passed; summarize polish improvements concisely for the researcher."
-                if fact_ok
-                else "Fix the unintended table/math/cite/number drift silently before showing the draft to the researcher."
-            )
-        ),
-    }
-    rc = 0 if fact_ok else 1
-    if fact_ok and want_compare:
-        cmp_out = _ws.make_run_dir(pdir, "compare")
-        cmp_args = [str(eff), "--compare", "--out-dir", str(cmp_out), *compare_flags, *(["--dry-run"] if dry_run else [])]
-        with contextlib.redirect_stdout(io.StringIO()) if want_json else contextlib.nullcontext():
-            rc = cli._cmd_review(cmp_args)
-        out["ok"] = rc == 0
-        if not dry_run and (cmp_out / "compare_summary.json").is_file():
-            cs = json.loads((cmp_out / "compare_summary.json").read_text(encoding="utf-8-sig"))
-            act = cs.get("verdict") or cs.get("recommended_action")
-            completed = bool(cs.get("completed", act not in ("incomplete", "need_more")))
-            out["ok"] = (rc == 0) and completed
-            out["compare"] = {
-                "counts": cs.get("counts") or cs.get("votes"),
-                "verdict": act,
-                "recommended_action": act,
-                "completed": completed,
-                "candidate_accepted": bool(cs.get("candidate_accepted", act == "keep_candidate")),
-            }
-            out["requires_human"] = completed
-            out["ai_action"] = (
-                "Present the side-by-side summary and blind A/B recommendation in plain language; "
-                "let the researcher decide keep/revert."
-                if completed
-                else "Blind A/B comparison did not collect enough valid votes; re-run before accepting changes."
-            )
-            out["human_prompt"] = f"Pairwise blind review recommends `{act}`; confirm whether to keep or revert the polish pass." if completed else None
-        elif dry_run:
-            out["compare"] = {"dry_run": True, "out_dir": str(cmp_out)}
-
-    if want_json:
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+    if mode_toks and "=" in mode_toks[0]:
+        eff_mode = mode_toks[0].split("=", 1)[1]
+    elif "--mode" in norm and norm.index("--mode") + 1 < len(norm):
+        eff_mode = norm[norm.index("--mode") + 1]
     else:
-        print(f"POLISH CHECK [{'PASS' if out['fact_lock_ok'] else 'FAIL'}]  errors={len(out['errors'])} warnings={len(out['warnings'])} requires_human={out['requires_human']}")
-        for e in out["errors"]:
-            print(f"  ERROR: {e}")
-        for w in out["warnings"]:
-            print(f"  WARN : {w}")
-        print(f"  AI   : {out['ai_action']}")
-    return rc
+        eff_mode = "review"
+
+    force_extra_round = "--force-extra-round" in norm
+    if force_extra_round:
+        norm = [t for t in norm if t != "--force-extra-round"]
+    pb_mod = cli._load_domain("rds.doc.paper_basis")
+    if hasattr(pb_mod, "check_cli_review_budget"):
+        if blk_msg := pb_mod.check_cli_review_budget(
+            pdir, eff_mode, norm, want_blank=want_blank, force_extra_round=force_extra_round, eff_target=eff
+        ):
+            print(blk_msg, file=sys.stderr)
+            return 2
+
+    if eff_mode == "review" and not any(f in norm for f in ("--scored", "--formative", "--blank-bundle")):
+        norm.append("--formative")
+    argv = [str(eff), *norm]
+    cfg_pdf = _safe_child_path(pdir_res, gcfg.get("pdf"), ".pdf") if (main_tex and eff.resolve() == main_tex) else None
+    cand_pdf = (
+        (cfg_pdf or (eff.with_suffix(".pdf") if eff.with_suffix(".pdf").is_file() else None))
+        if eff.suffix.lower() == ".tex"
+        else _safe_child_path(pdir_res, ws.get("pdf"), ".pdf")
+    )
+    has_pdf_flag = any(t == "--pdf" or t.startswith("--pdf=") for t in norm)
+    if cand_pdf and cand_pdf.is_file() and eff.suffix.lower() != ".pdf" and not has_pdf_flag and (want_blank or eff_mode in ("review", "freeze", "reader", "outline")):
+        argv.extend(["--pdf", str(cand_pdf)])
+    if not want_blank and "--out-dir" not in norm:
+        lbl = eff_mode if eff_mode in ("reader", "outline") else "review"
+        argv.extend(["--out-dir", str(_ws.make_run_dir(pdir, lbl))])
+    return int(cli._load_domain("rds.doc.review_panel").main(argv) or 0)
 
 
 def cmd_ask(cli: Any, rest: list[str]) -> int:
@@ -370,7 +165,7 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
             bflags.add(tok)
             i += 1
         elif (fk := tok.split("=", 1)[0] if tok.startswith("--") else tok) in retired_flags:
-            print(f"rds ask: {fk} was retired (`--thread` sessions removed); use `rds swarm` for multi-turn or one-shot `rds ask`.", file=sys.stderr)
+            print(f"rds ask: {fk} was retired; use `rds swarm` for multi-turn or one-shot `rds ask`.", file=sys.stderr)
             return 2
         elif tok.startswith("-") and len(tok) > 1:
             print(f"rds ask: unknown option {tok!r} (pass `--` before prompt text starting with `-`)", file=sys.stderr)
@@ -477,11 +272,10 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
 
     ap = _QuietParser(prog="rds verify", description="One-shot deterministic verifier.", allow_abbrev=False, exit_on_error=False)
     ap.add_argument("target", nargs="?", type=Path, default=None)
-    ap.add_argument("--stage", choices=("wave1", "science", "story", "language", "visual"), default=None)
+    ap.add_argument("--stage", choices=("science", "story", "language", "visual"), default=None)
     ap.add_argument("--since", default=None)
     ap.add_argument("--code", action="append", type=Path, default=[])
     ap.add_argument("--with-paper", action="store_true")
-    ap.add_argument("--with-cadence", action="store_true")
     ap.add_argument("--no-sorry", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--compact", action="store_true")
@@ -498,7 +292,7 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         return 2
 
     if any(tok == "--repo" or tok.startswith("--repo=") for tok in rest):
-        return _usage_err("`--repo` whole-repo scanner was retired; use `rds doctor --hygiene` or `rds ask`")
+        return _usage_err("`--repo` whole-repo scanner was retired; use `rds ask`")
     try:
         args = ap.parse_args(rest)
     except argparse.ArgumentError as exc:
@@ -528,7 +322,6 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
             errors.extend(f"program: {e}" for e in (chk.get("errors") or []))
 
     paper_target = (target.parent if (target and target.is_file()) else target) or (Path(ws["paper_dir"]) if ws.get("paper_dir") else None)
-    behavior_exp: dict[str, Any] | None = None
     hdoc = cli._load_domain("rds.doc.audit_prose")
     if hasattr(hdoc, "integrate_verify_human_doc"):
         st_snapshot = _state.load_state(root)
@@ -546,24 +339,6 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
         check_statuses["manuscript_formal"] = "FAIL" if any(e.startswith("formal:") for e in pg_errs) else "PASS"
         errors.extend(pg_errs)
         warnings.extend(pg_warns)
-
-        checks_run.append("behavior")
-        try:
-            bres = cli._load_domain("rds.doc.audit_behavior").check_manuscript_behavior(paper_target, record=False)
-            b_errs = list(bres.get("errors") or [])
-            check_statuses["behavior"] = "FAIL" if b_errs else "PASS"
-            errors.extend(f"behavior: {e}" for e in b_errs)
-            warnings.extend(f"behavior: {w}" for w in (bres.get("warnings") or []))
-            if isinstance(exp := bres.get("experience"), dict):
-                tel_keys = (
-                    "crisp_anchor_ratio", "sent_len_std", "monotone_run3_count",
-                    "hollow_ending_count", "weak_bridge_count", "nominal_passive_count", "nums_per_100w",
-                )
-                tel = exp.get("telemetry") if isinstance(exp.get("telemetry"), dict) else {k: exp[k] for k in tel_keys if k in exp}
-                behavior_exp = {"levels": exp.get("levels") or {}, "telemetry": tel, "prescriptions": list(exp.get("prescriptions") or [])[:3]}
-        except (OSError, ValueError) as exc:
-            check_statuses["behavior"] = "FAIL"
-            errors.append(f"behavior: {exc}")
 
         il_mod = cli._load_domain("rds.doc.ledger")
         lpath = il_mod.resolve_ledger_path(paper_target)
@@ -598,57 +373,18 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
                 if not pr.get("ok", True) and not pr_errs:
                     errors.append(f"pdf_readability: failed without error details on {eff_pdf.name}")
 
-        if stage == "wave1":
-            checks_run.append("wave1_pilot")
-            gcfg = cli._load_domain("rds.doc.tex_parse").read_paper_gate_cfg(paper_target)
-            w1_errs = cli._load_domain("rds.doc.audit_theory").evaluate_wave1_pilot(paper_target, warnings, cfg=gcfg)
-            check_statuses["wave1_pilot"] = "FAIL" if w1_errs else "PASS"
-            errors.extend(w1_errs)
-        elif stage or since_ref or ws.get("polish_snapshot"):
-            checks_run.append(f"stage_diff({stage or 'language'})")
-            pd = cli._load_domain("rds.doc.audit_behavior")
+        if stage or since_ref:
+            st = stage or "language"
+            checks_run.append(f"stage_diff({st})")
             try:
-                st = stage or "language"
-                dres = (
-                    pd.compare_git_ref(paper_target, since_ref or "HEAD", stage=st)
-                    if (since_ref or not ws.get("polish_snapshot"))
-                    else pd.check_polish_snapshot(paper_target, Path(ws["polish_snapshot"]), stage=st)
-                )
+                dres = hdoc.compare_git_ref(paper_target, since_ref or "HEAD", stage=st)
                 d_errs = list(dres.get("errors") or [])
                 check_statuses["stage_diff"] = "FAIL" if d_errs else "PASS"
                 errors.extend(f"diff: {e}" for e in d_errs)
                 warnings.extend(f"diff: {w}" for w in (dres.get("warnings") or []))
             except (OSError, RuntimeError, ValueError) as exc:
-                check_statuses["stage_diff"] = "FAIL" if (stage or since_ref) else "SKIPPED"
-                (errors if (stage or since_ref) else warnings).append(f"stage_diff {'failed' if (stage or since_ref) else 'skipped'}: {exc}")
-
-    cad_res: dict[str, Any] | None = None
-    if args.with_cadence:
-        eff_cad = (
-            target if (target and target.is_file())
-            else (Path(ws["pdf"]) if (ws.get("pdf") and Path(ws["pdf"]).is_file())
-            else (Path(ws["main_tex"]) if (ws.get("main_tex") and Path(ws["main_tex"]).is_file())
-            else (next((p for p in sorted(paper_target.rglob("*.tex")) if ".gate_cache" not in p.parts), None) if (paper_target and paper_target.is_dir()) else None)))
-        )
-        checks_run.append("cadence")
-        if eff_cad is None or not eff_cad.is_file():
-            cad_res = {"ok": True, "advisory_only": True, "skipped": True, "warning": "no manuscript file found"}
-            check_statuses["cadence"] = "SKIPPED"
-            warnings.append("cadence: SKIPPED (no manuscript file found)")
-        else:
-            try:
-                cad_res = cli._load_domain("rds.doc.audit_prose").run_cadence_audit(eff_cad)
-            except (OSError, RuntimeError, ValueError) as exc:
-                cad_res = {"ok": True, "advisory_only": True, "warning": str(exc)}
-            if not cad_res.get("installed", True) or cad_res.get("warning") or not cad_res.get("ok", True):
-                check_statuses["cadence"] = "SKIPPED"
-                warnings.append(f"cadence: SKIPPED ({cad_res.get('warning') or cad_res.get('error') or cad_res.get('advisory_note') or 'unavailable'})")
-            else:
-                check_statuses["cadence"] = "ADVISORY"
-                if isinstance(doc_p := cad_res.get("document_ai_prob"), (int, float)) and doc_p >= 0.70:
-                    tops = ", ".join(f"P{p['paragraph']}({p['score']})" for p in (cad_res.get("top_paragraphs") or [])[:3])
-                    warnings.append(f"cadence: ADVISORY doc_ai_prob={doc_p:.2f}{f'; top={tops}' if tops else ''} (pre-2023 human band is 0.05-0.15)")
-                warnings.extend(f"cadence: RX {rx}" for rx in (cad_res.get("rewrite_prescriptions") or [])[:3])
+                check_statuses["stage_diff"] = "FAIL"
+                errors.append(f"stage_diff failed: {exc}")
 
     code_audit_info = None
     if code_dirs:
@@ -672,16 +408,13 @@ def cmd_verify(cli: Any, rest: list[str]) -> int:
     if not checks_run:
         errors.append("no applicable checks ran (missing program.json, .tex sources, or --code target)")
 
-    pack_mod = cli._load_domain("rds.doc.paper_pack")
-    if hasattr(pack_mod, "dedupe_span_warnings"):
-        warnings = pack_mod.dedupe_span_warnings(warnings)
     if hasattr(pb_mod, "finalize_coverage_summary"):
         coverage_summary = pb_mod.finalize_coverage_summary(coverage_summary, check_statuses)
 
     payload = {
         "ok": not errors, "project_root": str(root), "paper_dir": str(paper_target) if paper_target else None,
         "checks_run": checks_run, "check_statuses": check_statuses, "coverage_summary": coverage_summary,
-        "errors": errors, "warnings": warnings, "behavior_experience": behavior_exp, "cadence": cad_res, "code_audit": code_audit_info,
+        "errors": errors, "warnings": warnings, "code_audit": code_audit_info,
     }
     if args.compact:
         cli._emit_verify_compact(payload, base_dir=(paper_target if (paper_target and paper_target.is_dir()) else root), want_json=want_json)

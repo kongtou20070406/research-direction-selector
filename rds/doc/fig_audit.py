@@ -73,14 +73,10 @@ def _ensure_img_deps() -> tuple[Any, Any]:
 
 
 def _ensure_fitz() -> Any:
-    global fitz
-    if fitz is None:
-        try:
-            import fitz as _fitz  # type: ignore[import-not-found]
-            fitz = _fitz
-        except ImportError:
-            pass
-    return fitz
+    try:
+        return fitz if fitz is not None else pdf_visual._ensure_fitz()
+    except ImportError:
+        return None
 
 
 def _is_font_size_rc_key(key: str) -> bool:
@@ -549,34 +545,23 @@ def _detect_source_quality_issues(
             if _has_unfixed_3d_surface(tree):
                 issues.append("mplot3d_zorder_occlusion: 3D plot_surface without computed_zorder=False buries foreground curves/labels behind the surface; call style_3d_manifold_axes(ax) or set ax.computed_zorder = False")
     elif suffix == ".svg":
-        if (sizes := [float(n["explicit_font_size"]) for n in nodes if _is_num(n.get("explicit_font_size"))]) and min(sizes) < 7.0:
-            issues.append(f"tiny_font_pt: SVG font-size={min(sizes):g} < 7pt print legibility floor")
-        if any(_has_dejavu(n.get("font_family", "")) for n in nodes):
-            issues.append("dejavu_font: SVG selects DejaVu Sans; use Arial/Helvetica or LaTeX fonts")
+        if (sizes := [float(n["explicit_font_size"]) for n in nodes if _is_num(n.get("explicit_font_size"))]) and min(sizes) < 7.0: issues.append(f"tiny_font_pt: SVG font-size={min(sizes):g} < 7pt print legibility floor")
+        if any(_has_dejavu(n.get("font_family", "")) for n in nodes): issues.append("dejavu_font: SVG selects DejaVu Sans; use Arial/Helvetica or LaTeX fonts")
         if src_path is not None:
             raw_svg = src_path.read_text(encoding="utf-8", errors="ignore")
-            if re.search(r"<pattern\b", raw_svg, re.I):
-                issues.append("svg_pattern_raster: SVG uses <pattern> (rasterizes in PDF); use clipPath vector lines")
-            if _HTML_PAINT_ORDER_RE.search(raw_svg):
-                issues.append("svg_paint_order_type3: SVG text uses paint-order:stroke (Type 3 font); use vector <rect> halo")
+            if re.search(r"<pattern\b", raw_svg, re.I): issues.append("svg_pattern_raster: SVG uses <pattern> (rasterizes in PDF); use clipPath vector lines")
+            if _HTML_PAINT_ORDER_RE.search(raw_svg): issues.append("svg_paint_order_type3: SVG text uses paint-order:stroke (Type 3 font); use vector <rect> halo")
     elif suffix in (".html", ".htm"):
         st = src_stats or {}
-        if (psizes := [float(n["printed_font_pt"]) for n in nodes if _is_num(n.get("printed_font_pt"))]) and min(psizes) < 5.5:
-            issues.append(f"tiny_font_pt: HTML/SVG printed font={min(psizes):.2f}pt < 5.5pt floor (check viewBox vs print width)")
-        if any(_has_dejavu(n.get("font_family", "")) for n in nodes):
-            issues.append("dejavu_font: HTML/SVG selects DejaVu Sans; use Arial/Helvetica or STIXGeneral")
-        if st.get("has_pattern"):
-            issues.append("svg_pattern_raster: HTML inline <svg> uses <pattern> (rasterizes in PDF); use clipPath vector lines")
-        if st.get("has_paint_order"):
-            issues.append("svg_paint_order_type3: HTML inline <svg> uses paint-order:stroke (Type 3 font); use vector <rect> halo")
-        if st.get("has_raster_css"):
-            issues.append("raster_css: HTML uses box-shadow/text-shadow/filter/opacity<1 (rasterizes in Chromium PDF)")
+        if (psizes := [float(n["printed_font_pt"]) for n in nodes if _is_num(n.get("printed_font_pt"))]) and min(psizes) < 5.5: issues.append(f"tiny_font_pt: HTML/SVG printed font={min(psizes):.2f}pt < 5.5pt floor (check viewBox vs print width)")
+        if any(_has_dejavu(n.get("font_family", "")) for n in nodes): issues.append("dejavu_font: HTML/SVG selects DejaVu Sans; use Arial/Helvetica or STIXGeneral")
+        if st.get("has_pattern"): issues.append("svg_pattern_raster: HTML inline <svg> uses <pattern> (rasterizes in PDF); use clipPath vector lines")
+        if st.get("has_paint_order"): issues.append("svg_paint_order_type3: HTML inline <svg> uses paint-order:stroke (Type 3 font); use vector <rect> halo")
+        if st.get("has_raster_css"): issues.append("raster_css: HTML uses box-shadow/text-shadow/filter/opacity<1 (rasterizes in Chromium PDF)")
     elif suffix == ".tex" and src_path is not None:
         raw_tex = tex_parse.strip_tex_comments(src_path.read_text(encoding="utf-8", errors="ignore"))
-        if any(n.get("tiny") for n in nodes) or re.search(r"\\tiny\b", raw_tex):
-            issues.append("tiny_font_pt: TikZ \\tiny or <7pt font size violates print legibility floor")
-        elif fs_hit := next((m.group(1) for m in _TIKZ_FS_RE.finditer(raw_tex) if float(m.group(1)) < 7.0), None):
-            issues.append(f"tiny_font_pt: LaTeX \\fontsize{{{fs_hit}}} < 7pt print legibility floor")
+        if any(n.get("tiny") for n in nodes) or re.search(r"\\tiny\b", raw_tex): issues.append("tiny_font_pt: TikZ \\tiny or <7pt font size violates print legibility floor")
+        elif fs_hit := next((m.group(1) for m in _TIKZ_FS_RE.finditer(raw_tex) if float(m.group(1)) < 7.0), None): issues.append(f"tiny_font_pt: LaTeX \\fontsize{{{fs_hit}}} < 7pt print legibility floor")
         xy_nodes = [(n["xy"], n["text"]) for n in nodes if n.get("xy") is not None]
         for i, ((x1, y1), t1) in enumerate(xy_nodes):
             issues.extend(f"overlap: TikZ nodes '{t1[:24]}' <-> '{t2[:24]}' coincident at ({x1:g},{y1:g})" for (x2, y2), t2 in xy_nodes[i + 1 :] if abs(x1 - x2) < 0.15 and abs(y1 - y2) < 0.15)
@@ -846,17 +831,6 @@ def _to_white_rgb(im: Any) -> Any:
     if im.mode in ("RGBA", "LA") or "transparency" in im.info:
         return _PILImage.alpha_composite(_PILImage.new("RGBA", im.size, (255, 255, 255, 255)), im.convert("RGBA")).convert("RGB")
     return im.convert("RGB")
-
-
-def _discover_contact_images(raw_inputs: Sequence[str], *, dedupe: bool = True) -> list[Path]:
-    def _scan_dir(d: Path) -> list[Path]:
-        pngs = [c for c in sorted(d.glob("*.png")) if c.is_file()]
-        ns = [c for c in pngs if c.name.lower() != "contact_sheet.png"]
-        return [c for c in pngs if c.name.lower() != "contact_sheet.png" or c.is_symlink() or any(_same_path(c, x) for x in ns) or getattr(c.stat(), "st_nlink", 1) > 1]
-
-    cands = [Path(r) for r in raw_inputs] if raw_inputs else next(([d] for d in (Path("figures"), Path("figs"), Path(".")) if d.is_dir() and _scan_dir(d)), [])
-    expanded = [h for p in cands for h in (_scan_dir(p) if p.is_dir() else [p])]
-    return [p for i, p in enumerate(expanded) if not any(_same_path(p, q) for q in expanded[:i])] if dedupe else expanded
 
 
 def build_contact_sheet(images: Sequence[str | Path], out_png: str | Path, *, cols: int = 2, thumb_w: int = 900) -> Path:

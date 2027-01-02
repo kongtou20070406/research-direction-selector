@@ -1,6 +1,6 @@
 # Verification Levels (Executable 5-Layer Pyramid)
 
-Start with the fastest decidable check before spending `Lean 4` or GPU time: `python skills/research-gate/scripts/formal_check.py --mode solve|paper`.
+Start with the fastest decidable check before spending `Lean 4` or GPU time (`rds/solve/formal.py` + `proofline` CLI).
 
 | Layer | Tooling & Entry Point | Runtime | Catches | `solve` Mode | `paper` Mode |
 |---|---|---|---|---|---|

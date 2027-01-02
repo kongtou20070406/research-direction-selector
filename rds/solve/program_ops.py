@@ -24,7 +24,6 @@ sys.dont_write_bytecode = True
 from rds.kernel import fs as _fs  # noqa: E402
 from rds.solve import belief as _belief  # noqa: E402
 from rds.solve import program as _prog  # noqa: E402
-from rds.solve import run_fsm as _fsm  # noqa: E402
 
 _PRIOR_ART_RE = re.compile(r"prior\s*art|arXiv:\d{4}\.\d{4,5}|https?://|先行工作|文献|相关工作", re.I)
 HANDOFF_SCHEMA = "rds.handoff.v2"
@@ -328,75 +327,24 @@ def verify_handoff_v2(
     return {"ok": exit_code == 0, "handoff_id": ho.get("handoff_id"), "status": status, "exit_code": exit_code, "drifts": drifts, "summary": f"{status} ({codes})"}
 
 
-def _bundle_digest(payload_without_bundle: dict) -> str:
-    return hashlib.sha256((json.dumps(payload_without_bundle, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")).hexdigest()[:16]
-
-
-def freeze_handoff(plan_path: Path, out_path: Path) -> dict[str, Any]:
-    plan_p, out_p = Path(plan_path).expanduser().resolve(), Path(out_path).expanduser().resolve()
-    raw = json.loads(plan_p.read_text(encoding="utf-8-sig"))
-    if not isinstance(raw, dict):
-        return {"ok": False, "errors": [f"handoff plan root must be object: {plan_p}"]}
-    checksums, missing = {}, []
-    for rel in (raw.get("files") or raw.get("artifacts") or []):
-        rp = Path(str(rel))
-        cand = rp.resolve() if rp.is_absolute() else (plan_p.parent / rp).resolve()
-        if not cand.is_file():
-            missing.append(str(rel)); continue
-        key = str(rel) if (rp.is_absolute() or out_p.parent == plan_p.parent) else Path(os.path.relpath(cand, out_p.parent)).as_posix()
-        checksums[key] = hashlib.sha256(cand.read_bytes()).hexdigest()
-    if missing:
-        return {"ok": False, "errors": [f"missing handoff file(s): {', '.join(missing)}"], "missing": missing}
-    base = {k: v for k, v in raw.items() if k != "_bundle_sha256"}
-    base["_frozen_sha256"] = checksums
-    digest = _bundle_digest(base)
-    _fs.atomic_write_json(out_p, {**base, "_bundle_sha256": digest})
-    return {"ok": True, "out": str(out_p), "files_hashed": len(checksums), "bundle_sha256": digest}
-
-
-def pack_handoff(
-    project_root: Path | None = None,
-    **kwargs: Any,
-) -> dict[str, Any]:
+def pack_handoff(project_root: Path | None = None, **kwargs: Any) -> dict[str, Any]:
     """Convenience Handoff v2 entry returning top-level `schema == 'rds.handoff.v2'` fields."""
     res = pack_handoff_v2(project_root, **kwargs)
     ho = res.get("handoff") if isinstance(res.get("handoff"), dict) else {}
     return {**ho, **res}
 
 
-def verify_frozen_handoff(frozen_path: Path) -> dict[str, Any]:
-    fp = Path(frozen_path).expanduser().resolve()
-    if not fp.is_file():
-        return {"ok": False, "errors": [f"frozen handoff not found: {fp}"]}
-    data = _fs.read_json_safe(fp)
-    if not isinstance(data, dict):
-        return {"ok": False, "errors": ["invalid JSON handoff"]}
-    errors: list[str] = []
-    exp_b = str(data.get("_bundle_sha256") or "").strip()
-    if not exp_b or _bundle_digest({k: v for k, v in data.items() if k != "_bundle_sha256"}) != exp_b:
-        errors.append("bundle sha256 mismatch or missing")
-    for rel, exp in (data.get("_frozen_sha256") or {}).items():
-        p = Path(rel) if Path(rel).is_absolute() else (fp.parent / rel)
-        if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != exp:
-            errors.append(f"sha256 drift or missing: {rel}")
-    return {"ok": not errors, "errors": errors}
-
-
 def verify_handoff(
-    frozen_path: Path,
+    handoff_path: Path | None = None,
     *,
     root: Path | None = None,
     project_root: Path | None = None,
     with_pr: bool = False,
     obelisk_check_fn: Callable[[list[dict[str, str]]], list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Dispatch Handoff v2 snapshots to `verify_handoff_v2` and legacy frozen plans to `verify_frozen_handoff`."""
-    fp = Path(frozen_path).expanduser().resolve()
-    data = _fs.read_json_safe(fp) if fp.is_file() else None
+    """Verify a Handoff v2 snapshot against live git/PID/state reality."""
     eff_root = project_root if project_root is not None else root
-    if (isinstance(data, dict) and data.get("schema") == HANDOFF_SCHEMA) or eff_root is not None:
-        return verify_handoff_v2(fp, project_root=eff_root, with_pr=with_pr, obelisk_check_fn=obelisk_check_fn)
-    return verify_frozen_handoff(fp)
+    return verify_handoff_v2(handoff_path, project_root=eff_root, with_pr=with_pr, obelisk_check_fn=obelisk_check_fn)
 
 
 def _extract_runner_proposal(stdout_text: str) -> dict[str, Any] | None:
@@ -486,7 +434,7 @@ def check_prior_art(card_path: Path) -> dict[str, Any]:
 
 
 def main_handoff(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="rds handoff", description="Live-Verified Handoff v2 (`pack`, `verify`, `freeze`).")
+    ap = argparse.ArgumentParser(prog="rds handoff", description="Live-Verified Handoff v2 (`pack`, `verify`, `status`).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_pk = sub.add_parser("pack")
     p_pk.add_argument("--root", type=Path, default=None)
@@ -501,8 +449,6 @@ def main_handoff(argv: list[str] | None = None) -> int:
     p_vf.add_argument("--with-pr", action="store_true")
     p_vf.add_argument("--compact", action="store_true")
     p_vf.add_argument("--json", action="store_true")
-    p_fz = sub.add_parser("freeze")
-    p_fz.add_argument("plan", type=Path); p_fz.add_argument("--out", type=Path, required=True)
     p_st = sub.add_parser("status")
     p_st.add_argument("--root", type=Path, default=None)
     p_st.add_argument("--json", action="store_true")
@@ -516,10 +462,6 @@ def main_handoff(argv: list[str] | None = None) -> int:
         res = pack_handoff_v2(a.root, with_pr=a.with_pr, obelisk_session_id=a.session_id, verified_facts=(fj or {}).get("verified_facts") or [], agent_inferences=(fj or {}).get("agent_inferences") or [], open_conflicts=(fj or {}).get("open_conflicts") or [], unverified_criteria=(fj or {}).get("unverified_criteria") or [], exact_next_step=(fj or {}).get("exact_next_step") or a.next_step)
         print(json.dumps(res, ensure_ascii=False, indent=2) if a.json else (res.get("kickoff_prompt") or "\n".join(res.get("errors") or [])))
         return int(res.get("exit_code", 0 if res.get("ok") else 2))
-    if a.cmd == "freeze":
-        res = freeze_handoff(a.plan, a.out)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0 if res["ok"] else 1
     res = verify_handoff_v2(a.handoff, project_root=a.root, with_pr=a.with_pr)
     print(json.dumps(res, ensure_ascii=False, indent=2) if a.json else f"Handoff {res.get('handoff_id') or 'latest'}: {res['summary']}")
     return int(res["exit_code"])
@@ -527,8 +469,6 @@ def main_handoff(argv: list[str] | None = None) -> int:
 
 def run_cli(prog_mod: Any, argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
-    if raw and raw[0] == "run":
-        return _fsm.main(raw[1:])
     if raw and raw[0] in ("evolve", "handoff-check"):
         return _belief.main(raw)
     if raw and raw[0] == "handoff":
@@ -539,12 +479,8 @@ def run_cli(prog_mod: Any, argv: list[str] | None = None) -> int:
     p_rol = sub.add_parser("rollup"); p_rol.add_argument("program", type=Path)
     p_spl = sub.add_parser("split"); p_spl.add_argument("target", type=Path); p_spl.add_argument("--id", default=""); p_spl.add_argument("--out-dir", type=Path, required=True)
     p_dec = sub.add_parser("decompose"); p_dec.add_argument("program", type=Path); p_dec.add_argument("--id", required=True); p_dec.add_argument("--out-dir", type=Path, required=True)
-    p_frz = sub.add_parser("freeze"); p_frz.add_argument("plan", type=Path); p_frz.add_argument("--out", type=Path, required=True)
-    p_ver = sub.add_parser("verify"); p_ver.add_argument("frozen", type=Path)
     p_pa = sub.add_parser("prior-art"); p_pa.add_argument("card", type=Path)
     p_al = sub.add_parser("align"); p_al.add_argument("program", type=Path)
-    p_vr = sub.add_parser("verify-run"); p_vr.add_argument("target", type=Path)
-    p_sr = sub.add_parser("seal-run"); p_sr.add_argument("run_dir", nargs="?", type=Path, default=None); p_sr.add_argument("--out-dir", dest="out_dir", type=Path, default=None); p_sr.add_argument("--run-id", default=""); p_sr.add_argument("--proposition", required=True); p_sr.add_argument("--pass-line", required=True); p_sr.add_argument("--falsify-line", required=True); p_sr.add_argument("--command", default=""); p_sr.add_argument("--eval-file", action="append", type=Path, default=[]); p_sr.add_argument("--root", "--repo-root", dest="root", type=Path, default=None); p_sr.add_argument("--goal-link", default=""); p_sr.add_argument("--intent", default="ceiling_lift"); p_sr.add_argument("--stage", default=""); p_sr.add_argument("--degraded-from", default=""); p_sr.add_argument("--force", action="store_true")
     p_cal = sub.add_parser("calibrate")
     p_cal.add_argument("--met-pass-line", choices=("true", "false", "unknown"), default="unknown")
     p_cal.add_argument("--hit-falsify-line", action="store_true")
@@ -567,19 +503,8 @@ def run_cli(prog_mod: Any, argv: list[str] | None = None) -> int:
         res = split_goal_or_proposition(args.target, prop_id=args.id, out_dir=args.out_dir)
     elif args.cmd == "decompose":
         res = decompose_proposition(args.program, args.id, args.out_dir)
-    elif args.cmd == "freeze":
-        res = freeze_handoff(args.plan, args.out)
-    elif args.cmd == "verify":
-        res = verify_handoff(args.frozen)
     elif args.cmd == "align":
         res = prog_mod.align_program(args.program)
-    elif args.cmd == "verify-run":
-        res = prog_mod.verify_run_spec(args.target)
-    elif args.cmd == "seal-run":
-        eff_dir = args.out_dir or args.run_dir
-        if eff_dir is None:
-            ap.error("seal-run requires run_dir or --out-dir")
-        res = prog_mod.seal_run_spec(eff_dir, run_id=(args.run_id or eff_dir.name), proposition=args.proposition, pass_line=args.pass_line, falsify_line=args.falsify_line, command=args.command, eval_files=args.eval_file or None, repo_root=args.root, goal_link=args.goal_link, intent=args.intent, stage=args.stage, degraded_from=args.degraded_from, force=args.force)
     elif args.cmd == "calibrate":
         mp = None if args.met_pass_line == "unknown" else (args.met_pass_line == "true")
         try:

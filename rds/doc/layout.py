@@ -1,7 +1,6 @@
-"""Zero-token LaTeX layout auditor, PDF hygiene & Revision-Comparison PDF builder (`rds.doc.layout`).
+"""Zero-token LaTeX layout auditor & PDF hygiene checker (`rds.doc.layout`).
 
-Unifies `skills/latex-typeset/scripts/layout_audit.py` and `scripts/rds_revision_pdf.py` over
-`rds.doc.tex_parse` and `rds.kernel.fs`.
+Unifies `skills/latex-typeset/scripts/layout_audit.py` over `rds.doc.tex_parse` and `rds.kernel.fs`.
 """
 
 from __future__ import annotations
@@ -711,13 +710,3 @@ def run_layout_audit(
         "error_counts": _summarize_counts(errors), "warning_counts": _summarize_counts(warnings),
         "counts_by_kind": _summarize_counts(findings), "findings_count": len(findings),
     }
-
-
-
-# Re-export revision-comparison PDF API from `rds.doc.revision_pdf` (split for module size budget).
-from rds.doc.revision_pdf import (  # noqa: E402, F401
-    HIGHLIGHT_CATEGORIES,
-    build_revision_pdf,
-    build_starter_spec,
-    validate_revision_spec,
-)

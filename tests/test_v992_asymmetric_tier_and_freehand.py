@@ -277,61 +277,6 @@ def test_transcript_self_pruning_rollback_external_calltrace_and_causal_reseed(t
     assert "[transcript-rollback]" in calls[3]["input"] and "IMMUTABLE_ANCHOR_MISSING" in calls[3]["input"]
 
 
-def test_freehand_harness_driver_stream_parse_and_unsandboxed_readonly_guard(tmp_path: Path, monkeypatch) -> None:
-    payload = {"gist": "Freehand done", "artifact_paths": ["src/opt.py"], "metrics": {"speedup": 1.8}}
-    parsed = rds_harness.parse_stream("freehand", _freehand_jsonl("fh_sess_09", payload))
-    assert parsed["session_id"] == "fh_sess_09" and parsed["json"]["gist"] == "Freehand done"
-    assert parsed["token_usage"]["input_tokens"] == 2000 and parsed["token_usage"]["cached_input_tokens"] == 1500
-    assert parsed["tool_calls"][0]["name"] == "bash"
-
-    # Default probe_harnesses preserves 4 core keys while exposing optional_harnesses["freehand"]
-    which_map = {"pi": "/bin/pi", "codex": "/bin/codex", "claude": None, "gemini": None, "freehand": "/bin/freehand"}
-    ver_r = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="0.2.2\n", stderr="")
-    rep_def = rds_harness.probe_harnesses(which_fn=lambda n: which_map.get(n), runner=ver_r)
-    assert {"pi", "agy", "codex", "claude", "gemini"}.issubset(rep_def["harnesses"].keys())
-    assert rep_def["optional_harnesses"]["freehand"]["available"] is True
-    assert rep_def["optional_harnesses"]["freehand"]["sandboxed_readonly"] is False
-
-    rep_opt = rds_harness.probe_harnesses(include_optional=True, which_fn=lambda n: which_map.get(n), runner=ver_r)
-    assert "freehand" in rep_opt["harnesses"]
-
-    # Hard security guard: read-only mode refuses unsandboxed freehand unless allow_unsandboxed=True
-    monkeypatch.delenv("RDS_FREEHAND_ALLOW_UNSANDBOXED", raising=False)
-    with pytest.raises(PermissionError, match="UNSANDBOXED_HARNESS_REFUSED"):
-        rds_harness.build_spawn_cmd("freehand", "audit", cwd=tmp_path, write_enabled=False, which_fn=lambda n: "/bin/freehand")
-    with pytest.raises(PermissionError, match="UNSANDBOXED_HARNESS_REFUSED"):
-        rds_harness.build_resume_cmd("freehand", "fh_sess_09", "more", cwd=tmp_path, write_enabled=False, which_fn=lambda n: "/bin/freehand")
-    with pytest.raises(PermissionError, match="UNSANDBOXED_HARNESS_REFUSED"):
-        rds_harness.select_harness("freehand", write_enabled=False)
-
-    # Read-only spawn on freehand automatically fails over to sandboxed fallback pair!
-    seen_cmds: list[list[str]] = []
-    fb_runner = lambda cmd, **kw: (seen_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, stdout=_codex_jsonl("th_safe", {"gist": "Safe sandbox"}), stderr=""))
-    sp_ro = rds_harness.spawn(
-        "freehand", "blind review", cwd=tmp_path, model="gpt-6.3-astra", write_enabled=False,
-        fallback_pairs=[("codex", "gpt-6.3-astra")], runner=fb_runner, which_fn=lambda n: f"/bin/{n}",
-    )
-    assert sp_ro["ok"] is True and sp_ro["harness"] == "codex"
-    assert sp_ro["attempts"][0]["harness"] == "freehand" and sp_ro["attempts"][0]["returncode"] == 126
-    assert len(seen_cmds) == 1
-
-    # Write-enabled spawn on freehand succeeds and propagates FREEHAND_SESSION env!
-    captured_env: dict[str, str] = {}
-
-    def fh_write_runner(cmd, **kw):
-        captured_env.update(kw.get("env") or {})
-        return subprocess.CompletedProcess(cmd, 0, stdout=_freehand_jsonl("fh_w1", payload), stderr="")
-
-    sp_wr = rds_harness.spawn(
-        "freehand", "implement solver", cwd=tmp_path, model="gpt-6.3-astra", role="solver-a",
-        write_enabled=True, session_dir=tmp_path / "sess", runner=fh_write_runner, which_fn=lambda n: f"/bin/{n}",
-    )
-    assert sp_wr["ok"] is True and sp_wr["harness"] == "freehand" and sp_wr["model_tier"] == "frontier"
-    fh_sess = captured_env.get("FREEHAND_SESSION") or ""
-    assert fh_sess.startswith(str(tmp_path / "sess" / "freehand" / "solver-a_"))
-    assert "[Usage Meter" in sp_wr["usage_meter_line"]
-
-
 def test_neon_and_astra_adversarial_regressions(tmp_path: Path, monkeypatch) -> None:
     # 1. Regex leak defenses: neon/llama-8b -> worker, fast/claude-opus-4 -> frontier, lite2/mini2/sol2 -> worker, dated o3 -> frontier
     assert ts.classify_model_tier("neon/llama-8b") == "worker"
@@ -362,11 +307,12 @@ def test_neon_and_astra_adversarial_regressions(tmp_path: Path, monkeypatch) -> 
         att_n["n"] += 1
         if att_n["n"] == 1:
             return subprocess.CompletedProcess(cmd, 1, stdout=_codex_jsonl("th_p1", {"gist": "partial"}, inp=100_000, out=0, cached=0), stderr="HTTP 429 rate limit")
-        return subprocess.CompletedProcess(cmd, 0, stdout=_freehand_jsonl("fh_f2", {"gist": "done"}, inp=20_000, out=1_000, cached=0), stderr="")
+        pi_ok = json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": json.dumps({"gist": "done"})}], "usage": {"input": 20_000, "output": 1_000}}}) + "\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=pi_ok, stderr="")
 
     sp_fb = rds_harness.spawn(
         "codex", "work", cwd=tmp_path, model="gpt-6.3-astra", write_enabled=True,
-        fallback_pairs=[("freehand", "stepthesis/step-5")], runner=paid_to_free_runner, which_fn=lambda n: f"/bin/{n}",
+        fallback_pairs=[("pi", "stepthesis/step-5")], runner=paid_to_free_runner, which_fn=lambda n: f"/bin/{n}",
     )
     assert sp_fb["ok"] is True and sp_fb["usage_meter"]["turn_cost_usd"] == pytest.approx(0.25, abs=1e-6)
     assert "+free-turn" in sp_fb["usage_meter_line"]
@@ -383,26 +329,9 @@ def test_neon_and_astra_adversarial_regressions(tmp_path: Path, monkeypatch) -> 
     p_empty = rds_harness.parse_stream("codex", usage_only)
     assert p_empty["text"] == "" and p_empty["json"] is None
 
-    # 5. Freehand parse_stream handles `turn.completed`, ignores `role="user"`, and swarm_add/resume reject read-only freehand at admission
-    fh_stream = "\n".join([
-        json.dumps({"type": "session", "id": "fh_turn_1"}),
-        json.dumps({"type": "message", "role": "user", "content": "DO_NOT_INGEST_USER_PROMPT"}),
-        json.dumps({"type": "turn.completed", "text": json.dumps({"gist": "Clean turn completed"}), "meter": {"input_tokens": 400, "output_tokens": 100}}),
-    ]) + "\n"
-    p_fh = rds_harness.parse_stream("freehand", fh_stream)
-    assert p_fh["json"]["gist"] == "Clean turn completed" and "DO_NOT_INGEST_USER_PROMPT" not in p_fh["text"]
-
-    db = tmp_path / "adm.db"
-    proj = tmp_path / "adm_proj"
-    proj.mkdir()
-    monkeypatch.delenv("RDS_FREEHAND_ALLOW_UNSANDBOXED", raising=False)
-    sw = rds_swarm.swarm_init(title="Adm", project_root=proj, harness="codex", workspace_mode="inherit", db_path=db)
-    rej = rds_swarm.swarm_add(sw["swarm_id"], name="ro-fh", brief="Audit", harness="freehand", write=False, db_path=db)
-    assert rej["ok"] is False and rej["error_code"] == "UNSANDBOXED_HARNESS_REFUSED"
-    res_ro = rds_harness.resume("freehand", "fh_turn_1", "cont", cwd=tmp_path, write_enabled=False, which_fn=lambda n: "/bin/freehand")
-    assert res_ro["ok"] is False and res_ro["returncode"] == 126
-
     # 6. Out-of-tree supervisor state_dir & project_root calltrace isolation (branch worktree mode!)
+    proj = tmp_path / "adm_proj"
+    proj.mkdir(exist_ok=True)
     monkeypatch.setenv("RDS_CALLTRACE_DIR", str(proj / "leak_into_project_root"))
     tstore = ts.TranscriptStore(tmp_path / "sessions", swarm_id="sw_1", worker_name="WorkerA", model_tier="frontier", workdir=tmp_path / "wt_a", project_root=proj)
     tstore2 = ts.TranscriptStore(tmp_path / "sessions", swarm_id="sw_1", worker_name="workera", model_tier="frontier", workdir=tmp_path / "wt_b", project_root=proj)

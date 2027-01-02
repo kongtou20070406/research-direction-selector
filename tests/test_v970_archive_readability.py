@@ -460,8 +460,6 @@ def test_hygiene_caps_stdlib_only_no_leaks_and_zero_orphans():
     assert check_routes.main(["--repo-only"]) == 0
     assert tdh.check_skill_context_budgets(ROOT) == []
     assert tdh.check_skill_lean_byte_caps(ROOT) == []
-    hyg = doctor.scan_context_hygiene(ROOT)
-    assert hyg["ok"] is True and hyg["orphan_scripts"] == [] and hyg["total_excuse_comments"] == 0, hyg
 
     # 5. Zero local host path leaks or private codename tokens in all 4 owned files
     for p in (ar_path, pc_path, sk_path, ts_path):

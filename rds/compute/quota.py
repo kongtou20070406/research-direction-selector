@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import contextlib
 import datetime as dt
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -53,13 +51,6 @@ _NUM_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)")
 _CURR_RE = re.compile(r"([¥$€£])")
 _USED_PCT_RE = re.compile(r"(?:已用|used|占比|usage)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*%", re.I)
 _REM_PCT_RE = re.compile(r"(?:剩余|remaining|left)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*%", re.I)
-_EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")
-_PACE_ZH = {"CONSERVE": ("过速告警", "err"), "EXHAUSTED": ("已耗尽", "err"), "SURPLUS": ("充裕待消纳", "ok"), "BALANCED": ("节奏均衡", "info")}
-_PROVIDER_ZH = {
-    "codex": "ChatGPT", "cursor": "Cursor", "stepthesis": "StepThesis", "workbuddy": "WorkBuddy",
-    "workbuddy-ai": "WorkBuddy-AI", "tencent-cloud": "腾讯云", "agy": "Antigravity",
-    "agy-gemini": "Antigravity · Gemini", "agy-claude": "Antigravity · Claude",
-}
 
 
 def _cache_file(name: str) -> Path:
@@ -234,38 +225,6 @@ def record_quota_snapshot(quotas: list[dict[str, Any]], *, now_ts: float | None 
     kept = [*existing, {"ts": round(now, 1), "accounts": accounts}][-SNAPSHOT_MAX_LINES:]
     with contextlib.suppress(OSError):
         _fs.atomic_write_text(_snapshot_path(), "\n".join(json.dumps(r, ensure_ascii=False) for r in kept) + "\n", encoding="utf-8", newline="\n")
-
-
-def fetch_magpie_history_snapshots(providers: list[str], *, days: int = 7) -> list[dict[str, Any]]:
-    uniq = sorted({p.strip().lower() for p in providers if p and p.strip()})
-    if not uniq or not shutil.which("magpie"):
-        return []
-    win_kw = {"creationflags": _fs.WIN_NO_WINDOW} if os.name == "nt" else {}
-
-    def _one(prov: str) -> list[dict[str, Any]]:
-        try:
-            proc = subprocess.run(
-                ["magpie", "quota", "history", prov, "--json", "--days", str(max(1, int(days)))],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=10, check=False, stdin=subprocess.DEVNULL, shell=False, **win_kw,
-            )
-            idx = proc.stdout.find("[") if proc.returncode == 0 else -1
-            raw = json.loads(proc.stdout[idx:]) if idx >= 0 else None
-            return raw if isinstance(raw, list) else []
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return []
-
-    by_ts: dict[int, dict[str, dict[str, Any]]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(uniq))) as ex:
-        for raw in ex.map(_one, uniq):
-            for item in (x for x in raw if isinstance(x, dict)):
-                for line in (x for x in (item.get("lines") or []) if isinstance(x, dict)):
-                    key = _account_key(item, str(line.get("name") or ""))
-                    for pt in (x for x in (line.get("points") or []) if isinstance(x, dict)):
-                        at_dt = _parse_iso(pt.get("at"))
-                        if at_dt is not None and pt.get("left") is not None:
-                            by_ts.setdefault(int(at_dt.timestamp()), {})[key] = {"rem": float(pt["left"]), "resetsAt": pt.get("resetsAt")}
-    return [{"ts": float(ts), "accounts": accs} for ts, accs in sorted(by_ts.items())][-SNAPSHOT_MAX_LINES:]
 
 
 def parse_agy_usage_payload(raw_obj: dict[str, Any]) -> list[dict[str, Any]]:
@@ -710,66 +669,8 @@ def select_model(
     }
 
 
-def _atomic_write_profile(path: Path, payload: str) -> None:
-    info = os.lstat(path)
-    if not stat.S_ISREG(info.st_mode) or _fs.stat_is_reparse_or_link(info, path) or int(info.st_nlink) > 1:
-        raise OSError("unsafe profile target")
-    _fs.atomic_write_text(path, payload, encoding="utf-8", newline="\n", fsync=True)
-
-
-def _is_alias_token(token: str) -> bool:
-    return _workspace.is_alias_token(token, _profile.ROLE_ALIASES)
-
-
-def sync_profile_models(*, apply: bool = False, online_models: set[str] | None = None) -> dict[str, Any]:
-    res: dict[str, Any] = {"ok": False, "applied": False, "changed": 0, "writes": 0, "changes": []}
-    if online_models is None:
-        raw = _http_get_json(f"{_gateway_base()}/v1/models", timeout=2.5)
-        rows = raw.get("data") if isinstance(raw, dict) else None
-        online_models = {str(i["id"]).strip() for i in (rows or []) if isinstance(i, dict) and i.get("id")}
-    online = {str(m).strip() for m in online_models if str(m).strip()}
-    path = _profile.resolve_profile_path() if online else None
-    if not online or path is None:
-        return res
-    profile = _fs.read_json_safe(path)
-    if not isinstance(profile, dict):
-        return res
-    res["ok"], changes, updated = True, [], dict(profile)
-    if isinstance(profile.get("models"), dict):
-        nm = dict(profile["models"])
-        for k, v in nm.items():
-            if isinstance(v, str) and v.strip() and not _is_alias_token(str(k)) and not _is_alias_token(v):
-                if (t := resolve_latest_in_family(v, online)) != v:
-                    changes.append({"alias": k, "from": v, "to": t})
-                    nm[k] = t
-        updated["models"] = nm
-    if isinstance(profile.get("quota_pools"), dict):
-        np = dict(profile["quota_pools"])
-        for tier, items in np.items():
-            if isinstance(items, list):
-                ni = list(items)
-                for idx, v in enumerate(ni):
-                    if isinstance(v, str) and v.strip() and not _is_alias_token(v) and (t := resolve_latest_in_family(v, online)) != v:
-                        changes.append({"pool": tier, "index": idx, "from": v, "to": t})
-                        ni[idx] = t
-                np[tier] = ni
-        updated["quota_pools"] = np
-    res["changed"], res["changes"] = len(changes), changes
-    if not apply or not changes:
-        return res
-    try:
-        _atomic_write_profile(path, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
-    except OSError as exc:
-        res["ok"], res["error"] = False, str(exc)
-        return res
-    if hasattr(_profile, "_load_cached"):
-        _profile._load_cached.cache_clear()
-    res.update(applied=True, writes=1)
-    return res
-
-
 def build_quota_report(
-    *, refresh: bool = False, allow_network: bool = True, use_history: bool = False, include_agy: bool = False,
+    *, refresh: bool = False, allow_network: bool = True, include_agy: bool = False,
     profile: dict[str, Any] | None = None, quotas: list[dict[str, Any]] | None = None,
     online_models: set[str] | None = None, cooldowns: dict[str, dict[str, Any]] | None = None,
     now: dt.datetime | None = None, snapshots: list[dict[str, Any]] | None = None,
@@ -781,9 +682,6 @@ def build_quota_report(
         online_models = m_live if online_models is None else online_models
     cd = cooldowns if cooldowns is not None else load_cooldowns()
     snaps = snapshots if snapshots is not None else load_quota_snapshots(now_ts=now.timestamp() if now else None)
-    if use_history and allow_network:
-        if hist := fetch_magpie_history_snapshots([str(e.get("provider") or "") for e in quotas if isinstance(e, dict)]):
-            snaps = sorted([*hist, *snaps], key=lambda s: float(s.get("ts", 0.0)))[-SNAPSHOT_MAX_LINES:]
 
     summary = summarize_providers(quotas, cooldowns=cd, now=now, snapshots=snaps)
     picks: dict[str, dict[str, Any]] = {}
@@ -802,168 +700,14 @@ def build_quota_report(
     }
 
 
-def brief_quota_lines(
-    profile: dict[str, Any] | None = None, *, quotas: list[dict[str, Any]] | None = None,
-    online_models: set[str] | None = None, cooldowns: dict[str, dict[str, Any]] | None = None,
-    now: dt.datetime | None = None, snapshots: list[dict[str, Any]] | None = None,
-) -> list[str]:
-    prof = profile if profile is not None else _profile.load_profile()
-    if not isinstance(prof.get("quota_pools"), dict) or not prof["quota_pools"]:
-        return []
-    rep = build_quota_report(
-        refresh=False, allow_network=(quotas is None), profile=prof, quotas=quotas,
-        online_models=online_models, cooldowns=cooldowns, now=now, snapshots=snapshots,
-    )
-    if not rep["gateway_online"]:
-        return []
-    segments: list[str] = []
-    healthy = {p for p, info in (rep.get("providers") or {}).items() if info.get("available") and info.get("pace_status") != "CONSERVE"}
-    conserve = [a for a in rep["conserve_alerts"] if not (a["provider"] in healthy and "free" in str(a.get("plan") or "").lower())]
-    if conserve:
-        segments.append("过速告警 " + ", ".join(f"{a['provider']}[{a['plan']}](<{min(90, max(10, ((int(a.get('remaining_pct', 0)) // 10) + 1) * 10))}%)" for a in conserve[:2]))
-    if rep["surplus_pools"]:
-        tags = [f"{s['provider']}({'余额临期' if s.get('daily_target') else ('临期高余' if (s.get('projected_waste_pct') or 0) >= 30 else '满额')})" for s in rep["surplus_pools"][:2]]
-        segments.append("富裕待消纳 " + ", ".join(tags))
-    if rep["idle_high_quota_accounts"]:
-        i0 = rep["idle_high_quota_accounts"][0]
-        segments.append(f"闲置 {i0['provider']}[{i0['plan']}]")
-    if rep["active_cooldowns"]:
-        segments.append("429冷却 " + ",".join(rep["active_cooldowns"][:2]))
-    if rep["mode"] == "advisory":
-        return [f"- 配额[建议模式·429降级]：{'｜'.join(segments)}"] if segments else []
-    parts = [f"{t}->{info['model']}" for t, info in rep["recommended"].items() if t in ("coding", "review", "fast")]
-    return [f"- 配额路由[自动]：{' | '.join(parts)}" + (("｜" + "｜".join(segments)) if segments else "")] if (parts or segments) else []
-
-
-def _to_float(val: Any) -> float | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return None
-
-
-def _clean_text(s: str) -> str:
-    return _EMAIL_RE.sub("", str(s or "")).strip()
-
-
-def _format_reset_zh(ts: str, now_utc: dt.datetime) -> str:
-    target = _parse_iso(ts)
-    if target is None:
-        return ""
-    sec = (target - now_utc).total_seconds()
-    if sec <= 0:
-        return "即将重置"
-    return f"{max(1, int(sec // 60))} 分钟后重置" if sec < 3600 else (f"{sec / 3600:.1f} 小时后重置" if sec < 86400 else f"{sec / 86400:.1f} 天后重置")
-
-
-def _pick_primary_window(wins: list[dict[str, Any]]) -> dict[str, Any]:
-    if not wins:
-        return {}
-    for pref in ("total", "7 day", "week", "month"):
-        for w in wins:
-            if pref in str(w.get("name") or "").lower():
-                return w
-    return wins[-1] if len(wins) > 1 else wins[0]
-
-
-def _format_balance_zh(raw: str) -> str:
-    s = _clean_text(raw)
-    if m := re.fullmatch(r"([\d,.]+)\s*credits?", s, re.I):
-        with contextlib.suppress(ValueError):
-            return f"{float(m.group(1).replace(',', '')):,.0f} 积分"
-    return s
-
-
-def format_ai_quota(accounts_raw: list[dict[str, Any]], report: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Normalize live quota accounts + pacing report into privacy-safe Chinese display rows for Research Hub."""
-    now_utc = dt.datetime.now(dt.timezone.utc)
-    rep = report if isinstance(report, dict) else {}
-    alert_keys = {(str(a.get("provider") or "").lower(), str(a.get("plan") or "").lower()): a for a in (rep.get("conserve_alerts") or []) if isinstance(a, dict)}
-    surplus_keys: dict[tuple[str, str], dict[str, Any]] = {}
-    surplus_by_prov: dict[str, dict[str, Any]] = {}
-    for sp in (s for s in (rep.get("surplus_pools") or []) if isinstance(s, dict)):
-        p = str(sp.get("provider") or "").lower()
-        surplus_keys[(p, str(sp.get("plan") or "").lower())] = sp
-        surplus_by_prov.setdefault(p, sp)
-
-    rows: list[dict[str, Any]] = []
-    for acc in (a for a in (accounts_raw or []) if isinstance(a, dict)):
-        prov, plan, kind = str(acc.get("provider") or "").lower(), str(acc.get("plan") or "").strip(), str(acc.get("kind") or "subscription").lower()
-        pname = _PROVIDER_ZH.get(prov, str(acc.get("name") or prov or "模型"))
-        label = f"{pname} · {plan}" if plan and plan.lower() != pname.lower() else pname
-        wins = [w for w in (acc.get("windows") or []) if isinstance(w, dict) and not w.get("text")]
-        pwin = _pick_primary_window(wins)
-        rem, used = _to_float(pwin.get("remaining")), _to_float(pwin.get("used"))
-        rem = max(0.0, 100.0 - used) if (rem is None and used is not None) else rem
-        used = max(0.0, 100.0 - rem) if (used is None and rem is not None) else used
-        if rem is None and kind == "balance":
-            rem = extract_balance_remaining_pct(acc)
-            used = round(100.0 - rem, 1) if rem is not None else None
-        reset_zh, bal = _format_reset_zh(str(pwin.get("resetsAt") or ""), now_utc), _format_balance_zh(str(acc.get("balance") or ""))
-        key = (prov, plan.lower())
-        al, sp = alert_keys.get(key), (surplus_keys.get(key) or (surplus_by_prov.get(prov) if not plan else None))
-        if al:
-            pace_zh, tone = "过速告警", "err"
-            eta, pace_r = _to_float(al.get("eta_empty_days")), _to_float(al.get("pace_ratio"))
-            detail = (f"消耗速率 {pace_r:.1f}x" if pace_r is not None else "消耗过速") + (f" · 预计 {eta:.1f} 天耗尽" if eta else "") + (f" · {reset_zh}" if reset_zh else "")
-        elif rem is not None and rem <= 5.0:
-            pace_zh, tone, detail = "即将耗尽", "err", (reset_zh or "剩余不足 5%")
-        elif sp:
-            pace_zh, tone = "充裕待消纳", "ok"
-            daily, days_exp, waste = sp.get("daily_target"), _to_float(sp.get("days_to_reset")), _to_float(sp.get("projected_waste_pct"))
-            if daily:
-                detail = f"日均可用 {re.sub(r'/d$', '', str(daily).strip())}" + (f" · 约 {days_exp:.0f} 天到期" if days_exp else "")
-            elif waste and waste >= 20:
-                detail = f"{reset_zh} · 预计余量 {waste:.0f}%" if reset_zh else f"预计余量 {waste:.0f}%"
-            else:
-                detail = reset_zh or "额度充裕"
-        else:
-            pst = str(((rep.get("providers") or {}).get(prov) or {}).get("pace_status") or "").upper()
-            pace_zh, tone = _PACE_ZH.get(pst, ("正常使用", "info"))
-            detail = reset_zh or bal or "状态正常"
-        rows.append({
-            "label": label, "provider": prov, "plan": plan, "kind": kind,
-            "remaining_pct": round(rem, 1) if rem is not None else None,
-            "used_pct": round(used, 1) if used is not None else None,
-            "balance": bal, "reset_zh": reset_zh, "pace_zh": pace_zh, "tone": tone, "detail_zh": detail,
-        })
-    if not rows and isinstance(rep.get("providers"), dict):
-        for prov, info in rep["providers"].items():
-            if isinstance(info, dict):
-                pace_zh, tone = _PACE_ZH.get(str(info.get("pace_status") or "").upper(), ("正常", "info"))
-                rows.append({
-                    "label": _PROVIDER_ZH.get(prov.lower(), prov), "provider": prov, "plan": "", "kind": "summary",
-                    "remaining_pct": None, "used_pct": None, "balance": "", "reset_zh": "",
-                    "pace_zh": pace_zh, "tone": tone, "detail_zh": _clean_text(str(info.get("summary") or "")),
-                })
-    rows.sort(key=lambda r: (0 if r["tone"] == "err" else (1 if r["tone"] == "warn" else 2), r["remaining_pct"] if r["remaining_pct"] is not None else 999))
-    return {
-        "online": bool(rep.get("gateway_online") or rows), "model_count": int(rep.get("online_model_count") or 0),
-        "alert_count": sum(1 for r in rows if r["tone"] == "err"),
-        "surplus_count": sum(1 for r in rows if r["tone"] == "ok"), "accounts": rows,
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tier", choices=("coding", "review", "research", "fast", "math"), default=None)
     ap.add_argument("--refresh", action="store_true")
-    ap.add_argument("--history", action="store_true")
     ap.add_argument("--include-agy", action="store_true")
     ap.add_argument("--clear-cooldowns", action="store_true")
-    ap.add_argument("--sync-models", action="store_true")
-    ap.add_argument("--apply", action="store_true")
     ap.add_argument("--ai", "--json", dest="as_json", action="store_true")
     args = ap.parse_args(argv)
-    if args.apply and not args.sync_models:
-        ap.error("--apply requires --sync-models")
-    if args.sync_models:
-        report = sync_profile_models(apply=args.apply)
-        msg = f"sync_models ok={report['ok']} changed={report['changed']} applied={report['applied']} writes={report['writes']}"
-        print(json.dumps(report, ensure_ascii=False, indent=2) if args.as_json else msg)
-        return 0 if report["ok"] else 1
     if args.clear_cooldowns:
         clear_cooldowns()
     if args.tier:
@@ -971,7 +715,7 @@ def main(argv: list[str] | None = None) -> int:
         sel = select_model(f"auto:{args.tier}", quotas=q, online_models=m, allow_network=False)
         print(json.dumps(sel, ensure_ascii=False, indent=2) if args.as_json else f"{sel['tier']} -> {sel['selected']}  ({sel['reason']})")
         return 0
-    rep = build_quota_report(refresh=args.refresh, allow_network=True, use_history=args.history, include_agy=args.include_agy)
+    rep = build_quota_report(refresh=args.refresh, allow_network=True, include_agy=args.include_agy)
     if args.as_json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:

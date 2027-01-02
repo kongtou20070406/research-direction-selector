@@ -1,13 +1,4 @@
-"""Zero-token runtime supervisor (`rds decide`) & delegated worker deliverable acceptance gate.
-
-Combines:
-  - Runtime hidden-crash inspection, 3/5 retry-cascade / chatter / zombie LLM circuit breakers,
-    shell hygiene checks, Conway AST/glob IR boundary checks, job-lease renewal, overnight Pareto
-    parking (never mutating `GOAL.md`), and 2-round stall `C_task` auto-trigger.
-  - Worker deliverable acceptance (`accept_deliverable`) enforcing scope allowlist, protected SHA,
-    zero `.pyc`/cache residue, Conway IR boundaries, optional pytest, and signed `ArtifactReceipt`
-    (or injected `doc_auditor` callback) without importing `rds.doc`.
-"""
+"""Zero-token runtime supervisor & delegated worker deliverable acceptance gate."""
 
 from __future__ import annotations
 
@@ -87,38 +78,18 @@ def inspect_output_for_hidden_crash(exit_code: int, stdout_text: str = "", stder
 
 
 def record_runtime_event(
-    project_root: Path,
-    *,
-    cmd_family: str,
-    exit_code: int = 0,
-    stdout_text: str = "",
-    stderr_text: str = "",
-    provider: str = "local",
-    worker_id: str = "main",
-    duration_ms: int = 0,
-    edits_delta: int = 0,
-    board_reads: int = 0,
-    board_posts: int = 0,
-    agent_tokens: int = 0,
-    is_detached_gpu_job: bool = False,
+    project_root: Path, *, cmd_family: str, exit_code: int = 0, stdout_text: str = "", stderr_text: str = "",
+    provider: str = "local", worker_id: str = "main", duration_ms: int = 0, edits_delta: int = 0,
+    board_reads: int = 0, board_posts: int = 0, agent_tokens: int = 0, is_detached_gpu_job: bool = False,
 ) -> dict[str, Any]:
     root = Path(project_root).resolve()
     diag = inspect_output_for_hidden_crash(exit_code, stdout_text, stderr_text)
     ev = {
-        "ts_utc": _fs.utc_now(),
-        "provider": provider,
-        "worker_id": worker_id,
-        "cmd_family": cmd_family,
-        "raw_exit_code": int(exit_code),
-        "effective_failed": diag["effective_failed"],
-        "hidden_exit0_crash": diag["hidden_exit0_crash"],
-        "error_bucket": diag["error_bucket"],
-        "crash_signature": diag["crash_signature"],
-        "duration_ms": int(duration_ms),
-        "edits_delta": int(edits_delta),
-        "board_reads": int(board_reads),
-        "board_posts": int(board_posts),
-        "agent_tokens": int(agent_tokens),
+        "ts_utc": _fs.utc_now(), "provider": provider, "worker_id": worker_id, "cmd_family": cmd_family,
+        "raw_exit_code": int(exit_code), "effective_failed": diag["effective_failed"],
+        "hidden_exit0_crash": diag["hidden_exit0_crash"], "error_bucket": diag["error_bucket"],
+        "crash_signature": diag["crash_signature"], "duration_ms": int(duration_ms), "edits_delta": int(edits_delta),
+        "board_reads": int(board_reads), "board_posts": int(board_posts), "agent_tokens": int(agent_tokens),
         "is_detached_gpu_job": bool(is_detached_gpu_job),
     }
     _fs.append_jsonl(_events_path(root), ev)
@@ -559,52 +530,8 @@ def main_accept(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-human-doc-gate", action="store_true")
     args = ap.parse_args(argv)
     res = accept_deliverable(
-        args.repo_root,
-        allow=args.allow or None,
-        pytest_targets=args.pytest_target or None,
-        check_human_docs=not args.skip_human_doc_gate,
+        args.repo_root, allow=args.allow or None,
+        pytest_targets=args.pytest_target or None, check_human_docs=not args.skip_human_doc_gate,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["ok"] else 1
-
-
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="rds decide", description="Top-level 0-token 4-gate autonomy & overnight triage.")
-    ap.add_argument("summary")
-    ap.add_argument("--target", type=Path, default=None)
-    ap.add_argument("--chosen", default="elevate_proof")
-    ap.add_argument("--alt", default="none")
-    ap.add_argument("--elevation-available", action="store_true")
-    ap.add_argument("--gpu-min", type=float, default=0.0)
-    ap.add_argument("--probe-min", type=float, default=0.0)
-    ap.add_argument("--subtasks", type=int, default=1)
-    ap.add_argument("--parallel-workers", type=int, default=1)
-    ap.add_argument("--rationale", default="")
-    ap.add_argument("--deadline", action="store_true")
-    ap.add_argument("--unprobed", action="store_true")
-    ap.add_argument("--falsify-line", default="")
-    ap.add_argument("--ab-poll", action="store_true")
-    ap.add_argument("--changes-goal-or-sampling", action="store_true")
-    ap.add_argument("--deletes-prose-or-component", action="store_true")
-    ap.add_argument("--failures", type=int, default=0)
-    ap.add_argument("--overnight", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--json", action="store_true")
-    args = ap.parse_args(argv)
-    res = decide_top_level(
-        args.target, args.summary, overnight=args.overnight, record=not args.dry_run,
-        chosen_kind=args.chosen, alternative_kind=args.alt, elevation_available=args.elevation_available,
-        gpu_minutes=args.gpu_min, cpu_probe_minutes=args.probe_min,
-        subtasks=args.subtasks, parallel_workers=args.parallel_workers,
-        rationale=args.rationale, deadline_freeze=args.deadline,
-        probed_yet=not args.unprobed, falsification_line=args.falsify_line,
-        ab_poll=args.ab_poll, changes_goal_or_sampling=args.changes_goal_or_sampling,
-        deletes_prose_or_verified_component=args.deletes_prose_or_component,
-        consecutive_failures=args.failures,
-    )
-    print(json.dumps(res, ensure_ascii=False, indent=2 if args.json else None))
-    return 0 if res.get("quality_ok") else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

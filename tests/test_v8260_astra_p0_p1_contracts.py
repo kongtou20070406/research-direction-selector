@@ -34,11 +34,9 @@ from rds.doc import gate as paper_gate  # noqa: E402
 from rds.doc import audit_narrative as pnc  # noqa: E402
 import program  # noqa: E402
 import rds_cli  # noqa: E402
-from rds.compute import fleet as cf  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402
 from rds.memory import frontier_align as fa  # noqa: E402
 from rds.memory import frontier_align as fw  # noqa: E402
-from rds.compute import fleet as rds_gpuhub  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
 from rds.doc import review_panel as rp  # noqa: E402
 from rds.doc import review_triage as rtl  # noqa: E402
@@ -193,13 +191,7 @@ def test_batch2_review_state_machine_compare_code_audit_and_lineage(tmp_path: Pa
     assert fr["ok"] is False and fr["panel_complete"] is False
     assert fr["scoreboard"]["loop_decision"] == "incomplete_panel"
 
-    # C5: A/B compare with 0/5 valid votes -> verdict=incomplete, ok=False, exit 1, no round reset
-    v1 = tmp_path / "v1.tex"; v1.write_text("v1\n", encoding="utf-8")
-    v2 = tmp_path / "v2.tex"; v2.write_text("v2\n", encoding="utf-8")
-    cmp_fail = rp.run_compare(v2, v1, out_dir=tmp_path / "cmp_fail", rounds=3, max_rounds=5, runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "timeout"))
-    assert cmp_fail["verdict"] == "incomplete" and cmp_fail["ok"] is False and cmp_fail["completed"] is False
-
-    # C8: Code audit on missing/empty dir or minimal non-schema response NEVER returns clean=True
+    # C8: Code audit on missing/empty dir or minimal non-schema response NEVER returns clean=True (`run_compare` retired)
     ca_empty = rp.run_code_audit([tmp_path / "no_such_code_dir"], out_dir=tmp_path / "ca_miss", runner=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not invoke reviewer")))
     assert ca_empty["ok"] is False and ca_empty["clean"] is False
     code_ok = tmp_path / "src_ok"; code_ok.mkdir(); (code_ok / "m.py").write_text("x=1\n", encoding="utf-8")
@@ -215,57 +207,9 @@ def test_batch2_review_state_machine_compare_code_audit_and_lineage(tmp_path: Pa
     assert rds_cli.main(["review", str(pdir), "--mode", "freeze", "--dry-run"]) == 0
 
 
-# ── Batch 3: Compute Fleet, GPUHub, Colab & Pure-Reasoning Ask ───────────────
+# ── Batch 3: Pure-Reasoning Ask (`fleet`/`gpuhub` retired in PR #551) ──────
 
-def test_batch3_fleet_leases_cancel_gpuhub_and_pure_ask(tmp_path: Path, monkeypatch) -> None:
-    lease_file = tmp_path / "leases.json"
-    queue_file = tmp_path / "queue.json"
-    local_fleet = [{
-        "name": "local", "transport": "local", "dedicated": False, "reachable": True,
-        "cpu_logical": 16, "ram_total_gb": 64.0, "ram_avail_gb": 48.0,
-        "guard": {"min_free_vram_gb": 6.0, "vram_fraction": 0.5},
-        "gpus": [{"index": 0, "name": "NVIDIA RTX 5090", "total_vram_gb": 32.0, "used_vram_gb": 0.5, "free_vram_gb": 31.5, "util_pct": 1.0, "active_apps": []}],
-    }]
-    # Section 1.2 + B1: local preflight --reserve writes pid=None (survives CLI exit) & load_leases is pure read-only
-    pre = cf.preflight_compute(min_vram_gb=8.0, host="local", owner="agent1", reserve=True, lease_path=lease_file, fleet_override=local_fleet, colab_hub_home=tmp_path / "no_hub")
-    assert pre["ok"] is True and pre["reservation_status"] == "reserved" and len(pre["lease_ids"]) == 1
-    leases = cf.load_leases(lease_path=lease_file)
-    assert len(leases) == 1 and leases[0]["pid"] is None
-
-    # B2: cancelling a queued ticket returns CANCELLED instead of re-enqueueing
-    busy_fleet = [{**local_fleet[0], "gpus": [{**local_fleet[0]["gpus"][0], "used_vram_gb": 28.0, "free_vram_gb": 4.0, "util_pct": 90.0}]}]
-    polls = {"n": 0}
-    def fleet_flip():
-        polls["n"] += 1
-        if polls["n"] == 2:
-            cf.cancel_ticket("cancel-me", queue_path=queue_file, lease_path=lease_file)
-            return local_fleet
-        return busy_fleet
-    wres = cf.wait_for_compute(min_vram_gb=8.0, host="local", owner="cancel-me", wait_timeout_min=0.1, poll_sec=0.02, settle_sec=0.0, lease_path=lease_file, queue_path=queue_file, fleet_fn=fleet_flip, colab_hub_home=tmp_path / "no_hub")
-    assert wres["ok"] is False and wres["error_code"] == "CANCELLED"
-
-    # B3 + B4 + B5: GPUHub host matching, static total>0 with free=0 feasible for --wait, storage_over_quota blocks, CPU-only hint uses --gpus 0
-    gh_busy = [{
-        "name": "gpuhub:a100", "transport": "gpuhub", "gpuhub_class": "a100", "dedicated": True, "reachable": True,
-        "window_open": True, "unschedulable": False, "free_slots": 0, "total_slots": 8, "static_total_gpus": 4,
-        "gpu_vram_gb": 80.0, "vram_known": True, "storage_over_quota": False, "cpu_slots": {"total": 4, "free": 2},
-        "queued": 2, "max_gpus_per_job": 4, "error": "", "gpus": [],
-    }]
-    feas, _ = cf.check_hardware_feasibility(gh_busy, min_vram_gb=40.0, gpus_needed=2, host="gpuhub")
-    assert feas is True
-    gh_quota = [{**gh_busy[0], "storage_over_quota": True}]
-    pre_q = cf.preflight_compute(min_vram_gb=40.0, gpus_needed=1, host="gpuhub", lease_path=lease_file, fleet_override=gh_quota)
-    assert pre_q["ok"] is False and any("storage_over_quota" in c for c in pre_q["conflicts"])
-    pre_cpu = cf.preflight_compute(gpus_needed=0, host="gpuhub", lease_path=lease_file, fleet_override=gh_busy)
-    assert pre_cpu["ok"] is True and "--gpus 0" in pre_cpu["gpuhub"]["dispatch_hint"]
-
-    # B6: Windows [N/A] APP memory STILL registers active PID (never treated as idle)
-    gpus_p, _, _, _, _ = cf._parse_gpu_and_app_lines([
-        "GPU=0, GPU-AAA, RTX 5090, 32768, 1000, 31768, [N/A]",
-        "APP=GPU-AAA, 4321, [N/A]",
-    ])
-    assert len(gpus_p) == 1 and gpus_p[0]["util_pct"] is None and gpus_p[0]["active_apps"] == [{"pid": 4321, "used_vram_gb": None}]
-
+def test_batch3_pure_ask(tmp_path: Path) -> None:
     # Pure-reasoning zero-browse ask + `--context` file inlining
     repo = tmp_path / "ask_repo"
     repo.mkdir()

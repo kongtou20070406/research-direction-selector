@@ -19,10 +19,8 @@ if str(SCRIPTS) not in sys.path:
 
 from rds.compute import quota as quota_router  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
-from rds.kernel import commands as rds_commands  # noqa: E402  # noqa: E402
 from rds.compute import harness as rds_harness  # noqa: E402  # noqa: E402
 from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
-import rds_swarm_mcp  # noqa: E402
 from rds.compute import swarm_runner as rt  # noqa: E402  # noqa: E402
 from rds.compute import swarm_store as store  # noqa: E402  # noqa: E402
 
@@ -392,42 +390,8 @@ def test_verify_cmd_auto_rework_resume_and_tombstone_pruning(tmp_path: Path) -> 
     assert any(t["reason"] == "TOKEN_BUDGET_EXHAUSTED" for t in rc["tombstones"])
 
 
-def test_mcp_16_tools_cli_routes_and_swarm_it_command(tmp_path: Path, capsys) -> None:
-    db = tmp_path / "mcp.db"
-    proj = tmp_path / "proj"
-    proj.mkdir()
-
-    tools = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
-    names = {t["name"] for t in tools}
-    assert {"swarm_call", "swarm_resume", "swarm_a2a", "swarm_harnesses"}.issubset(names)
-
-    init_r = rds_swarm_mcp.dispatch_tool("swarm_init", {"title": "MCP", "project_root": str(proj), "harness": "pi", "max_depth": 4}, db_path=db)
-    assert init_r["ok"] and init_r["default_harness"] == "pi"
-
-    calls: list[dict] = []
-    pi_r = lambda cmd, **kw: (calls.append({"cmd": list(cmd)}) or subprocess.CompletedProcess(cmd, 0, stdout=_pi_jsonl("pi_m1", {"gist": "MCP ok"}), stderr=""))
-    add_r = rds_swarm_mcp.dispatch_tool(
-        "swarm_add",
-        {"swarm_id": init_r["swarm_id"], "name": "m1", "brief": "Run", "suspend": True, "context_refs": [{"kind": "file", "path": "README.md", "lines": "L1-L10"}]},
-        db_path=db, sync=True, runner=pi_r,
-    )
-    assert add_r["ok"] and add_r["workers"][0]["state"] == "suspended"
-
-    call_r = rds_swarm_mcp.dispatch_tool(
-        "swarm_call",
-        {"swarm_id": init_r["swarm_id"], "parent_worker": "m1", "name": "m2", "brief": "Child"},
-        db_path=db, sync=True, runner=pi_r,
-    )
-    assert call_r["ok"] and call_r["depth"] == 2
-
-    a2a_r = rds_swarm_mcp.dispatch_tool(
-        "swarm_a2a",
-        {"swarm_id": init_r["swarm_id"], "from_worker": "m2", "to_worker": "m1", "message": "Done", "context_refs": ["README.md"], "wake": False},
-        db_path=db,
-    )
-    assert a2a_r["ok"] and a2a_r["woken"] is False
-
-    # CLI routes for probe-harnesses and swarm harnesses
+def test_swarm_cli_harnesses_routes(capsys) -> None:
+    # CLI routes for probe-harnesses and swarm harnesses (MCP server retired in PR #551)
     assert rds_cli.main(["ops", "probe-harnesses", "--no-version", "--json"]) == 0
     out_ops = json.loads(capsys.readouterr().out)
     assert out_ops["ok"] is True and {"pi", "codex", "claude", "gemini", "agy"}.issubset(out_ops["harnesses"].keys())
@@ -435,11 +399,6 @@ def test_mcp_16_tools_cli_routes_and_swarm_it_command(tmp_path: Path, capsys) ->
     assert __import__('rds.compute.swarm_iface', fromlist=['main']).main(["harnesses", "--no-version", "--json"]) == 0
     out_sw = json.loads(capsys.readouterr().out)
     assert out_sw["ok"] is True and out_sw["command"] == "swarm.harnesses"
-
-    # /swarm-it command passes single canonical validator and leading-command matching
-    assert rds_commands.validate_commands(ROOT) == []
-    hit = rds_commands.match_leading_command("/swarm-it audit all modules")
-    assert hit is not None and hit[0]["name"] == "swarm-it" and hit[1] == "audit all modules"
 
 
 def test_astra_r1_security_concurrency_and_state_machine_fixes(tmp_path: Path, monkeypatch) -> None:
@@ -573,20 +532,4 @@ def test_astra_r1_security_concurrency_and_state_machine_fixes(tmp_path: Path, m
     assert len(merged) == 40 and idx_path.is_file()
     assert json.loads(idx_path.read_text(encoding="utf-8"))["total"] == 45
     assert any(r.get("path") == str(idx_path) for r in merged)
-
-    # M5: MCP _validate_args enforces minimum, maximum, enum, and oneOf
-    for bad_call in (
-        ("swarm_init", {"title": "X", "max_depth": 0}),
-        ("swarm_init", {"title": "X", "harness": "bogus"}),
-        ("swarm_add", {"swarm_id": sid, "name": "z1"}),
-        ("swarm_add", {"swarm_id": sid, "name": "z1", "brief": "x", "auto_rework": 99}),
-    ):
-        resp = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": bad_call[0], "arguments": bad_call[1]}})
-        assert resp["result"]["isError"] is True and resp["result"]["structuredContent"]["error_code"] == "INVALID_ARGUMENT", bad_call
-
-    # L1: MCP _read_message rejects negative or oversized Content-Length
-    with pytest.raises(ValueError):
-        rds_swarm_mcp._read_message(io.BytesIO(b"Content-Length: -5\r\n\r\n"))
-    with pytest.raises(ValueError):
-        rds_swarm_mcp._read_message(io.BytesIO(f"Content-Length: {rds_swarm_mcp.MAX_MESSAGE_BYTES + 1}\r\n\r\n".encode("ascii")))
 

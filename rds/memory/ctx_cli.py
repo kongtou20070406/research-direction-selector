@@ -281,11 +281,12 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--lean-receipt", default=None, help="Path to Lean receipt JSON or inline JSON object")
     sp_run.add_argument("--logical-prefix", default="", help="Optional logical_id prefix")
 
-    sp_scan = sub.add_parser("scan-project", help="Idempotently scan a project root for first-hand artifacts.")
+    sp_scan = sub.add_parser("scan-project", help="Idempotently scan a project root for first-hand docs (opt-in --include-fingerprints for runs/lean/git).")
     _add_common_flags(sp_scan, with_snapshot=False)
     sp_scan.add_argument("project_root", nargs="?", default=None, help="Project root directory")
     sp_scan.add_argument("--project-root", dest="project_root_opt", default=None, help="Project root (flag form)")
-    sp_scan.add_argument("--max-commits", type=int, default=25, help="Max git commits to scan")
+    sp_scan.add_argument("--max-commits", type=int, default=25, help="Max git commits to scan (requires --include-fingerprints)")
+    sp_scan.add_argument("--include-fingerprints", action="store_true", help="Also sweep bulk run_artifact / .lean / git_commit fingerprint stubs")
 
     sp_ob = sub.add_parser("ingest-obelisk", help="Ingest structured Obelisk sessions JSON/JSONL with shared assumptions.")
     _add_common_flags(sp_ob, with_snapshot=False)
@@ -667,7 +668,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "scan-project":
             proj_raw = args.project_root or args.project_root_opt
             proj = Path(proj_raw).expanduser().resolve() if proj_raw else Path(_ws.discover_workspace()["project_root"]).resolve()
-            res = _ci.scan_project_artifacts(graph, proj, max_commits=args.max_commits)
+            res = _ci.scan_project_artifacts(
+                graph, proj, max_commits=args.max_commits, include_fingerprints=bool(args.include_fingerprints)
+            )
             _emit({"ok": True, "graph_root": str(gdir), **res})
             return 0
         if args.cmd == "ingest-obelisk":

@@ -1,4 +1,4 @@
-"""RDS v8 Memory package: taste/wake, TraceKB federation, frontier radar, Obelisk bridge, telemetry, and C_imp."""
+"""RDS v8 Memory package: taste/wake, TraceKB federation, frontier radar, Obelisk bridge, and C_imp."""
 
 from __future__ import annotations
 
@@ -12,14 +12,16 @@ __all__ = [
     "ctx_analogy",
     "ctx_cli",
     "ctx_graph",
+    "ctx_index",
     "ctx_ingest",
+    "ctx_labels",
     "ctx_lenses",
+    "ctx_sig",
     "ctx_stats",
     "frontier",
     "frontier_align",
     "obelisk",
     "taste",
-    "telemetry",
     "tracekb",
     "tracekb_distill",
 ]

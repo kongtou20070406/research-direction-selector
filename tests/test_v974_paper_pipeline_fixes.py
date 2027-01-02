@@ -28,17 +28,14 @@ from rds.doc import audit_claims as manuscript_formal  # noqa: E402
 from rds.doc import gate as paper_gate  # noqa: E402
 from rds.doc import audit_narrative as paper_narrative_checks  # noqa: E402
 from rds.doc import pdf_visual as pdf_visual_readability  # noqa: E402
-from rds.doc import audit_behavior as polish_diff  # noqa: E402
+from rds.doc import audit_prose as polish_diff  # noqa: E402
 from rds.doc import audit_prose as process_leak  # noqa: E402
 from rds.doc import ledger as rds_issue_ledger  # noqa: E402
 from rds.doc import ledger as rds_issue_reconcile  # noqa: E402
 from rds.doc import tex_parse as rds_latex_lib  # noqa: E402
-from rds.doc import review_advisor as rds_paper_advisor  # noqa: E402
-from rds.doc import audit_behavior as rds_paper_behavior  # noqa: E402
 from rds.doc import ledger as rds_paper_claims  # noqa: E402
 from rds.doc import audit_prefix as rds_paper_front_read  # noqa: E402
 from rds.doc import review_readers as rds_paper_reader  # noqa: E402
-from rds.doc import revision_pdf as rds_revision_pdf  # noqa: E402
 from rds.doc import review_panel as rds_stanford_review  # noqa: E402
 from rds.doc import review_core as review_bundle_lib  # noqa: E402
 from rds.doc import review_panel as review_panel  # noqa: E402
@@ -166,14 +163,6 @@ def test_review_panel_freeze_gating_and_stanford_outlook(tmp_path: Path) -> None
     assert res_claim["freeze_allowed"] is False
     assert res_claim["triage"]["decision_state"] == "EVIDENCE_BLOCKED"
 
-    # Stanford outlook must respect ok=False even when freeze_allowed=True
-    assert "Ready for Submission Freeze" in rds_stanford_review._overall_outlook(
-        {"freeze_allowed": True, "ok": True}, ev_gaps=[], exp_frictions=[]
-    )
-    assert "Ready for Submission Freeze" not in rds_stanford_review._overall_outlook(
-        {"freeze_allowed": True, "ok": False}, ev_gaps=[], exp_frictions=[]
-    )
-
 
 # 3. rds_paper_front_read broken `\\||` regex
 def test_front_read_premature_math_regex_no_empty_match() -> None:
@@ -229,49 +218,6 @@ def test_latex_ssot_url_percent_tabular_star_math_and_multicite(tmp_path: Path) 
 
 
 # 5. rds_stanford_review formula/backtick-atomic _clean() & advisor mode
-def test_stanford_clean_atomic_and_advisor_mode() -> None:
-    def _unescaped_dollars(s: str) -> int:
-        cnt, i = 0, 0
-        while i < len(s):
-            if s[i] == "\\" and i + 1 < len(s):
-                i += 2
-                continue
-            if s[i] == "$":
-                cnt += 1
-            i += 1
-        return cnt
-
-    # Positive: cutting inside $...$ or `...` never leaves unbalanced delimiters
-    c_math = rds_stanford_review._clean(r"The loss $\mathcal{L}(\theta) = \sum_{i=1}^n x_i + y_i$ decreases rapidly.", 32)
-    assert _unescaped_dollars(c_math) % 2 == 0
-    c_tick = rds_stanford_review._clean("Inspect `very_long_function_identifier_name` immediately.", 22)
-    assert c_tick.count("`") % 2 == 0
-    c_start_math = rds_stanford_review._clean("$alpha_beta_gamma_delta_epsilon_zeta$", 18)
-    assert _unescaped_dollars(c_start_math) % 2 == 0
-
-    # Negative: short string passes untouched
-    assert rds_stanford_review._clean("Short $x+y$ text.", 80) == "Short $x+y$ text."
-
-    # Advisor mode populates summary, core bet, amputation, taxonomy, reframe & bets
-    adv_payload = {
-        "mode": "advisor",
-        "ok": True,
-        "advisor": {
-            "patch_verdict": "KEEP_SPINE_CALIBRATE_CLAIMS",
-            "verdict_reason": "Spine is sound; calibrate Leg 2 attribution.",
-            "human_reader_verdict": {"coffee_test_one_liner": "Sparse routing cuts memory by 3x."},
-            "taxonomy_audit": [{"leg": "Leg2", "status": "unsupported_claim", "headline_attribution_ok": False}],
-            "amputate_list": [{"where_it_lives": "Sec 2", "what_to_cut": "Legacy lemma", "why_patching_hurts_spine": "Unproved side track"}],
-            "reframe_options": [{"label": "Opt A", "proposed_title": "Sharp Title", "one_line_spine": "Prior -> Mechanism -> Gain"}],
-            "high_leverage_bets": [{"action": "Measure inference latency on existing checkpoint", "compute_cost": "10 min"}],
-        },
-    }
-    md = rds_stanford_review.format_stanford_review(adv_payload)
-    assert "No narrative summary recorded" not in md
-    assert "Spine is sound" in md
-    assert "Sparse routing cuts memory by 3x." in md
-    assert "Legacy lemma" in md
-    assert "Sharp Title" in md
 
 
 # 6. verify_bib: arXiv URLs, case-insensitive AND, @book, escaped quotes, EXCLUDED_TEX_DIRS
@@ -404,97 +350,9 @@ def test_narrative_checks_ref_variants_and_comment_envs(tmp_path: Path) -> None:
 
 
 # 11. rds_issue_ledger + rds_issue_reconcile: fixed_unverified promotion, >50 issues, list claims/voice, \url{%20}
-def test_issue_ledger_promotion_over50_and_list(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    pdir = tmp_path / "paper"
-    pdir.mkdir()
-    (pdir / "main.tex").write_text("\\begin{document}\nClean body text.\n\\end{document}\n", encoding="utf-8")
-
-    # Positive: fixed_unverified -> verified_closed on holds
-    r1 = rds_issue_ledger.add_issue(pdir, summary="Clarify setup", kind="setup")
-    iid = r1["issue"]["id"]
-    rds_issue_ledger.mark_issue(pdir, iid, "fixed_unverified")
-    rec_ok = rds_issue_ledger.reconcile_reader_with_ledger(
-        pdir, manuscript_sha="abc", main_text="Clean body text.",
-        global_raw={"ledger_verdicts": [{"id": iid, "verdict": "holds", "evidence": "Sec 2"}], "lock_verdicts": []},
-        defect_families=[], unresolved_provenance=[], sync_ledger=True,
-    )
-    assert rec_ok["ok"] and iid in rec_ok["closed_ids"]
-    led, _, _ = rds_issue_ledger.load_ledger(pdir)
-    assert led["issues"][0]["status"] == "verified_closed"
-
-    # Negative: fixed_unverified -> regressed on regressed verdict
-    r2 = rds_issue_ledger.add_issue(pdir, summary="Another issue", kind="bridge")
-    iid2 = r2["issue"]["id"]
-    rds_issue_ledger.mark_issue(pdir, iid2, "fixed_unverified")
-    rec_bad = rds_issue_ledger.reconcile_reader_with_ledger(
-        pdir, manuscript_sha="def", main_text="Clean body text.",
-        global_raw={
-            "ledger_verdicts": [{"id": iid, "verdict": "holds"}, {"id": iid2, "verdict": "regressed"}],
-            "lock_verdicts": [],
-        },
-        defect_families=[], unresolved_provenance=[], sync_ledger=True,
-    )
-    assert not rec_bad["ok"] and iid2 in rec_bad["regressed_ids"]
-
-    # >50 issues: no deadlock when verdicts cover rendered IDs; still fails when a rendered ID is missing
-    p55 = tmp_path / "p55"
-    p55.mkdir()
-    for i in range(55):
-        rds_issue_ledger.add_issue(p55, summary=f"Issue number {i + 1}", kind="setup")
-    led55, _, _ = rds_issue_ledger.load_ledger(p55)
-    _, inc_ids, _ = rds_issue_reconcile.select_ledger_for_reader_prompt(led55)
-    assert 0 < len(inc_ids) <= 50
-    rec55_ok = rds_issue_ledger.reconcile_reader_with_ledger(
-        p55, manuscript_sha="sha55", main_text="body",
-        global_raw={"ledger_verdicts": [{"id": x, "verdict": "still_open"} for x in inc_ids], "lock_verdicts": []},
-        defect_families=[], unresolved_provenance=[], sync_ledger=False,
-    )
-    assert rec55_ok["complete"] and rec55_ok["ok"] and len(rec55_ok["omitted_ledger_ids"]) == 55 - len(inc_ids)
-    rec55_miss = rds_issue_ledger.reconcile_reader_with_ledger(
-        p55, manuscript_sha="sha55", main_text="body",
-        global_raw={"ledger_verdicts": [{"id": x, "verdict": "still_open"} for x in inc_ids[:-1]], "lock_verdicts": []},
-        defect_families=[], unresolved_provenance=[], sync_ledger=False,
-    )
-    assert not rec55_miss["complete"] and inc_ids[-1] in rec55_miss["missing_ledger_ids"]
-
-    # list subcommand includes claims & voice_anchors
-    rds_paper_claims.add_claim(pdir, proposition="Model cuts memory by 2x", grounding="G3", evidence_ref="Table 1")
-    rds_paper_claims.add_voice_anchor(pdir, before="We utilize a novel framework.", after="Our router trims memory.")
-    assert rds_issue_ledger.main(["list", str(pdir), "--json"]) == 0
-    listed = json.loads(capsys.readouterr().out)
-    assert len(listed["claims"]) == 1 and len(listed["voice_anchors"]) == 1
-
-    # \url{%20} comment stripping
-    stripped = rds_issue_ledger._strip_tex_comments(r"See \url{https://a.com/x%20y} keep % drop")
-    assert "keep" in stripped and "drop" not in stripped
 
 
 # 12. rds_paper_behavior: duplicate other PIDs + % \input + dir ignores sections_zh
-def test_behavior_unique_pids_and_dir_collection(tmp_path: Path) -> None:
-    tex = (
-        "\\begin{document}\n"
-        "\\section{Related Work}\n" + ("Prior literature explores dense kernels in detail. " * 4) + "\n\n"
-        "\\section{Broader Impact}\n" + ("Societal impact considerations remain carefully bounded here. " * 4) + "\n"
-        "\\end{document}\n"
-    )
-    paras = rds_paper_behavior.extract_manuscript_paragraphs(tex)
-    pids = [p["pid"] for p in paras]
-    assert pids == ["other:P1", "other_2:P1"]
-
-    pdir = tmp_path / "pbeh"
-    (pdir / "sections").mkdir(parents=True)
-    (pdir / "sections_zh").mkdir(parents=True)
-    (pdir / "sections" / "intro.tex").write_text("ACTIVE_EN_INTRO", encoding="utf-8")
-    (pdir / "sections" / "secret.tex").write_text("COMMENTED_SECRET", encoding="utf-8")
-    (pdir / "sections_zh" / "intro.tex").write_text("CHINESE_MIRROR", encoding="utf-8")
-    (pdir / "main.tex").write_text(
-        "\\begin{document}\n% \\input{sections/secret}\n\\input{sections/intro}\n\\end{document}\n",
-        encoding="utf-8",
-    )
-    _, collected = rds_paper_behavior._collect_paper_text(pdir)
-    assert "ACTIVE_EN_INTRO" in collected
-    assert "COMMENTED_SECRET" not in collected
-    assert "CHINESE_MIRROR" not in collected
 
 
 # 13. rds_paper_claims: single Frozen Claims injection, >30 claims, ingest_batch evidence/status diff, prior-art tiebreak
@@ -550,18 +408,6 @@ def test_paper_claims_fixes(tmp_path: Path) -> None:
         p34, claim_rows=[{"claim_id": c, "verdict": "supported", "grounding": "G2"} for c in inc_cids[:-1]], main_text="body"
     )
     assert not rec_c_bad["complete"] and inc_cids[-1] in rec_c_bad["missing_claim_ids"]
-
-    # Prior-art newest-first date tiebreak
-    pfront = tmp_path / "pfront"
-    (pfront / ".rds").mkdir(parents=True)
-    frontier_rows = [
-        {"id": "arXiv:2022.0001", "title": "Sparse Attention Routing Old", "date": "2022-01-10", "finding": "old"},
-        {"id": "arXiv:2026.0002", "title": "Sparse Attention Routing New", "date": "2026-03-15", "finding": "new"},
-        {"id": "arXiv:0000.0000", "title": "Sparse Attention Routing Undated", "date": "", "finding": "none"},
-    ]
-    (pfront / ".rds" / "frontier.jsonl").write_text("\n".join(json.dumps(r) for r in frontier_rows) + "\n", encoding="utf-8")
-    picks, _ = rds_paper_claims.build_prior_art_dossier(pfront, "Sparse attention routing benchmark.")
-    assert [p["id"] for p in picks] == ["arXiv:2026.0002", "arXiv:2022.0001", "arXiv:0000.0000"]
 
 
 # 14. audit_figure_taste: TikZ \\}, multi-col HTML <svg> scaling, ASCII math '<'
@@ -704,44 +550,6 @@ def test_bundle_split_ignores_verbatim_section() -> None:
 
 
 # 19. rds_paper_advisor: canonical module import + preflight skip dirs
-def test_advisor_canonical_import_and_preflight_skip(tmp_path: Path) -> None:
-    from rds.doc import review_triage as review_triage_lib
-
-    assert rds_paper_advisor._load_pw("review_triage_lib") is review_triage_lib
-
-    pdir = tmp_path / "padv"
-    (pdir / ".git").mkdir(parents=True)
-    (pdir / "main.tex").write_text("\\begin{document}ok\\end{document}", encoding="utf-8")
-    # Oversize blob inside .git MUST be ignored by preflight
-    (pdir / ".git" / "huge.md").write_bytes(b"x" * (rds_paper_advisor._MAX_MANUSCRIPT_BYTES + 1024))
-    rds_paper_advisor._preflight_manuscript_budget(pdir, None)
-
-    # Negative: oversize active .tex file MUST raise ValueError
-    (pdir / "huge.tex").write_bytes(b"x" * (rds_paper_advisor._MAX_MANUSCRIPT_BYTES + 1024))
-    with pytest.raises(ValueError, match="limit"):
-        rds_paper_advisor._preflight_manuscript_budget(pdir, None)
 
 
 # 20. rds_revision_pdf: multi-line quote fallback returns all line quads per occurrence
-def test_revision_pdf_multiline_quote_fallback() -> None:
-    fitz = pytest.importorskip("fitz")
-    doc = fitz.open()
-    pg = doc.new_page(width=220, height=300)
-    quote = "alpha beta gamma delta epsilon zeta eta theta iota kappa"
-    pg.insert_textbox(fitz.Rect(20, 20, 115, 110), quote, fontsize=11)
-    pg.insert_textbox(fitz.Rect(20, 150, 115, 240), quote, fontsize=11)
-
-    class _NoWordsPage:
-        def get_text(self, mode: str = "text"):
-            return [] if mode == "words" else pg.get_text(mode)
-        def search_for(self, *args, **kwargs):
-            return pg.search_for(*args, **kwargs)
-        def get_textbox(self, rect):
-            return pg.get_textbox(rect)
-
-    proxy = _NoWordsPage()
-    q1 = rds_revision_pdf._locate_quote_quads(proxy, quote, occurrence=1)
-    q2 = rds_revision_pdf._locate_quote_quads(proxy, quote, occurrence=2)
-    doc.close()
-    assert len(q1) >= 3 and len(q2) >= 3
-    assert max(q.rect.y1 for q in q1) < min(q.rect.y0 for q in q2)

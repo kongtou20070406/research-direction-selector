@@ -26,8 +26,8 @@ Use [program.py](../scripts/program.py) when archiving a stage or transferring a
 3. **Plain researcher summary**: Open researcher handoffs with 2–3 plain sentences on status, verified results, and 1–2 concrete decisions—no raw task IDs, CLI flags, or exit codes.
 
 ```bash
-python skills/research-gate/scripts/program.py freeze PLAN.json --out PLAN.frozen.json
-python skills/research-gate/scripts/program.py verify PLAN.frozen.json
+rds handoff pack --root .
+rds handoff verify --root .
 ```
 
 ## Upstream Obelisk memory & evidence bridge (`rds recall`)
