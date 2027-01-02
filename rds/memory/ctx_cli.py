@@ -1,8 +1,9 @@
-"""CLI entrypoint for `rds memory graph <init|add-node|add-edge|import-tracekb|capture-link|ingest-run|scan-project|ingest-obelisk|ingest-math-catalog|analogy|stats|blast|context|export|audit|challenge|programme|search|pin|verify>`."""
+"""CLI entrypoint for `rds memory graph <init|record|add-node|add-edge|import-tracekb|capture-link|ingest-run|scan-project|ingest-obelisk|ingest-math-catalog|analogy|stats|blast|context|export|audit|challenge|programme|search|pin|verify>`."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -28,6 +29,9 @@ _EXPORT_FORMATS = {
     "lean": _ca.export_lean_obligations,
     "causal-stub": _ca.export_causal_stub,
 }
+_RECORD_KINDS = ("claim", "dead_end", "decision", "assumption", "pivot", "open_gap", "heuristic", "hard_core")
+_RECORD_STATUSES = ("verified", "refuted", "open", "unverified")
+_DEFAULT_RECORD_STATUS = {"dead_end": "refuted", "assumption": "unverified", "open_gap": "unverified"}
 
 
 def _default_graph_dir() -> Path:
@@ -169,6 +173,18 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp_init = sub.add_parser("init", help="Initialize a flat immutable context graph directory.")
     _add_common_flags(sp_init, with_snapshot=False)
+
+    sp_rec = sub.add_parser("record", help="Record a structured claim/dead_end/decision/assumption/pivot/open_gap/heuristic/hard_core.")
+    _add_common_flags(sp_rec, with_snapshot=False)
+    sp_rec.add_argument("--kind", required=True, choices=_RECORD_KINDS, help="Item kind")
+    sp_rec.add_argument("--text", required=True, help="Core statement or finding")
+    sp_rec.add_argument("--status", default=None, choices=_RECORD_STATUSES, help="Epistemic status")
+    sp_rec.add_argument("--assumption", action="append", default=[], help="Repeatable background assumption")
+    sp_rec.add_argument("--project", default="", help="Project name (defaults to workspace root name)")
+    sp_rec.add_argument("--evidence", action="append", default=[], help="Repeatable evidence node ID or local file path")
+    sp_rec.add_argument("--programme", default=None, help="Programme node ID/logical_id (wires hard_core for --kind hard_core)")
+    sp_rec.add_argument("--source-url", default=None, help="External URL (enforces zero-trust EXTERNAL_CLAIM & forbids verified)")
+    sp_rec.add_argument("--mirror-global", action="store_true", help="Also mirror into configured cross-project TraceKB graph")
 
     sp_node = sub.add_parser("add-node", help="Append an immutable content-addressed node.")
     _add_common_flags(sp_node, with_snapshot=False)
@@ -369,13 +385,104 @@ def main(argv: list[str] | None = None) -> int:
             _emit(out_payload)
             return 0
         write_cmds = (
-            "init", "add-node", "add-edge", "import-tracekb", "capture-link",
+            "init", "record", "add-node", "add-edge", "import-tracekb", "capture-link",
             "ingest-run", "scan-project", "ingest-obelisk", "ingest-math-catalog",
         )
         graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in write_cmds))
         if args.cmd == "init":
             info = graph.init()
             _emit({"ok": True, "root": str(gdir), "init": info, "stats": graph.stats()})
+            return 0
+        if args.cmd == "record":
+            txt_clean = str(args.text or "").strip()
+            if not txt_clean:
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "record requires non-empty --text"}, err=True)
+                return 2
+            src_url = ""
+            if args.source_url is not None:
+                src_url = str(args.source_url).strip()
+                if not src_url:
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--source-url cannot be blank"}, err=True)
+                    return 2
+                if args.status == "verified":
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "external --source-url claim cannot use --status verified without local replication"}, err=True)
+                    return 2
+                if args.kind == "hard_core":
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "external --source-url claim cannot be recorded as hard_core"}, err=True)
+                    return 2
+            eff_status = args.status or ("unverified" if src_url else _DEFAULT_RECORD_STATUS.get(args.kind, "open"))
+            assumptions: list[str] = []
+            for raw_a in args.assumption:
+                ca = str(raw_a or "").strip()
+                if not ca:
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--assumption cannot be blank"}, err=True)
+                    return 2
+                assumptions.append(ca)
+            ev_items: list[tuple[str, str, Any]] = []
+            missing_ev: list[str] = []
+            for raw_e in args.evidence:
+                ce = str(raw_e or "").strip()
+                if not ce:
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--evidence cannot be blank"}, err=True)
+                    return 2
+                rid = _resolve_existing_node_id(graph, ce)
+                if rid is not None:
+                    ev_nd = graph.get_node(rid)
+                    ev_items.append(("node", rid, ev_nd.logical_id if ev_nd is not None else ""))
+                else:
+                    ep = Path(ce).expanduser()
+                    if ep.is_file():
+                        raw_ev = ep.read_bytes()
+                        ev_items.append(("file", ep.name, (raw_ev, hashlib.sha256(raw_ev).hexdigest())))
+                    else:
+                        missing_ev.append(ce)
+            if missing_ev:
+                _emit({"ok": False, "error": "EVIDENCE_NOT_FOUND", "missing": missing_ev}, err=True)
+                return 2
+            prog_ref = ""
+            if args.programme is not None:
+                pr_clean = str(args.programme).strip()
+                if not pr_clean:
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--programme cannot be blank"}, err=True)
+                    return 2
+                pid = _resolve_existing_node_id(graph, pr_clean)
+                if pid is None:
+                    _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": [pr_clean]}, err=True)
+                    return 2
+                pnd = graph.get_node(pid)
+                if not _cl._is_programme_node(pnd):  # noqa: SLF001
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": f"NOT_A_PROGRAMME_NODE:{pr_clean}"}, err=True)
+                    return 2
+                prog_ref = pid
+            proj_name = str(args.project or "").strip() or (Path(_ws.discover_workspace()["project_root"]).name or "global")
+            rec = _ci.record_structured_item(
+                graph, kind=args.kind, text=txt_clean, status=eff_status, project=proj_name,
+                assumptions=assumptions, evidence_items=ev_items, source_url=src_url,
+                programme_ref=prog_ref, exact_id_only=False,
+            )
+            out_rec: dict[str, Any] = {"ok": True, "graph_root": str(gdir), **rec}
+            want_mirror = bool(args.mirror_global) or (os.environ.get("RDS_GRAPH_MIRROR_GLOBAL", "").strip().lower() in ("1", "true", "yes"))
+            if want_mirror:
+                try:
+                    g_cands = _can.resolve_graph_dirs(project_root=None, explicit=None, profile_store_root=_profile_tracekb_root(), include_local=False)
+                    if not g_cands:
+                        out_rec["mirror"] = {"ok": False, "warning": "GLOBAL_GRAPH_NOT_CONFIGURED"}
+                    elif g_cands[0].resolve() == gdir.resolve():
+                        out_rec["mirror"] = {"ok": True, "skipped": "same_as_local", "graph_root": str(g_cands[0])}
+                    else:
+                        m_res = _ci.record_structured_item(
+                            _cg.ContextGraph(g_cands[0], auto_init=False), kind=args.kind, text=txt_clean,
+                            status=eff_status, project=proj_name, assumptions=assumptions, evidence_items=ev_items,
+                            source_url=src_url, programme_ref=prog_ref, exact_id_only=True,
+                        )
+                        out_rec["mirror"] = {
+                            "ok": True, "graph_root": str(g_cands[0]), "node_id": m_res["node_id"],
+                            "reused": m_res["reused"], "version": m_res["version"],
+                            "edges_wired": m_res["edges_wired"], "skipped_refs": m_res["skipped_refs"],
+                        }
+                except Exception as exc:
+                    out_rec["mirror"] = {"ok": False, "warning": f"{type(exc).__name__}:{exc}"}
+            _emit(out_rec)
             return 0
         if args.cmd == "add-node":
             payload: Any = None

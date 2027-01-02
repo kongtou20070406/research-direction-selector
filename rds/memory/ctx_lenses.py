@@ -631,7 +631,7 @@ def generate_challenge_prompts(
     upstream_map = _upstream_provenance_map(edges)
     derived_by_src: set[str] = set()
     for e in edges:
-        if e.kind == "derived_from":
+        if e.kind == "derived_from" and e.role != "revision":
             children_derived.setdefault(e.dst, []).append(e.src)
             derived_by_src.add(e.src)
         elif e.kind == "used":
@@ -778,13 +778,15 @@ def evaluate_programme_health(
     if prog_node is None: return _unk(f"PROGRAMME_NOT_FOUND:{programme_node_id}")
     if not _is_programme_node(prog_node): return _unk("NOT_A_PROGRAMME_NODE")
     edges = _all_edges(graph, snapshot)
-    node_map = {n.id: n for n in _all_nodes(graph, snapshot)}
+    all_nodes = _all_nodes(graph, snapshot)
+    node_map = {n.id: n for n in all_nodes}
+    node_seq = {n.id: idx for idx, n in enumerate(all_nodes)}
     children_derived: dict[str, list[str]] = {}
     hard_core_ids: set[str] = set()
     linked_assess: set[str] = set()
     predecessor_id = ""
     for e in edges:
-        if e.kind == "derived_from":
+        if e.kind == "derived_from" and e.role != "revision":
             children_derived.setdefault(e.dst, []).append(e.src)
             if e.src == prog_node.id and not predecessor_id:
                 predecessor_id = e.dst
@@ -795,6 +797,17 @@ def evaluate_programme_health(
         elif e.src == prog_node.id and e.role in ("assessment", "test", "member", "belt"):
             linked_assess.add(e.dst)
 
+    latest_hc: dict[str, tuple[int, str]] = {}
+    bare_hc: set[str] = set()
+    for hid in hard_core_ids:
+        lid = (node_map[hid].logical_id or "").strip() if hid in node_map else ""
+        if lid:
+            seq_i = node_seq.get(hid, -1)
+            if lid not in latest_hc or seq_i >= latest_hc[lid][0]:
+                latest_hc[lid] = (seq_i, hid)
+        else:
+            bare_hc.add(hid)
+    hard_core_ids = bare_hc | {hid for _, hid in latest_hc.values()}
     hc_sorted = sorted(hard_core_ids)
     # Include assessments referencing any hard_core node or linked directly to programme
     for e in edges:
