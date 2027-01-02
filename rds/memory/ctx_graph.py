@@ -253,17 +253,29 @@ CREATE TABLE IF NOT EXISTS snapshots (
 class ContextGraph:
     """Flat immutable content-addressed graph with append-only JSONL logs and rebuildable SQLite/FTS5."""
 
-    def __init__(self, root: Path | str, *, auto_init: bool = True) -> None:
+    def __init__(self, root: Path | str, *, auto_init: bool = True, read_only: bool = False) -> None:
         self.root = Path(root).expanduser().resolve()
         self.blobs_dir, self.nodes_path = self.root / BLOBS_DIR, self.root / NODES_FILE
         self.edges_path, self.snapshots_path = self.root / EDGES_FILE, self.root / SNAPSHOTS_FILE
         self.sqlite_path, self._lock, self._has_fts5 = self.root / SQLITE_FILE, threading.RLock(), False
+        self._read_only = bool(read_only)
+        self._ro_mem_conn: sqlite3.Connection | None = None
         self._batch_depth = 0
         self._batch_conn: sqlite3.Connection | None = None
         self._batch_node_buf: list[dict[str, Any]] = []
         self._batch_edge_buf: list[dict[str, Any]] = []
-        if auto_init:
+        if auto_init and not self._read_only:
             self.init()
+
+    def close(self) -> None:
+        if self._ro_mem_conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                self._ro_mem_conn.close()
+            self._ro_mem_conn = None
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
 
     @contextlib.contextmanager
     def batch(self):
@@ -564,11 +576,49 @@ class ContextGraph:
             conn.commit()
             return {"nodes": len(nodes), "edges": len(edges), "snapshots": len(snaps)}
 
+    def _connect_readonly(self) -> tuple[sqlite3.Connection, bool]:
+        if self.sqlite_path.is_file():
+            uri = self.sqlite_path.as_uri()
+            try:
+                conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=5.0)
+                conn.row_factory = sqlite3.Row
+                has_fts = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").fetchone() is not None
+                self._has_fts5 = has_fts
+                return conn, True
+            except sqlite3.OperationalError:
+                conn = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True, timeout=5.0)
+                conn.row_factory = sqlite3.Row
+                has_fts = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").fetchone() is not None
+                self._has_fts5 = has_fts
+                return conn, True
+        if self._ro_mem_conn is None:
+            mem = sqlite3.connect(":memory:")
+            mem.row_factory = sqlite3.Row
+            self._ensure_schema(mem)
+            for obj in _read_jsonl(self.nodes_path):
+                self._insert_node(mem, Node.from_dict(obj), ignore=True)
+            for obj in _read_jsonl(self.edges_path):
+                self._insert_edge(mem, Edge.from_dict(obj), ignore=True)
+            for sn in _read_jsonl(self.snapshots_path):
+                vals = (sn["snapshot_id"], str(sn.get("label") or ""), int(sn["node_seq"]), int(sn["edge_seq"]), str(sn.get("recorded_at") or ""), _dump(sn))
+                mem.execute("INSERT OR IGNORE INTO snapshots(snapshot_id,label,node_seq,edge_seq,recorded_at,raw_json) VALUES (?,?,?,?,?,?)", vals)
+            mem.commit()
+            self._ro_mem_conn = mem
+        return self._ro_mem_conn, False
+
     def _conn_ctx(self):
         @contextlib.contextmanager
         def _cm():
             if self._batch_conn is not None:
                 yield self._batch_conn
+                return
+            if self._read_only:
+                conn, should_close = self._connect_readonly()
+                try:
+                    yield conn
+                finally:
+                    if should_close:
+                        conn.close()
                 return
             conn = self._connect()
             try:

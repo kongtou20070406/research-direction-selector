@@ -239,7 +239,7 @@ def scan_upstream_drift(project_root: Path, *, now: float | None = None) -> dict
         top = sorted(patchwork_files, key=lambda x: -x["flag_count"])[0]
         signals.append(
             f"[PATCHWORK_BLOAT] {top['file']} packs {top['flag_count']} optional switches "
-            f"({', '.join(top['sample_flags'][:4])}); run `/unify` (`rds review --mode method-audit`) to cut non-load-bearing patches"
+            f"({', '.join(top['sample_flags'][:4])}); cut non-load-bearing patches directly via `/unify` (`rds review --mode method-audit`)"
         )
     if baroque_triggered:
         age_s = f", latest empirical receipt {emp_age_h}h old" if emp_age_h is not None else ", no empirical receipt found"
@@ -282,9 +282,9 @@ def build_reflection_nudge(
     extra = f" Active drift: {len(drift_signals)}." if drift_signals else ""
     return (
         f"[防局部凹部反思 · {turn_count}轮/{int(elapsed_min)}min]{extra} "
-        "停 30 秒自查：当前在解哪条最简统一规律？前置充分性拷问与极值/微反例反杀做过没？"
-        "连卡两轮禁叠局部补丁或按人类工期缩手，改做角色解耦/升维换对象；"
-        "凡 >=2 个可解耦模块/引理/消融切片，默认开 rds swarm 多代理并发（关键路径 max(t_i)），0-GPU 可逆升维直接执行。"
+        "反思即加速器（禁停机问许可）：直接锁定最简统一规律，立刻做前置充分性拷问与极值/微反例反杀；"
+        "连卡两轮禁叠局部补丁或按人类工期缩手，立刻切角色解耦/升维换对象或 `rds memory graph analogy`；"
+        "凡 >=2 个可解耦模块/引理/消融切片，默认开 rds swarm 多代理并发（关键路径 max(t_i)），0-GPU 可逆升维直接推进。"
     )
 
 
@@ -310,6 +310,7 @@ def evaluate_decision(
     changes_goal_or_sampling: bool = False,
     deletes_prose_or_verified_component: bool = False,
     consecutive_failures: int = 0,
+    gpu_authorized: bool = False,
 ) -> dict[str, Any]:
     """Zero-token 4-gate decision quality & post-human parallel critical-path triage."""
     ck, ak = (chosen_kind or "elevate_proof").strip().lower(), (alternative_kind or "none").strip().lower()
@@ -329,7 +330,7 @@ def evaluate_decision(
         pareto_reasons.append("changes_goal_or_sampling")
     if deletes_prose_or_verified_component:
         pareto_reasons.append("deletes_prose_or_verified_component")
-    if gpu_min >= 15.0 or ck == "gpu_training":
+    if (gpu_min > 0.0 or ck == "gpu_training") and not gpu_authorized:
         pareto_reasons.append(f"gpu_budget_{gpu_min:g}m")
     if int(consecutive_failures) >= 2:
         pareto_reasons.append(f"consecutive_failures_{int(consecutive_failures)}")
@@ -341,7 +342,7 @@ def evaluate_decision(
 
     quality_errors: list[str] = []
     has_sched_excuse = bool(human_schedule_deferral or _HUMAN_SCHEDULE_EXCUSE_RE.search(f"{summary or ''} {rationale or ''}"))
-    if not deadline_freeze and gpu_min < 15.0 and ck != "gpu_training" and has_sched_excuse:
+    if not deadline_freeze and gpu_min == 0.0 and ck != "gpu_training" and has_sched_excuse:
         quality_errors.append(
             "HUMAN_SCHEDULE_DEFERRAL: never price 0-GPU code/proof work by human calendar or single-agent serial sum; "
             "fan out concurrent swarm workers (critical-path max(t_i)) and build the complete solution now"

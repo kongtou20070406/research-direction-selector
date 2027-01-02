@@ -705,7 +705,8 @@ def _local_reflection_nudge(turn_count: int, elapsed_min: float, *, drift_signal
     extra = f" Active drift: {len(drift_signals)}." if drift_signals else ""
     return (
         f"[防局部凹部反思 · {turn_count}轮/{int(elapsed_min)}min]{extra} "
-        "停 30 秒自查：当前在解哪条最简统一规律？连卡两轮禁叠局部补丁，改做角色解耦或升维换对象。"
+        "反思即加速器（禁停机空转）：直接锁定最简统一规律，连卡两轮禁叠局部补丁，"
+        "立刻切向最高杠杆反例探针 / 角色解耦 / `rds zero-to-one` / `rds memory graph analogy` 并持续推进。"
     )
 
 

@@ -293,7 +293,75 @@ def resolve_spec_metadata(run_spec: Path | str | dict | None, *, verify_fn: Call
         raise ValueError(f"contradicting stage: {rt_stage!r} != {sp_stage!r}")
     sp_df, rt_df = str(spec_payload.get("degraded_from") or "").strip(), str(degraded_from or "").strip()
     eff_df = f"{sp_df}; {rt_df}" if (sp_df and rt_df and sp_df != rt_df) else (sp_df or rt_df)
-    return True, {"degraded_fallback": bool(degraded_fallback or _fs.is_truthy_flag(spec_payload.get("degraded_fallback")) or eff_df), "degraded_from": eff_df, "stage": rt_stage or sp_stage}
+    return True, {
+        "degraded_fallback": bool(degraded_fallback or _fs.is_truthy_flag(spec_payload.get("degraded_fallback")) or eff_df),
+        "degraded_from": eff_df, "stage": rt_stage or sp_stage,
+        "repo_root": str(spec_payload.get("repo_root") or "").strip(),
+        "proposition": str(spec_payload.get("proposition") or "").strip(),
+        "run_id": str(spec_payload.get("run_id") or "").strip(),
+    }
+
+
+def _emit_program_graph_event(
+    repo_root: Path | str | None,
+    *,
+    event: str,
+    proposition: str,
+    run_id: str = "",
+    text: str = "",
+    status: str = "open",
+    outcome: str = "",
+    spec_path: Path | None = None,
+) -> None:
+    """Fail-open 0-LLM hook: append 1 thin semantic edge ONLY when `<repo_root>/.rds/context_graph/nodes.jsonl` exists."""
+    if not repo_root or not str(proposition or "").strip():
+        return
+    try:
+        root = Path(repo_root).expanduser().resolve()
+        gdir = next((cand for cand in (root / ".rds" / "context_graph", root / ".rds" / "graph") if (cand / "nodes.jsonl").is_file()), None)
+        if gdir is None:
+            return
+        from rds.memory import ctx_graph as _cg
+        from rds.memory import ctx_ingest as _ci
+
+        graph = _cg.ContextGraph(gdir, auto_init=False)
+        prop_slug = _ci._slug(proposition)  # noqa: SLF001
+        prop_hash = _ci._sha16(proposition)  # noqa: SLF001
+        prop_lid = f"prop:{prop_slug}:{prop_hash}"
+        proj_name = root.name or "project"
+        with graph.batch():
+            prev_p = graph.get_nodes_by_logical_id(prop_lid)
+            prop_node = prev_p[-1] if prev_p else graph.add_node(
+                logical_id=prop_lid,
+                payload={"kind": "proposition", "proposition": proposition, "statement": f"Proposition {proposition}", "project": proj_name, "status": "open"},
+                tags=("proposition", f"project:{proj_name}"),
+            )
+            if event == "seal_run":
+                ev_items: list[tuple[str, str, Any]] = []
+                if spec_path is not None and spec_path.is_file():
+                    raw_s = spec_path.read_bytes()
+                    ev_items.append(("file", spec_path.name, (raw_s, hashlib.sha256(raw_s).hexdigest())))
+                _ci.record_structured_item(
+                    graph, kind="claim", text=text or f"Sealed run {run_id} for {proposition}",
+                    status="open", project=proj_name, evidence_items=ev_items,
+                    depends_on_items=[(prop_node.id, prop_node.logical_id)],
+                )
+            elif event == "calibrate" and outcome in ("SUPPORT", "REJECT"):
+                run_hash = _ci._sha16(f"{run_id}:{status}")  # noqa: SLF001
+                alid = f"assess:program:{prop_slug}:{prop_hash}:{run_hash}"
+                prev_a = graph.get_nodes_by_logical_id(alid)
+                a_node = prev_a[-1] if prev_a else graph.add_node(
+                    logical_id=alid,
+                    payload={
+                        "kind": "assessment", "outcome": outcome, "basis": "DETERMINISTIC",
+                        "assumptions_reviewed": True, "project": proj_name, "run_id": run_id,
+                        "statement": text or f"Program verdict {status} for {proposition}",
+                    },
+                    tags=("assessment", f"project:{proj_name}"),
+                )
+                _ci._add_edge_once(graph, a_node.id, prop_node.id, "used", role="target")  # noqa: SLF001
+    except Exception:
+        return
 
 
 def calibrate_result(
@@ -320,13 +388,17 @@ def calibrate_result(
     if unmatched_stabilizers:
         return _out("unproven", met_pass_line is True, "unmatched_stabilizers", "confounded_stabilizers_no_causal_verdict", "align_unrelated_stabilizers_before_judging")
     if hit_falsify_line:
-        return _out("falsified", False, None, "isolated_mechanism_falsified" if meta["stage"] == "mechanism_isolation" else "falsified_record_dead_end", "diagnose_mechanism_or_split_leaf" if meta["stage"] == "mechanism_isolation" else "prune_and_split_alternative")
+        res_f = _out("falsified", False, None, "isolated_mechanism_falsified" if meta["stage"] == "mechanism_isolation" else "falsified_record_dead_end", "diagnose_mechanism_or_split_leaf" if meta["stage"] == "mechanism_isolation" else "prune_and_split_alternative")
+        _emit_program_graph_event(meta.get("repo_root"), event="calibrate", proposition=meta.get("proposition", ""), run_id=meta.get("run_id", ""), status="falsified", outcome="REJECT", text=f"Program falsified {meta.get('proposition', '')} ({res_f['claim_ceiling']})")
+        return res_f
     if met_pass_line is None:
         return _out("unproven", False, "untested", "inconclusive_no_verdict", "run_minimal_diagnostic_probe")
     if met_pass_line is True:
         if missing_diag:
             return _out("unproven", True, "untested", "preliminary_signal_pending_attribution", "run_minimal_diagnostic_probe")
-        return _out("confirmed", True, None, "mechanism_bottleneck_broken_pending_integration" if meta["stage"] == "mechanism_isolation" else "full_causal_claim", "proceed_to_system_integration" if meta["stage"] == "mechanism_isolation" else "lock_asset_and_rollup", diag=[])
+        res_c = _out("confirmed", True, None, "mechanism_bottleneck_broken_pending_integration" if meta["stage"] == "mechanism_isolation" else "full_causal_claim", "proceed_to_system_integration" if meta["stage"] == "mechanism_isolation" else "lock_asset_and_rollup", diag=[])
+        _emit_program_graph_event(meta.get("repo_root"), event="calibrate", proposition=meta.get("proposition", ""), run_id=meta.get("run_id", ""), status="confirmed", outcome="SUPPORT", text=f"Program confirmed {meta.get('proposition', '')} ({res_c['claim_ceiling']})")
+        return res_c
     return _out("unproven", False, "neither_pass_nor_falsify_line_crossed", "no_directional_claim", "run_minimal_diagnostic_probe")
 
 
@@ -397,6 +469,11 @@ def seal_run_spec(
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(blob)
     sha_path.write_text(digest + "\n", encoding="utf-8", newline="\n")
+    _emit_program_graph_event(
+        root, event="seal_run", proposition=proposition, run_id=run_id,
+        text=f"[{proposition}] {run_id}: pass={pass_line.strip()} | falsify={falsify_line.strip()}",
+        spec_path=spec_path,
+    )
     return {"ok": True, "spec": str(spec_path), "sha256": digest, "payload": payload}
 
 

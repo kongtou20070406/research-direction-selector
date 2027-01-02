@@ -684,6 +684,7 @@ def record_structured_item(
     graph: _cg.ContextGraph, *, kind: str, text: str, status: str, project: str,
     assumptions: Sequence[str] = (), evidence_items: Sequence[tuple[str, str, Any]] = (),
     source_url: str = "", programme_ref: str = "", exact_id_only: bool = False,
+    refutes_items: Sequence[tuple[str, str]] = (), depends_on_items: Sequence[tuple[str, str]] = (),
 ) -> dict[str, Any]:
     """Atomically record a structured research item with zero-trust external isolation and idempotent edges."""
     is_ext = bool(source_url)
@@ -703,9 +704,19 @@ def record_structured_item(
         "kind": kind, "text": text, "status": status, "project": project,
         "assumptions": sorted(asm_clean) if is_ext else sorted(s[0] for s in asm_specs),
         "evidence": sorted(ev_keys), "source_url": source_url, "untrusted": is_ext,
+        "refutes": sorted(r[0] for r in refutes_items), "depends_on": sorted(d[0] for d in depends_on_items),
     }
     fp = hashlib.sha256(json.dumps(fp_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
     skipped_refs: list[str] = []
+
+    def _resolve_target(nid: str, lid: str, tag: str) -> str | None:
+        if graph.get_node(nid) is not None:
+            return nid
+        if not exact_id_only and lid and (found := graph.get_nodes_by_logical_id(str(lid))):
+            return found[-1].id
+        skipped_refs.append(f"{tag}:{nid}")
+        return None
+
     with graph.batch():
         asm_ids: list[str] = []
         for alid, atext, ckey, atags in asm_specs:
@@ -718,12 +729,8 @@ def record_structured_item(
         ev_ids: list[str] = []
         for ek, val, meta in evidence_items:
             if ek == "node":
-                if graph.get_node(val) is not None:
-                    ev_ids.append(val)
-                elif not exact_id_only and meta and graph.get_nodes_by_logical_id(str(meta)):
-                    ev_ids.append(graph.get_nodes_by_logical_id(str(meta))[-1].id)
-                else:
-                    skipped_refs.append(f"evidence:{val}")
+                if (rid := _resolve_target(val, str(meta or ""), "evidence")) is not None:
+                    ev_ids.append(rid)
             else:
                 raw_ev, ev_sha = meta
                 bref = graph.store_blob(raw_ev)
@@ -757,11 +764,50 @@ def record_structured_item(
             if latest is not None:
                 _add_edge_once(graph, rec_node.id, latest.id, "derived_from", role="revision")
         edges_wired = 0
-        for aid in dict.fromkeys(asm_ids):
+        asm_dedup = list(dict.fromkeys(asm_ids))
+        ev_dedup = list(dict.fromkeys(ev_ids))
+        for aid in asm_dedup:
             if _add_edge_once(graph, rec_node.id, aid, "used", role="assumption"):
                 edges_wired += 1
-        for eid in dict.fromkeys(ev_ids):
+        for eid in ev_dedup:
             if _add_edge_once(graph, rec_node.id, eid, "derived_from", role="evidence"):
+                edges_wired += 1
+        ref_ids: list[str] = []
+        assess_ids: list[str] = []
+        if not is_ext:
+            for r_nid, r_lid in refutes_items:
+                if (resolved_r := _resolve_target(r_nid, r_lid, "refutes")) is None or resolved_r == rec_node.id:
+                    continue
+                ref_ids.append(resolved_r)
+                if _add_edge_once(graph, rec_node.id, resolved_r, "derived_from", role="refutes"):
+                    edges_wired += 1
+                alid = f"assess:refute:{rec_node.id[:12]}:{resolved_r[:12]}"
+                prev_as = graph.get_nodes_by_logical_id(alid)
+                if prev_as:
+                    a_nd = prev_as[-1]
+                else:
+                    apay = {
+                        "kind": "assessment", "outcome": "REJECT", "basis": "DETERMINISTIC",
+                        "assumptions_reviewed": bool(asm_dedup), "project": project,
+                        "statement": f"Refutes target via {text[:120]}",
+                        "target_id": resolved_r, "evidence_node_id": rec_node.id,
+                    }
+                    a_nd = graph.add_node(logical_id=alid, payload=apay, tags=("assessment", "refutation", f"project:{project}"))
+                assess_ids.append(a_nd.id)
+                for src_e, dst_e, ekind, erole in (
+                    (a_nd.id, resolved_r, "used", "target"),
+                    (a_nd.id, rec_node.id, "used", "evidence"),
+                    *((a_nd.id, aid, "used", "assumption") for aid in asm_dedup),
+                    *((a_nd.id, eid, "used", "evidence") for eid in ev_dedup),
+                ):
+                    if _add_edge_once(graph, src_e, dst_e, ekind, role=erole):
+                        edges_wired += 1
+        dep_ids: list[str] = []
+        for d_nid, d_lid in depends_on_items:
+            if (resolved_d := _resolve_target(d_nid, d_lid, "depends_on")) is None or resolved_d == rec_node.id:
+                continue
+            dep_ids.append(resolved_d)
+            if _add_edge_once(graph, rec_node.id, resolved_d, "used", role="depends_on"):
                 edges_wired += 1
         prog_wired = ""
         if programme_ref and not is_ext:
@@ -775,7 +821,8 @@ def record_structured_item(
                 skipped_refs.append(f"programme:{programme_ref}")
     return {
         "node": rec_node, "node_id": rec_node.id, "logical_id": rec_lid, "version": version,
-        "reused": reused, "assumption_ids": list(dict.fromkeys(asm_ids)),
-        "evidence_ids": list(dict.fromkeys(ev_ids)), "programme_edge": prog_wired,
+        "reused": reused, "assumption_ids": asm_dedup, "evidence_ids": ev_dedup,
+        "refutes_ids": list(dict.fromkeys(ref_ids)), "depends_on_ids": list(dict.fromkeys(dep_ids)),
+        "assessment_ids": list(dict.fromkeys(assess_ids)), "programme_edge": prog_wired,
         "edges_wired": edges_wired, "skipped_refs": skipped_refs,
     }
