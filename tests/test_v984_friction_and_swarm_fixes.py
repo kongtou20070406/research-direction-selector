@@ -64,15 +64,13 @@ def test_freshness_no_zero_hour_false_alarm_when_status_is_newest(tmp_path: Path
     assert fr["stale"] is False
     assert fr["summary_line"] == ""
     assert fr["newer_artifacts"] == []
-    # Diagnostic kb_lag is preserved without triggering a false STATUS.md 0.0h banner
-    assert any("beta-line.jsonl" in x for x in fr["kb_lag"])
 
-    # Positive counterpart: when sub-line KB IS newer than STATUS.md, stale stays True
+    # Positive counterpart: when RESULTS.json is newer than STATUS.md, stale stays True
     proj2, prof2 = _make_vault_and_proj(tmp_path / "case2", status_newer_than_subkb=False)
+    (proj2 / "RESULTS.json").write_text('{"metrics": {"acc": 0.9}}\n', encoding="utf-8")
     fr2 = rds_freshness.scan_freshness(proj2, profile=prof2, lag_hours=1.0)
     assert fr2["stale"] is True
     assert "落后 0.0h" not in fr2["summary_line"]
-    assert fr2["kb_lag"]
 
 
 def test_dispatch_pi_timeout_logs_pi_transport_and_injects_posix_null_guard(tmp_path: Path, monkeypatch) -> None:

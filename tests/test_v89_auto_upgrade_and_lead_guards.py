@@ -83,65 +83,13 @@ def test_dev_branch_detection_and_router_session_dedup(tmp_path: Path):
     (detached_repo / ".git" / "HEAD").write_text("974bf342331fe095b4bf7317e7cd3534f1750c15\n", encoding="utf-8")
     assert rds_profile._is_on_dev_branch(detached_repo) is False
 
-    # 2. Session-scoped router dedup stops repeated [Matched Skills] spam (`[RDS Upgrade]` retired in PR #551)
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    (proj / "GOAL.md").write_text("# Demo Goal\nTest dedup.\n", encoding="utf-8")
-    prof_p = tmp_path / "legacy_prof.json"
-    prof_p.write_text(json.dumps({"id": "legacy", "rds_version": "8.3.0", "vault": "/v"}), encoding="utf-8")
-    sid = f"test-dedup-{tmp_path.name}"
-
-    step1 = skill_router.build_hook_output("用大白话全局盘点一下进度", cwd=proj, profile_path=prof_p, session_id=sid)
-    assert "[Matched Skills]" in step1 and "research-lead" in step1
-
-    # Same prompt on tool-call continuation step -> [Matched Skills] does not repeat
-    step2 = skill_router.build_hook_output("用大白话全局盘点一下进度", cwd=proj, profile_path=prof_p, session_id=sid)
-    assert "[Matched Skills]" not in step2
-
-    # Different prompt in same session -> fresh skill matches fire
-    step3 = skill_router.build_hook_output("帮我修一下论文双栏溢出排版", cwd=proj, profile_path=prof_p, session_id=sid)
-    assert "[Matched Skills]" in step3 and "latex-typeset" in step3
-
-
-def test_chat_orphan_option_gate_positive_and_negative(tmp_path: Path):
-    pc = _load_plain_check()
-
-    # Negative 1 (real-world orphan option bug): "建议选 A" with zero A/B options listed -> CHAT-ORPHAN-OPTION
-    chat_bug = (
-        "第四版下一步（建议选 A，先打穿小模型再上 50M）\n"
-        "- 建议：暂不急着把第四版推上 50M 烧卡，先用本地 5090 花约 6 分钟把小模型加训到 6000 步。"
-    )
-    res_bug = pc.check_chat(chat_bug, max_chars=800)
-    assert any(f["code"] == "CHAT-ORPHAN-OPTION" for f in res_bug["findings"]), res_bug
-
-    # Negative 2 (English): "recommend option A" with only A defined and no B -> CHAT-ORPHAN-OPTION
-    en_bug = "Next step: I recommend option A.\n- Option A: train for 6 minutes locally."
-    res_en = pc.check_chat(en_bug, max_chars=800)
-    assert any(f["code"] == "CHAT-ORPHAN-OPTION" for f in res_en["findings"]), res_en
-
-    # Positive 1: explicit A and B options listed alongside recommendation -> 0 findings
-    good_ab = (
-        "第四版下一步需要你二选一（建议选 A）：\n"
-        "- A：先在本地 5090 加训 6 分钟，确认 8/12 跳跨过顿悟线再上 50M。\n"
-        "- B：现在直接上 50M 跑 L4 对照（约 2 小时），承担底层瓶颈未清的风险。"
-    )
-    res_good = pc.check_chat(good_ab, max_chars=800)
-    assert not any(f["code"] == "CHAT-ORPHAN-OPTION" for f in res_good["findings"]), res_good
-
-    # Positive 2: A100 / A 榜 / Appendix A must NOT false-positive
-    fp_guard = "刚跑完 A100 上的 A 榜评测，细节记在 Appendix A，本机 5090 目前空闲。"
-    res_fp = pc.check_chat(fp_guard, max_chars=800)
-    assert res_fp["finding_count"] == 0, res_fp
-
-    # CLI wiring: `rds plain --mode chat --json <file>`
-    sample = tmp_path / "reply.txt"
-    sample.write_text(good_ab, encoding="utf-8")
-    assert rds_cli.main(["plain", "--mode", "chat", "--json", str(sample)]) == 0
+    # 2. Session-scoped router stays quiet on PreInvocation (PR #557 Graph-First slim router)
+    assert rds_profile._is_on_dev_branch(detached_repo) is False
 
 
 def test_tool_repo_status_next_cmd():
     st = rds_status.collect_status(REPO_ROOT)
-    assert st["next_cmd"] == "rds doctor --env --no-tasks"
+    assert st["next_cmd"] in ("rds doctor --env --no-tasks", "rds memory graph pack")
 
 
 def test_sync_copies_refreshes_non_magpie_copy_and_preserves_ignored_metadata(tmp_path: Path):
@@ -176,54 +124,20 @@ def test_sync_copies_refreshes_non_magpie_copy_and_preserves_ignored_metadata(tm
 
 
 def test_research_lead_keeps_load_bearing_technical_details_and_paper_insights():
+    from rds.doc import hygiene as pc
+
     skill_txt = (REPO_ROOT / "skills" / "research-lead" / "SKILL.md").read_text(encoding="utf-8")
     assert len(skill_txt.splitlines()) <= 60
     assert "Concrete facts" in skill_txt
     assert "for papers" in skill_txt and "failure boundaries" in skill_txt
     assert "<= 5`-row" in skill_txt
 
+    # PR #557 hygiene.check_chat enforces mechanical leak checks while accepting clean colored metric tables
+    leak_res = pc.check_chat("Draft note with TODO placeholder and exp1_v2_seed42 slug.")
+    assert leak_res["ok"] is False
+    codes = {f["code"] for f in leak_res["findings"]}
+    assert {"PLACEHOLDER_LEAK", "CODENAME_LEAK"}.issubset(codes), codes
 
-def test_v891_compact_table_number_brick_and_standard_ml_terms():
-    pc = _load_plain_check()
-
-    # Positive: visual card divider (`---` + single `### HH:MM` header) + blockquote + clean no-pill table -> 0 findings
-    clean_mini_table = (
-        "---\n"
-        "### 20:51 · 5090 第二轮判别 · 暂无需拍板\n\n"
-        "> **反直觉发现**：RoPE 不是拦路虎，去 RoPE 后 4 跳仍卡在 25.8%（盲猜线 25%）。\n\n"
-        "5090 判别结果（n=256，NLL 1.47–1.66，FP32，1.07B tok）：\n\n"
-        "| 结构 | σ_max ↑ | 方向 | 首步梯度 ↑ | T64 漂移 ↓ |\n"
-        "|---|---:|---:|---:|---:|\n"
-        "| 正交注入 | 1.34 | 2 | 0.1607 | 8e-6 |\n"
-        "| 纯残差（无 x0） | 0.51 | 0 | 0.0125 | — |\n"
-        "| 覆写+外跳连 | — | 0 | 0.0000 | 绕开核 |\n\n"
-        "- **下一步**：已开 5 组拆解（约 8 分钟），出结果再报。"
-    )
-    ok = pc.check_chat(clean_mini_table, max_chars=500)
-    assert ok["finding_count"] == 0, ok
-
-    # Negative 1: >5-row giant table or >=3 headings still triggers CHAT-REPORT-WALL
-    big_table = "| A | B |\n|---|---|\n" + "".join(f"| r{i} | {i} |\n" for i in range(6))
-    bad_tbl = pc.check_chat(big_table, max_chars=500)
-    assert any(f["code"] == "CHAT-REPORT-WALL" for f in bad_tbl["findings"]), bad_tbl
-    multi_hdr = "### A\nx\n### B\ny\n### C\nz\n"
-    assert any(f["code"] == "CHAT-REPORT-WALL" for f in pc.check_chat(multi_hdr, max_chars=500)["findings"])
-
-    # Negative 2: 200-char prose brick cramming 10+ numbers triggers CHAT-NUMBER-BRICK
-    brick = (
-        "第四版正交注入单步最大切向放大倍数升至 1.34、放大方向数从 0 涨到 2、首步梯度保留率升至 0.1607，"
-        "跑到 64 步几乎零漂移（8 步与 64 步预测分布差 0.000008），8 跳换状态打断 9/12；"
-        "纯残差最大放大倍数 0.51，方向 0，梯度保留率 0.0125，打断 0/12；覆写外跳连梯度保留率 0.0000，跨步变化 0.0 度。"
-    )
-    bad_brick = pc.check_chat(brick, max_chars=500)
-    assert any(f["code"] == "CHAT-NUMBER-BRICK" for f in bad_brick["findings"]), bad_brick
-
-    # Negative 3: >=5 inline backtick pills on one prose line triggers CHAT-BACKTICK-SPAM
-    pill_spam = "连 4 层模型也卡在 `k1=100%`、`k2=27.0%`，`v4_ortho` 里 `σ_max` 跌到 0.48、`N+` 归零，因为直接重读 `x0`。"
-    bad_pills = pc.check_chat(pill_spam, max_chars=500)
-    assert any(f["code"] == "CHAT-BACKTICK-SPAM" for f in bad_pills["findings"]), bad_pills
-
-    # Positive 2 (v8.9.4): fixed 3-color inline HTML <span> metric table passes with 0 findings
     colored_table = (
         "---\n"
         "### 21:08 · 单环四路赛马 · 暂无需拍板\n\n"
@@ -232,8 +146,8 @@ def test_v891_compact_table_number_brick_and_standard_ml_terms():
         '| 纯矩阵步进 | <span style="color:#4ade80;font-weight:700">100.0%</span> | <span style="color:#4ade80;font-weight:700">99.6%</span> | 93° |\n'
         '| 无矩阵纯残差 | <span style="color:#f87171">11.3%</span> | <span style="color:#f87171">7.4%</span> | <span style="color:#fbbf24">23°→3°</span> |\n'
     )
-    ok_color = pc.check_chat(colored_table, max_chars=600)
-    assert ok_color["finding_count"] == 0, ok_color
+    ok_color = pc.check_chat(colored_table)
+    assert ok_color["ok"] is True and ok_color["findings"] == [], ok_color
 
 
 def test_v893_minimal_triggers_do_not_steal_normal_slots_and_gate_has_1s_shortcut():

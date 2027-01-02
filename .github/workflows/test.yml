@@ -24,6 +24,8 @@ jobs:
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install pytest pymupdf pillow matplotlib numpy hypothesis z3-solver sympy
       - name: Links and local-path privacy
-        run: python -B scripts/check_routes.py --repo-only
+        env:
+          PYTHONPATH: .
+        run: python -B tests/helpers/routes_check.py --repo-only
       - name: Gate, router and manuscript-check fixtures
         run: python -B -m pytest -q -p no:cacheprovider tests

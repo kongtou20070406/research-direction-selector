@@ -23,7 +23,6 @@ from rds.memory import ctx_labels as clb  # noqa: E402
 from rds.memory import ctx_lenses as cl  # noqa: E402
 from rds.memory import ctx_line as cln  # noqa: E402
 from rds.memory import taste as tst  # noqa: E402
-from rds.solve import program_ops as pops  # noqa: E402
 
 _CLI = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py"), "memory", "graph"]
 _ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -286,12 +285,6 @@ def test_pack_wake_fts_or_delta_handoff_and_redaction(tmp_path: Path) -> None:
     # PreInvocation delta surfaces persistent @<nid[:8]> handles + TMS alert
     _mx, dlines = clb.build_graph_delta_lines(g.root, 0, limit=5)
     assert any("@" in ln for ln in dlines)
-
-    # pack_handoff_v2 auto-embeds graph_pack & seeds open_conflicts from MISMATCH/TAINTED/REOPENED/DISPUTED
-    ho = pops.pack_handoff_v2(proj, exact_next_step="spectral contraction", obelisk_session_id="s_ho")
-    assert "rds.ctx_line.v1 pack" in ho["handoff"]["graph_pack"]
-    assert "rds.ctx_line.v1 pack" in ho["kickoff_prompt"]
-    assert ho["handoff"]["epistemic"]["open_conflicts"]
 
 
 def test_graph_apply_and_run_epistemic_verdict_and_receipt(tmp_path: Path) -> None:

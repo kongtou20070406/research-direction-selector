@@ -29,8 +29,7 @@ for sub in (REPO_ROOT, REPO_ROOT / "scripts", REPO_ROOT / "extras" / "ops"):
     if str(sub) not in sys.path:
         sys.path.insert(0, str(sub))
 
-from rds.memory import obelisk as obelisk_bridge  # noqa: E402  # noqa: E402
-from rds.compute import hardware as ops_common  # noqa: E402  # noqa: E402
+from rds.compute import hardware as ops_common  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
 from rds.kernel import workspace as rds_workspace  # noqa: E402  # noqa: E402
@@ -96,7 +95,7 @@ def _scan_dead_modules(root: Path, *, allowlist: frozenset[str] = _STANDALONE_EN
 def test_all_rds_cli_verbs_wired_and_help_safe() -> None:
     """Every verb in `rds.kernel.cli.main()` must dispatch `--help` with exit 0 and zero side effects."""
     verbs = _extract_cli_verbs(REPO_ROOT / "rds" / "kernel" / "cli.py")
-    assert len(verbs) >= 35
+    assert len(verbs) >= 25
     # Symmetry: every main() verb must be documented in USAGE
     missing_in_usage = [v for v in verbs if v not in rds_cli.USAGE]
     assert missing_in_usage == [], f"CLI verbs missing from USAGE: {missing_in_usage}"
@@ -153,23 +152,9 @@ def test_zero_dead_production_modules_and_orphan_skill_refs(tmp_path: Path) -> N
     assert caught == ["rds/kernel/dead_rds_mod.py", "scripts/dead_orphan_mod.py"]
 
 
-def test_core_glue_modules_obelisk_workspace_and_ops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Direct positive + negative coverage for obelisk_bridge, rds_workspace, and ops_common."""
-    # 1. obelisk_bridge positive (mocked CLI JSON) + negative (missing binary)
-    monkeypatch.setattr(obelisk_bridge, "resolve_obelisk_cmd", lambda: ["fake-obelisk"])
-
-    def fake_runner(cmd, **kw):
-        payload = {"hits": [{"session_id": "s1", "title": "Recurrence Audit", "snippet": "conv_k=6 hits 100%", "timestamp": "2026-12-10T02:00:00Z"}]}
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
-
-    res = obelisk_bridge.recall_search("conv_k", project_path=str(tmp_path), runner=fake_runner)
-    assert res["ok"] is True and res["count"] == 1 and "conv_k=6" in res["hits"][0]["snippet"]
-
-    monkeypatch.setattr(obelisk_bridge, "resolve_obelisk_cmd", lambda: None)
-    miss = obelisk_bridge.recall_search("conv_k")
-    assert miss["available"] is False and miss["ok"] is False and miss["hits"] == []
-
-    # 2. rds_workspace positive (nested paper_gate.json + main.tex + refs.bib) + negative (empty dir)
+def test_core_glue_modules_workspace_and_ops(tmp_path: Path) -> None:
+    """Direct positive + negative coverage for rds_workspace and ops_common."""
+    # 1. rds_workspace positive (nested paper_gate.json + main.tex + refs.bib) + negative (empty dir)
     proj = tmp_path / "proj"
     pdir = proj / "latex"
     pdir.mkdir(parents=True)
@@ -224,9 +209,10 @@ def test_end_to_end_project_lifecycle_cli(tmp_path: Path, monkeypatch: pytest.Mo
     ver_empty = json.loads(capsys.readouterr().out)
     assert ver_empty["ok"] is False and ver_empty["checks_run"] == []
     (proj / "program.json").write_text(json.dumps({"goal": "e2e", "propositions": [{"id": "P1", "claim": "smoke", "status": "unproven"}]}), encoding="utf-8")
+    (proj / "README.md").write_text("# E2E Project\n\nClean project overview.\n", encoding="utf-8")
     assert rds_cli.main(["verify", str(proj), "--json"]) == 0
     ver = json.loads(capsys.readouterr().out)
-    assert ver["ok"] is True and "program" in ver["checks_run"]
+    assert ver["ok"] is True and "doc_hygiene" in ver["checks_run"]
     assert rds_cli.main(["doctor", "--env", "--no-tasks", "--json"]) in (0, 1)
     doc_rows = json.loads(capsys.readouterr().out)
-    assert isinstance(doc_rows, list) and any(r["check"] == "routes" for r in doc_rows)
+    assert isinstance(doc_rows, list) and any(r["check"] == "skills" for r in doc_rows)

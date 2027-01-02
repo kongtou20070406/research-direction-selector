@@ -234,9 +234,6 @@ def test_graph_first_session_start_wake_primary_fallback_and_legacy(
     w_primary = rt.build_session_start_wake(p_primary)
     assert "rds memory graph" in w_primary
     assert "LEGACY_NOTEBOOK_SENTINEL_1" not in w_primary
-    sig1 = rt._project_files_sig(p_primary)
-    gp.add_node(logical_id="U_primary_2", payload={"status": "unknown", "statement": "Second gap"})
-    assert rt._project_files_sig(p_primary) != sig1
 
     # 2. Fallback `.rds/graph/nodes.jsonl` also serves Graph-First wake
     p_fb = tmp_path / "proj_fallback"
@@ -247,9 +244,6 @@ def test_graph_first_session_start_wake_primary_fallback_and_legacy(
     w_fb = rt.build_session_start_wake(p_fb)
     assert "rds memory graph" in w_fb
     assert "LEGACY_NOTEBOOK_SENTINEL_2" not in w_fb
-    sig2 = rt._project_files_sig(p_fb)
-    gf.add_node(logical_id="U_fb_2", payload={"status": "unknown", "statement": "Second fallback gap"})
-    assert rt._project_files_sig(p_fb) != sig2
 
     # 3. Neither graph exists -> legacy NOTEBOOK.md fallback preserved
     p_leg = tmp_path / "proj_legacy"
@@ -449,18 +443,17 @@ def test_w3_p0_6_and_p1_4_to_8_wake_cli_and_plain_stall(
     monkeypatch.delenv("RDS_CONTEXT_GRAPH", raising=False)
     w_cjk = rds_cli._default_build_graph_wake(p_emp, max_tokens=100, max_chars=2000)
     assert "rds memory graph" in w_cjk
-    sig_pre = rt._project_files_sig(p_emp)
-    gf.add_edge(n_cjk.id, n_cjk2.id, "derived_from")
-    assert rt._project_files_sig(p_emp) != sig_pre
 
-    # P1-8: plain-text zero-to-one --mode stall --query renders Cross-Domain Analogies
+    # P1-8: zero-to-one --mode stall --query emits epistemic boundary (plain) and Cross-Domain Analogies (--json)
     monkeypatch.setenv("RDS_TRACEKB_GRAPH", str(ok_g))
     st_proc = subprocess.run(
-        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py"), "zero-to-one", "--mode", "stall", "--query", "vanishing gate collapse", "--project-root", str(p_perm)],
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py"), "zero-to-one", "--mode", "stall", "--query", "vanishing gate collapse", "--project-root", str(p_perm), "--json"],
         capture_output=True, text=True, encoding="utf-8", check=False,
     )
     assert st_proc.returncode == 0
-    assert "Cross-Domain Analogies:" in st_proc.stdout
+    st_json = json.loads(st_proc.stdout)
+    assert st_json["triggered"] is True
+    assert any(h.get("source_project") == "other_ok" for h in st_json.get("cross_domain_analogies") or [])
 
 
 def test_w3_final_5_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

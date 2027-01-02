@@ -23,10 +23,7 @@ for _p in (
 from rds.doc import fig_audit as audit_figure_taste  # noqa: E402
 from rds.doc import tex_parse as latex_text  # noqa: E402
 from rds.doc import audit_claims as manuscript_formal  # noqa: E402
-from rds.doc import audit_narrative as paper_narrative_checks  # noqa: E402
-from rds.doc import audit_prose as polish_diff  # noqa: E402
 from rds.doc import fig_render as render_html_svg  # noqa: E402
-from rds.doc import review_panel as review_panel  # noqa: E402
 from rds.doc import bib as verify_bib  # noqa: E402
 
 
@@ -170,67 +167,6 @@ def test_manuscript_formal_ci_of_and_number_provenance(tmp_path: Path):
     assert any("PROV-CI-OF-MISSING" in e for e in errs_ciof)
 
 
-def test_paper_narrative_checks_positive_and_negative():
-    # Positive: valid academic prose with [0, 1] range, \ref{fig:1}(b), TOST equivalence test, "a simple fix"
-    clean_tex = (
-        "\\begin{abstract}Scores lie in [0, 1] and improve by 8\\%.\\end{abstract}\n"
-        "\\section{Introduction}As shown in Fig.~\\ref{fig:1}(b), we study residual drift.\n"
-        "Our contributions:\\begin{itemize}\n"
-        "\\item A simple fix that cuts drift by 12\\% (Sec.~\\ref{sec:method}).\n"
-        "\\end{itemize}\n"
-        "\\section{Method}\\label{sec:method}\n"
-        "We decouple memory construction from recurrent updates before introducing any equations so the reader sees why cost stays linear in context length.\n"
-        "\\begin{equation}h_{t+1} = f(x_0, h_t).\\end{equation}\n"
-        "\\begin{figure}\\caption{Overview of the method.}\\label{fig:1}\\end{figure}\n"
-        "\\section{Results}We run a TOST equivalence test (p > 0.05; equivalence bound 0.01) showing no practical difference.\n"
-    )
-    ok = paper_narrative_checks.check_narrative_texts([("main.tex", clean_tex)])
-    assert ok["errors"] == [] and ok["warnings"] == [], ok
-
-    # Negative: runaway caption, unreferenced float, acronym clash (LR), TOST fallacy, 4-dec wall, nested brackets, math-first
-    bad_tex = (
-        "\\begin{abstract}Accuracy is 0.8123 with 95\\% CI [0.80, 0.82].\\end{abstract}\n"
-        "\\section{Introduction}We tune learning rate (LR) and fit logistic regression (LR).\n"
-        "The rest of this paper is organized as follows.\n"
-        "We report 0.8123, 0.7234, and 0.6345 across benchmarks (with nested (extra) detail).\n"
-        "Our contributions:\\begin{itemize}\n"
-        "\\item Although limited to small runs, we propose an approach without any concrete anchor here.\n"
-        "\\end{itemize}\n"
-        "\\section{Method}\n\\begin{equation}y = Wx.\\end{equation}\n"
-        "\\begin{figure}\\caption{Broken caption \\section{Leak}}\\label{fig:orphan}\\end{figure}\n"
-        "\\section{Results}The baselines achieve equivalent performance (p > 0.05).\n"
-    )
-    bad = paper_narrative_checks.check_narrative_texts([("main.tex", bad_tex)])
-    err_str = "\n".join(bad["errors"])
-    warn_str = "\n".join(bad["warnings"])
-    for code in ("LEAK-RUNAWAY-CAPTION", "SPINE-FLOAT-UNREFERENCED", "CONCEPT-SENSE-CLASH-LR", "OVERCLAIM-TOST-FALLACY"):
-        assert code in err_str, (code, bad["errors"])
-    for code in ("NARR-ABS-CI", "NARR-4DEC-WALL", "NARR-NESTED-BRACKETS", "STORY-TOC-CONTRIB-HEADER", "STORY-DEFENSIVE-CONTRIB", "SPINE-CONTRIB-NO-EVIDENCE", "SPINE-MATH-FIRST"):
-        assert code in warn_str, (code, bad["warnings"])
-
-
-# ---------------------------------------------------------------------------
-# B2: polish_diff layout stripping, verify_bib S2/offline/by-hand, review_panel visuals
-# ---------------------------------------------------------------------------
-def test_polish_diff_visual_layout_settings_and_biblatex_cites():
-    old = (
-        "\\section{Results}We cite \\parencite{smith2020} and achieve 0.82 accuracy.\n"
-        "\\includegraphics[width=0.80\\linewidth]{fig1.pdf}\n"
-    )
-    # Positive: changing layout width/spacing & multiline biblatex cite passes visual stage
-    new_layout = (
-        "\\section{Results}We cite \\parencite{\n  smith2020\n} and achieve 0.82 accuracy.\n"
-        "\\setlength{\\tabcolsep}{4pt}\\vspace{3pt}\\includegraphics[width=0.95\\linewidth]{fig1.pdf}\n"
-    )
-    ok = polish_diff.compare_texts(old, new_layout, stage="visual")
-    assert ok["passed"] is True, ok["errors"]
-
-    # Negative: sneaking an unexplained prose number still fails visual stage
-    new_bad = new_layout + "This yields 87.3 improvement.\n"
-    bad = polish_diff.compare_texts(old, new_bad, stage="visual")
-    assert bad["passed"] is False and any("PROSE_NEW_UNEXPLAINED_NUM" in e for e in bad["errors"])
-
-
 def test_verify_bib_by_hand_offline_unchecked_and_semantic_scholar_fallback(tmp_path: Path):
     assert verify_bib.surname("John Smith Jr.") == "smith"
     bib = tmp_path / "refs.bib"
@@ -257,32 +193,3 @@ def test_verify_bib_by_hand_offline_unchecked_and_semantic_scholar_fallback(tmp_
     by_id = {e["id"]: e for e in rep["entries"]}
     assert by_id["hand2025"]["via"] == "by_hand"
     assert by_id["uncached2026"]["via"] == "semantic_scholar"
-
-
-def test_review_panel_figures_sha_page_staging_and_scientisttwo_code_audit(tmp_path: Path):
-    fitz = pytest.importorskip("fitz")
-    pdir = tmp_path / "paper"
-    pdir.mkdir()
-    (pdir / "main.tex").write_text("\\begin{abstract}Clean result.\\end{abstract}\n\\section{Intro}\\parencite{\n a2024\n}.\n", encoding="utf-8")
-    doc = fitz.open()
-    pg = doc.new_page(width=300, height=200)
-    pg.insert_text((40, 60), "Figure 1 Visual Proof", fontsize=12)
-    doc.save(pdir / "main.pdf")
-    doc.close()
-
-    seen_prompts: list[str] = []
-
-    def fake_runner(cmd, **kw):
-        cwd = Path(kw["cwd"])
-        seen_prompts.append(kw.get("input", ""))
-        assert (cwd / "pages" / "page-01.png").is_file()
-        reply = json.dumps({"score_6": 4.5, "confidence": 4, "claim_alignment": "supported", "summary": "Ok", "strengths": ["Clear"], "weaknesses": [], "blockers": [], "sources_consulted": []})
-        return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
-
-    res = review_panel.run_panel(pdir, out_dir=tmp_path / "out", runner=fake_runner, history_dir=tmp_path / "hist")
-    assert res["ok"] is True and res["rendered_pages"] == 1 and len(res["figures_sha256"]) == 16
-    assert "pages/page-01.png" in seen_prompts[0]
-
-    # ScientistTwo items 10 & 11 present in code-audit prompt
-    ca_prompt = review_panel.build_code_audit_prompt(with_paper=True, file_list=["src/train.py"])
-    assert "Method-to-code parity" in ca_prompt and "Scoring symmetry" in ca_prompt

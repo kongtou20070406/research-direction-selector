@@ -1,6 +1,6 @@
 # Handoff and archive
 
-Two workflows live here: **(1) Session handoff & white-box walkthrough** (continuing in a fresh window without epistemic fossilization) and **(2) Verifiable archive bundles** (`program.py freeze/verify` SHA-256 packages across machines, collaborators, or milestones).
+Two workflows live here: **(1) Session handoff & white-box walkthrough** (continuing in a fresh window without epistemic fossilization) and **(2) Verifiable archive bundles** (`rds handoff freeze/verify` SHA-256 checkpoints across machines, collaborators, or milestones).
 
 ## Session handoff and white-box walkthrough
 
@@ -15,25 +15,17 @@ Whenever you change model/training/inference structure, accumulate `>=2` iterati
    - **`Agent Inferences`**: Working hypotheses, untested causal explanations, and provisional plans — **never promoted to `Verified Facts` by repetition** across handoffs without new evidence.
    - **`Open Conflicts`**: Unresolved contradictions, competing explanations, or active `challenges` edges in `program.json`.
    - **`Unverified Criteria` + `Exact Next Step`**: Unrun acceptance/falsification criteria, followed by the single concrete next action.
-3. **Downstream deterministic verification**: Check every handoff block with `rds program handoff-check <handoff.md> [--prev <prev_handoff.md>] [--root .] [--program program.json]` (Exit-1 on `UNGROUNDED_VERIFIED_FACT`, `DANGLING_EVIDENCE_POINTER`, `INFERENCE_FOSSILIZED`, or `UNGROUNDED_LOCKED_CLAIM`).
+3. **Downstream deterministic verification**: Verify checkpoint integrity and graph staleness with `rds handoff verify [--root .] [--checkpoint-id <id>] [--branch <branch>]` and check prose hygiene with `rds doc audit <handoff.md>`.
 
-## Archive bundle rules (`program.py freeze/verify`)
+## Archive bundle rules (`rds handoff`)
 
-Use [program.py](../scripts/program.py) when archiving a stage or transferring artifacts:
+Use `rds handoff pack/verify/freeze/status` (backed by `ctx_bus` checkpoints and `ctx_graph` SHA-256 verification) when archiving a stage or transferring artifacts:
 
-1. **Bytes are the evidence**: Every `executed`/`verified` claim names hash-verified `files`/`artifacts` in `PLAN.json`; keep `refuted` claims and `failed_approaches` with reasons.
-2. **Immutable results & explicit scope**: Never edit generated result bytes (`verify` rejects mutated files).
+1. **Bytes are the evidence**: Every verified claim links to hash-verified nodes/blobs in `.rds/context_graph/`; keep `refuted` claims and `dead_end` nodes with explicit failure boundaries.
+2. **Immutable results & explicit scope**: Never edit generated result bytes (`verify` rejects tampered graph/blob digests or stale pinned premises).
 3. **Plain researcher summary**: Open researcher handoffs with 2–3 plain sentences on status, verified results, and 1–2 concrete decisions—no raw task IDs, CLI flags, or exit codes.
 
 ```bash
-rds handoff pack --root .
+rds handoff pack --root . --goal "<goal>"
 rds handoff verify --root .
 ```
-
-## Upstream Obelisk memory & evidence bridge (`rds recall`)
-
-`rds recall` (`rds/memory/obelisk.py`) bridges local cognitive Markdown files (project `GOAL/BELIEFS/NOTEBOOK/DECISIONS` and Vault notes) directly to upstream `@obelisk-apps/cli` (`--search`, `--query`, `--attune`) without opening SQLite directly or maintaining a second database:
-
-- **Read-only retrieval & evidence provenance**: `rds recall [query]` (sessions), `rds recall memories [english query]` (`memories()` FTS5 over English `summary` + `path`), `rds recall context <uuid>` (`context()` + optional `--raw-offset`), and `rds recall file-history <path>`.
-- **Controlled `--attune` writes (dry-run by default)**: `rds recall remember <file.md> --summary "<pure English summary>" [--anchor A ...] [--apply]` and `rds recall forget <id> --reason "<why>" [--apply]`. Always validates file existence and pure-English `summary` (upstream Obelisk rejects CJK in `summary`; place CJK/ID tokens in `--anchor`) and never mutates without explicit `--apply`.
-- **Read-only reconciliation**: `rds recall sync-plan [--vault DIR] [--json]` partitions local cognitive Markdown files into `synced`, `unregistered`, and `stale_memories` (missing on disk) with zero writes.

@@ -20,7 +20,6 @@ for _p in (str(ROOT / "scripts"), str(ROOT / "skills" / "paper-write" / "scripts
 import dispatch_gpt  # noqa: E402
 from rds.compute import exec as rds_exec  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
-from rds.doc import review_panel as review_panel  # noqa: E402
 
 
 def test_run_agent_exec_accepts_none_runner_and_preserves_openai_http_fallback(tmp_path, monkeypatch):
@@ -86,37 +85,7 @@ def test_run_agent_exec_accepts_none_runner_and_preserves_openai_http_fallback(t
     assert seen_http == ["via-http"]
 
 
-def test_review_panel_and_dispatch_gpt_cli_work_with_default_none_runner(tmp_path, monkeypatch):
-    code_dir = tmp_path / "src"
-    code_dir.mkdir()
-    (code_dir / "train.py").write_text("x = 1\n", encoding="utf-8")
-    out_dir = tmp_path / "audit_out"
-
-    seen_cwds: list[Path] = []
-    audit_payload = json.dumps({
-        "soundness_5": 5.0,
-        "summary": "Clean.",
-        "issues": [],
-        "sources_consulted": [],
-    })
-
-    def fake_subprocess_run(cmd, **kw):
-        cwd = Path(kw["cwd"]).resolve()
-        seen_cwds.append(cwd)
-        assert (cwd / "code" / "src" / "train.py").is_file()
-        return subprocess.CompletedProcess(cmd, 0, stdout=audit_payload, stderr="")
-
-    monkeypatch.setattr(rds_exec.subprocess, "run", fake_subprocess_run)
-    monkeypatch.setattr(review_panel.subprocess, "run", fake_subprocess_run) if hasattr(review_panel, "subprocess") else None
-    monkeypatch.setattr(dispatch_gpt.subprocess, "run", fake_subprocess_run)
-
-    # review_panel CLI entry (passes runner=None down to run_code_audit -> _call_reviewer -> run_agent_exec)
-    rc = review_panel.main(["--mode", "code-audit", "--code", str(code_dir), "--out-dir", str(out_dir), "--model", "m"])
-    assert rc == 0
-    assert len(seen_cwds) == 1
-    assert seen_cwds[0] != code_dir.resolve()
-    assert not seen_cwds[0].exists()  # cleaned up after audit
-
+def test_dispatch_gpt_cli_work_with_default_none_runner(tmp_path, monkeypatch):
     # dispatch_gpt with default runner=None (no TypeError)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -174,7 +143,7 @@ def test_isolated_temp_dir_cleanup_and_windows_inherited_acl(tmp_path):
 
 def test_v921_paper_workflow_p0_p1_fixes(tmp_path):
     sys.path.insert(0, str(ROOT / "skills" / "latex-typeset" / "scripts"))
-    from rds.doc import bilingual as bilingual_html, layout as layout_audit, audit_narrative as pnc, audit_prose as polish_diff
+    from rds.doc import bilingual as bilingual_html, layout as layout_audit
 
     # 1. bilingual_html honors \graphicspath within allowed root
     bp = tmp_path / "bp"
@@ -184,22 +153,7 @@ def test_v921_paper_workflow_p0_p1_fixes(tmp_path):
     ctx = bilingual_html._load_project(main_b)
     assert (bp / "custom_figs").resolve() in ctx["search"]
 
-    # 2. polish_diff preserves \makecell{a \\ b} rows (`save_polish_snapshot` retired in PR #551)
-    tab_tex = "\\begin{tabular}{ll}\\toprule\n\\makecell{A \\\\ B} & 1.23 \\\\\n\\bottomrule\\end{tabular}\n"
-    facts = polish_diff.extract_facts(tab_tex)
-    assert len(facts["table_rows"]) == 1 and any("\\makecell{A \\\\ B}" in r for r in facts["table_rows"])
-
-    # 3. paper_narrative_checks does not let Appendix \ref hide unreferenced main-body float
-    app_tex = (
-        "\\documentclass{article}\\begin{document}\n"
-        "\\section{Intro}Text.\n"
-        "\\begin{figure}[t]\\caption{Hero}\\label{fig:orphan}\\end{figure}\n"
-        "\\appendix\n\\section{App}See Figure~\\ref{fig:orphan}.\n\\end{document}\n"
-    )
-    errs = pnc.check_narrative_texts([("main.tex", app_tex)])["errors"]
-    assert any("SPINE-FLOAT-UNREFERENCED" in e and "fig:orphan" in e for e in errs)
-
-    # 4. layout_audit supports icme/emnlp/tacl and aligns cvpr table caption rule
+    # 2. layout_audit supports icme/emnlp/tacl and aligns cvpr table caption rule
     assert layout_audit.VENUE_LIMITS["icme"] == 6 and layout_audit.VENUE_LIMITS["emnlp"] == 8 and layout_audit.VENUE_LIMITS["tacl"] == 10
     cvpr_tab = tmp_path / "cvpr.tex"
     cvpr_tab.write_text("\\begin{table}[t]\\begin{tabular}{l}a\\end{tabular}\\caption{Below}\\end{table}\n", encoding="utf-8")

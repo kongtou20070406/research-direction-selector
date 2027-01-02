@@ -82,8 +82,17 @@ def test_p0_3_p0_4_zero_to_one_traversal_and_duplicate_probes() -> None:
     assert reg_res["accepted"] is False
 
 
+def _load_replay_harness():
+    import importlib.util as _iu
+    spec = _iu.spec_from_file_location("replay_harness", ROOT / "tests" / "sim" / "replay_harness.py")
+    assert spec is not None and spec.loader is not None
+    mod = _iu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_p0_5_sim_consolidate_receipt_schema_and_protected_casing() -> None:
-    sim = importlib.import_module("rds.solve.sim")
+    sim = _load_replay_harness()
     cons = importlib.import_module("rds.memory.consolidate")
 
     # Exact producer -> consumer receipt parity
@@ -165,23 +174,12 @@ def test_p0_16_swarm_runner_readonly_mutation_and_git_fail_closed(tmp_path: Path
         assert errs, "swarm_runner post-turn guard must fail closed when git baseline fails"
 
 
-def test_p0_9_p0_10_p0_11_cleanroom_dispatch_and_causal_default(tmp_path: Path) -> None:
-    import inspect
-
-    cleanroom = importlib.import_module("rds.doc.cleanroom")
-    rprefix = importlib.import_module("rds.doc.review_prefix")
-
-    # P0-9: default cleanroom writer must NOT import non-existent rds.compute.exec.dispatch_worker
-    cr_src = Path(cleanroom.__file__).read_text(encoding="utf-8")
-    assert "exec.dispatch_worker" not in cr_src and 'import_module("rds.compute.exec")' not in cr_src or "dispatch_worker" not in cr_src.split("rds.compute.exec")[1][:120]
-
-    # P0-10: blind Cloze prompt sanitizer must scrub secret-like tokens before sending
-    if hasattr(rprefix, "build_cloze_prompt"):
-        p_txt = str(rprefix.build_cloze_prompt("Secret key sk-ABCDEFGHIJKLMNOP123456"))
-        assert "sk-ABCDEFGHIJKLMNOP123456" not in p_txt
-
-    # P0-11: live causal audit helper must resolve a default dispatch runner instead of failing blindly
-    assert "dispatch_fn" in inspect.signature(rprefix.run_causal_masked_audit).parameters
+def test_p0_9_hygiene_no_legacy_dispatch_import(tmp_path: Path) -> None:
+    hygiene = importlib.import_module("rds.doc.hygiene")
+    h_src = Path(hygiene.__file__).read_text(encoding="utf-8")
+    assert "exec.dispatch_worker" not in h_src
+    scrubbed = hygiene.sanitize_text_for_cleanroom("Secret key sk-ABCDEFGHIJKLMNOP123456")
+    assert "sk-ABCDEFGHIJKLMNOP123456" not in scrubbed
 
 
 def test_phase4_reaudit_new_p0_1_and_p0_1_hardening(tmp_path: Path) -> None:
@@ -242,8 +240,7 @@ def test_phase4_reaudit_new_p0_1_and_p0_1_hardening(tmp_path: Path) -> None:
 def test_phase4_reaudit_p0_3_4_5_6_memsolve_and_p1_1(tmp_path: Path, monkeypatch) -> None:
     z2o = importlib.import_module("rds.solve.zero_to_one")
     cons = importlib.import_module("rds.memory.consolidate")
-    po = importlib.import_module("rds.solve.program_ops")
-    sim = importlib.import_module("rds.solve.sim")
+    sim = _load_replay_harness()
 
     # P0-3: internal `..` segment rejected BEFORE normpath
     good_probes = [{"probe_id": f"p{i}", "input": f"x{i}", "cur_action": "a", "cand_action": "b"} for i in range(10)]
@@ -297,40 +294,18 @@ def test_phase4_reaudit_p0_3_4_5_6_memsolve_and_p1_1(tmp_path: Path, monkeypatch
     )
     assert proc_bad.returncode == 1 and json.loads(proc_bad.stdout)["accepted"] is False
 
-    # P1-1: verify_handoff_v2(with_pr=True) emits PR_PROBE_UNAVAILABLE on gh failure even when snapshot probed=False
-    hp = tmp_path / "handoff.json"
-    hp.write_text(json.dumps({
-        "schema": "rds.handoff.v2",
-        "project_root": str(tmp_path),
-        "git_head": "",
-        "dirty_files": [],
-        "pr_snapshot": {"probed": False, "open_prs": []},
-        "pr": {"probed": False, "number": 42},
-        "live_pids": [],
-        "obelisk_refs": [],
-    }), encoding="utf-8")
-    monkeypatch.setattr(po, "_probe_remote_pr", lambda *_a, **_kw: {"probed": False, "error": "timeout"})
-    vh = po.verify_handoff_v2(hp, project_root=tmp_path, with_pr=True)
-    assert vh["exit_code"] == 1 and "PR_PROBE_UNAVAILABLE" in json.dumps(vh)
 
-
-def test_phase4_reaudit_p0_7_new_p1_1_p1_4_p1_6_p1_9_p1_17(tmp_path: Path, monkeypatch) -> None:
+def test_phase4_reaudit_p0_7_new_p1_1_p1_4_p1_17(tmp_path: Path, monkeypatch) -> None:
     import inspect
 
     kcli = importlib.import_module("rds.kernel.cli")
     kstate = importlib.import_module("rds.kernel.state")
     krouter = importlib.import_module("rds.kernel.router")
-    ap = importlib.import_module("rds.doc.audit_prefix")
-    cr = importlib.import_module("rds.doc.cleanroom")
     cstate = importlib.import_module("extras.ops.colab.state")
-
-    # P0-7: _default_tracekb_worker_runner passes out_path= (not out_file=)
-    src_tk = inspect.getsource(kcli._default_tracekb_worker_runner)
-    assert "out_path=" in src_tk and "out_file=Path(" not in src_tk
 
     # NEW-P1-1: composition root registers cross-layer hooks on DEFAULT_REGISTRAR
     kcli._ensure_default_hooks()
-    for hk in ("call_reviewer_json", "dispatch_worker", "audit_human_document", "tracekb_worker_runner", "deliverable_gate", "issue_artifact_receipt"):
+    for hk in ("call_reviewer_json", "dispatch_worker", "audit_human_document", "deliverable_gate", "issue_artifact_receipt"):
         assert kstate.DEFAULT_REGISTRAR.get_hook(hk) is not None, hk
 
     # P1-4: SessionStart wake followed by distinct PreInvocation prompt at unchanged state_rev emits {}
@@ -343,16 +318,6 @@ def test_phase4_reaudit_p0_7_new_p1_1_p1_4_p1_6_p1_9_p1_17(tmp_path: Path, monke
     assert wake.strip()
     pre = krouter.build_hook_output("Analyze convergence rate", cwd=proj, session_id=sid)
     assert pre == "" or pre is None, f"Duplicate wake emitted after SessionStart: {pre!r}"
-
-    # P1-6: standalone check_prefix catches cross-sentence O(q) and undefined $x$ / $q$
-    for bad_unit in ("We need $O(q)$. Next for q we choose a value.", "We use $x$ here.", "We use $q$ here."):
-        cp = ap.check_prefix("Intro text.", bad_unit)
-        assert cp["ok"] is False or cp.get("faults"), (bad_unit, cp)
-
-    # P1-9: verb-less Entity Value swap and reused-value fabrication rejected; prose percentage allowed
-    assert cr.verify_fact_parity("A 0.91, B 0.87", "A 0.87, B 0.91")["ok"] is False
-    assert cr.verify_fact_parity("A 0.91, B 0.87", "A 0.91, B 0.87, C 0.91")["ok"] is False
-    assert cr.verify_fact_parity("A 5% drop occurs under load.", "A 5% drop occurs under load.")["ok"] is True
 
     # P1-17: sole running leased job without watcher triggers kill_remote_pg and does NOT mark_idle
     act = cstate.decide_cancel_session_action(
@@ -371,7 +336,7 @@ def test_phase4c_redteam_closures(tmp_path: Path, monkeypatch) -> None:
     krouter = importlib.import_module("rds.kernel.router")
     z2o = importlib.import_module("rds.solve.zero_to_one")
     cons = importlib.import_module("rds.memory.consolidate")
-    sim = importlib.import_module("rds.solve.sim")
+    sim = _load_replay_harness()
 
     cli_base = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py")]
     good_probes = [{"probe_id": f"p{i}", "input": f"x{i}", "cur_action": "a", "cand_action": "b"} for i in range(10)]
@@ -437,18 +402,20 @@ def test_phase4c_redteam_closures(tmp_path: Path, monkeypatch) -> None:
     )
     assert dec_ok["accepted"] is True
 
-    # P1-4: same-turn invocation_num=1 after NOTEBOOK.md edit emits non-empty update; unchanged emits ""
+    # P1-4: same-turn invocation_num=1 after graph node append emits non-empty update; unchanged emits ""
+    from rds.memory import ctx_graph as _cg_p14
     proj_nb = tmp_path / "p_nb"
     proj_nb.mkdir()
-    (proj_nb / "GOAL.md").write_text("# Goal\nTest mid-turn notebook delta.\n", encoding="utf-8")
-    (proj_nb / "NOTEBOOK.md").write_text("# NB\nInitial fact.\n", encoding="utf-8")
+    (proj_nb / "GOAL.md").write_text("# Goal\nTest mid-turn graph delta.\n", encoding="utf-8")
+    g_p14 = _cg_p14.ContextGraph(proj_nb / ".rds" / "context_graph")
+    g_p14.add_node(logical_id="init_n", payload={"status": "open", "statement": "Initial fact."})
     sid = "p1-4-midturn-sid"
     krouter.build_session_start_wake(proj_nb, session_id=sid)
     assert krouter.build_hook_output("check status", cwd=proj_nb, session_id=sid, turn_id="t1", invocation_num=0) == ""
     assert krouter.build_hook_output("check status", cwd=proj_nb, session_id=sid, turn_id="t1", invocation_num=1) == ""
-    (proj_nb / "NOTEBOOK.md").write_text("# NB\nMid-turn updated fact DELTA42.\n", encoding="utf-8")
+    g_p14.add_node(logical_id="mid_n", payload={"status": "refuted", "statement": "Mid-turn updated fact DELTA42."})
     mid_out = krouter.build_hook_output("check status", cwd=proj_nb, session_id=sid, turn_id="t1", invocation_num=1)
-    assert "DELTA42" in mid_out, f"Expected mid-turn NOTEBOOK update, got {mid_out!r}"
+    assert "DELTA42" in mid_out, f"Expected mid-turn graph delta, got {mid_out!r}"
     assert krouter.build_hook_output("check status", cwd=proj_nb, session_id=sid, turn_id="t1", invocation_num=2) == ""
 
     # P1-17: two consecutive colab cancellations stay nonterminal (running, NOT cancelled) when kill/stop fail

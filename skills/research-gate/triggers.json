@@ -41,7 +41,7 @@
   "must_read": [
     "SKILL.md"
   ],
-  "then": "Keep GOAL.md gate-free. Run `rds status --ai` silently, settle testable forks via <=5m CPU/Proofline probes first (decide reversible steps directly; ban strawman A/B), seal GPU runs (`rds program seal-run`), and calibrate 4-state outcomes.",
+  "then": "Keep GOAL.md gate-free. Run `rds status --ai` silently, settle testable forks via <=5m CPU/Proofline probes first (decide reversible steps directly; ban strawman A/B), log GPU runs (`rds memory graph run`), and calibrate 4-state outcomes.",
   "subroutes": [
     {
       "id": "handoff",
@@ -60,7 +60,7 @@
         "完整.{0,10}展示.{0,16}(?:方法|架构|流程)"
       ],
       "ref": "references/handoff-archive.md#session-handoff-and-white-box-walkthrough",
-      "then": "Present full Model + Training + Inference Mermaid diagram (tensor shapes/grad cuts) + plain walkthrough, and emit a self-contained 4-column anti-fossilization handoff (`rds program handoff-check`).",
+      "then": "Present full Model + Training + Inference Mermaid diagram (tensor shapes/grad cuts) + plain walkthrough, and emit a self-contained 4-column anti-fossilization handoff (`rds handoff verify`).",
       "cooldown_turns": 3
     },
     {

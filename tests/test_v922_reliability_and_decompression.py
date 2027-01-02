@@ -460,8 +460,8 @@ def test_p1_5_corrupt_registry_refuses_overwrite_and_init_emits_starter_files(tm
     assert any("refused to overwrite" in i for i in res_bad["issues"]), res_bad["issues"]
     assert reg_path.read_text(encoding="utf-8") == corrupt_bytes
 
-    # Starter human-facing files from README exist and never clobber user edits
-    for fname in ("GOAL.md", "BELIEFS.md", "RESULTS.json", "NOTEBOOK.md"):
+    # Starter human-facing files emitted by PR #557 init_project (BELIEFS.md retired in Graph-First) never clobber user edits
+    for fname in ("GOAL.md", "RESULTS.json", "NOTEBOOK.md"):
         assert (proj / fname).is_file(), fname
     (proj / "GOAL.md").write_text("# Custom Goal\nKeep me!\n", encoding="utf-8")
 
@@ -507,10 +507,8 @@ def test_decompressed_core_modules_have_no_semicolon_packing_or_overlong_lines()
     guarded = (
         "scripts/rds_cli.py",
         "rds/kernel/cli_ops.py",
-        "rds/doc/review_panel.py",
-        "rds/doc/review_modes.py",
-        "rds/doc/review_core.py",
-        "rds/doc/review_rubrics.py",
+        "rds/doc/review.py",
+        "rds/doc/hygiene.py",
     )
     for rel in guarded:
         p = ROOT / rel

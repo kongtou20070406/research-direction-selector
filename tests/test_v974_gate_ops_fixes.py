@@ -35,8 +35,6 @@ from extras.ops.colab import state as colab_hub_guards  # noqa: E402
 import colab_runtime  # noqa: E402
 import data_shortcut_probe  # noqa: E402
 from rds.compute import hardware as ops_common  # noqa: E402
-from rds.doc import audit_plain as plain_check  # noqa: E402
-import program  # noqa: E402
 from rds.solve import symbolic as symbolic_checks  # noqa: E402
 import torch_guard  # noqa: E402
 
@@ -359,44 +357,6 @@ def test_p1_torch_guard_fixes(tmp_path: Path) -> None:
     assert torch_guard.check_causal_blindness(lambda st, act: act * 2.0, s, a1)["ok"] is False
     a4 = torch.randn(2, 4, 3)
     assert torch_guard.check_causal_blindness(lambda st, act: act * 2.0, s, a4)["ok"] is True
-
-
-# ---------------------------------------------------------------------------
-# 9. P1: plain_check p < 10^{-4}, Acknowledgements, missing file exit 2
-# ---------------------------------------------------------------------------
-
-
-def test_p1_plain_check_pval_ack_and_missing_file(tmp_path: Path) -> None:
-    # (1) p < 10^{-4} is significant (zero FP), p < 10^{-1} (0.1) still flags
-    sig_txt = "Our method significantly outperforms the baseline ($p < 10^{-4}$, 95% CI [1.2, 2.4])."
-    res_sig = plain_check.check_prose(sig_txt)
-    assert not any(f["code"] == "RHET-UNSUPPORTED-SIGNIFICANT" for f in res_sig["findings"])
-
-    nonsig_txt = "Our method significantly outperforms the baseline ($p < 10^{-1}$)."
-    res_nonsig = plain_check.check_prose(nonsig_txt)
-    assert any(f["code"] == "RHET-UNSUPPORTED-SIGNIFICANT" for f in res_nonsig["findings"])
-
-    # (2) British \section*{Acknowledgements} triggers ARR-ANONYMITY-LEAK unless guarded
-    uk_tex = (
-        "\\documentclass{article}\n\\begin{document}\n"
-        "\\section{Introduction}\nBody text with limitation discussion.\n"
-        "\\section{Method}\nMethod text.\n"
-        "\\section{Experiments}\nResults text.\n"
-        "\\section*{Acknowledgements}\nWe thank Grant X.\n"
-        "\\end{document}\n"
-    )
-    res_uk = plain_check.check_prose(uk_tex)
-    assert any(f["code"] == "ARR-ANONYMITY-LEAK" for f in res_uk["findings"])
-
-    uk_guarded = uk_tex.replace("\\section*{Acknowledgements}", "\\ifaclfinal\n\\section*{Acknowledgements}\n\\fi")
-    res_uk_ok = plain_check.check_prose(uk_guarded)
-    assert not any(f["code"] == "ARR-ANONYMITY-LEAK" for f in res_uk_ok["findings"])
-
-    # (3) Nonexistent file returns exit 2 for prose and chat modes via `rds.doc.cli.main_plain`
-    ghost = tmp_path / "does_not_exist.tex"
-    _mp = __import__("rds.doc.cli", fromlist=["main_plain"]).main_plain
-    assert _mp(["--mode", "prose", str(ghost)]) == 2
-    assert _mp(["--mode", "chat", str(ghost)]) == 2
 
 
 # ---------------------------------------------------------------------------

@@ -47,7 +47,7 @@ Always run Python with `-B` and `PYTHONDONTWRITEBYTECODE=1` so the repository st
 PYTHONDONTWRITEBYTECODE=1 python -B -m pip install --no-deps --no-build-isolation -e .
 
 # 1. Route, link & cross-skill collision checks
-PYTHONDONTWRITEBYTECODE=1 python -B scripts/check_routes.py --repo-only
+PYTHONDONTWRITEBYTECODE=1 python -B tests/helpers/routes_check.py --repo-only
 
 # 2. Fast charter, leak & dead-branch gates
 PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -p no:cacheprovider -q \

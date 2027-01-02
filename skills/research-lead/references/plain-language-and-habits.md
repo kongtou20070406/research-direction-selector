@@ -116,7 +116,7 @@ Plain language cuts **engineering noise** (terminal logs, retries, path hunting,
 
 ## 4. Prose Honesty Audit & Machine-Draft Habit Reference (`rds plain`)
 
-`rds plain --mode prose` (`rds/doc/audit_plain.py`) builds 4 line-preserving views (prose, stat, link, sections; auto-detecting LaTeX vs plain/Markdown so plain `%` is never stripped) and checks high-signal **blockers/warnings** (long-sentence runs, unsupported `significantly`, evasive spin, boundary honesty, and ACL ARR `Limitations` & anonymity; AI-slop clichés live in `rds/doc/audit_narrative.py` to avoid duplicate alerts). The 28 empirical habits below (derived in `ml-paper-audit` by diffing a 24,000-word machine-written draft against human ML papers) serve as human editing reference:
+`rds plain --mode prose` (`rds/doc/hygiene.py`) runs mechanical document hygiene checks (credentials, host paths, placeholders, broken links/refs, and prose-table parity; prior plain-prose and narrative auditors were consolidated into `rds/doc/hygiene.py`). The 28 empirical habits below (derived in `ml-paper-audit` by diffing a 24,000-word machine-written draft against human ML papers) serve as human editing reference:
 
 | # | Avoid | Use instead |
 |---|---|---|

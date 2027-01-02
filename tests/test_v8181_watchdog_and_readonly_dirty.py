@@ -235,61 +235,10 @@ def test_defaults_cli_forwarding_and_openai_http_zero_timeout(tmp_path, monkeypa
     assert "--allow-dirty" in captured_argv
 
 
-def test_reader_mode_unclamped_timeout_and_streaming_never_truncates_live_output(tmp_path, monkeypatch):
-    pw_dir = str(ROOT / "skills" / "paper-write" / "scripts")
-    if pw_dir not in sys.path:
-        sys.path.insert(0, pw_dir)
+def test_harness_watchdog_streaming_never_truncates_live_output(tmp_path, monkeypatch):
     from rds.compute import harness as rds_harness
-    from rds.doc import review_panel as review_panel
 
-    # 1. review_panel CLI --mode reader no longer clamps timeout to 360s; defaults to 0 (streaming) and forwards --idle-timeout
-    seen_reader_kw: list[dict] = []
-
-    def _fake_run_reader(target, **kw):
-        seen_reader_kw.append(dict(kw))
-        return {"mode": "reader", "ok": True, "stall_count": 0, "blocking_count": 0, "front": {"ok": True}, "body": {"ok": True}, "stalls": []}
-
-    monkeypatch.setattr(review_panel, "run_reader", _fake_run_reader)
-    tex = tmp_path / "main.tex"
-    tex.write_text("\\documentclass{article}\\begin{document}Hi.\\end{document}\n", encoding="utf-8")
-
-    assert review_panel.main([str(tex), "--mode", "reader", "--out-dir", str(tmp_path / "o1")]) == 0
-    assert seen_reader_kw[-1]["timeout"] == 0
-    assert seen_reader_kw[-1]["idle_timeout"] is __import__("rds.doc.review_core", fromlist=["*"]).UNSET_IDLE_TIMEOUT
-
-    assert review_panel.main([str(tex), "--mode", "reader", "--timeout", "1200", "--idle-timeout", "420", "--out-dir", str(tmp_path / "o2")]) == 0
-    assert seen_reader_kw[-1]["timeout"] == 1200
-    assert seen_reader_kw[-1]["idle_timeout"] == 420
-
-    # 2. End-to-end review_panel._call_reviewer_ex keeps actively streaming subprocess alive beyond idle window (timeout=0)
-    streamer = (
-        "from pathlib import Path; import sys, time\n"
-        "for i in range(7):\n"
-        "    print(f'reasoning-step-{i}', file=sys.stderr, flush=True)\n"
-        "    time.sleep(0.3)\n"
-        "Path(sys.argv[1]).write_text('{\"ok\": true}', encoding='utf-8')\n"
-    )
-    out_f = tmp_path / "rev_out.json"
-    _re = __import__("rds.compute.exec", fromlist=["*"])
-    monkeypatch.setattr(_re, "detect_provider_backend", lambda *a, **k: "codex")
-    monkeypatch.setattr(
-        _re,
-        "build_codex_exec_cmd",
-        lambda **kw: [*_py_cmd(streamer), str(kw["out_file"])],
-    )
-    ok_s, text_s, _ = __import__("rds.doc.review_core", fromlist=["call_reviewer_text"]).call_reviewer_text(
-        "read paper",
-        cwd=tmp_path,
-        model="codex/gpt-6.3-astra",
-        effort="high",
-        out_file=out_f,
-        timeout=0,
-        idle_timeout=1.5,
-        runner=None,
-    )
-    assert ok_s is True and '"ok": true' in text_s
-
-    # 3. rds_harness._exec_cmd uses streaming watchdog (active output survives; silent hang raises IdleTimeoutExpired)
+    # rds_harness._exec_cmd uses streaming watchdog (active output survives; silent hang raises IdleTimeoutExpired)
     spawned_pids: list[int] = []
     h_stream = (
         "import json, sys, time\n"

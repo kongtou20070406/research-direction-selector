@@ -1,4 +1,4 @@
-"""Read-only stack health & ledger freshness (`rds doctor`)."""
+"""Read-only stack health, ledger freshness, CLI shim installer, and project init (`rds doctor`)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,23 +22,24 @@ sys.dont_write_bytecode = True
 
 import rds.kernel.fs as _fs
 import rds.kernel.profile as _profile
-import rds.kernel.routes_check as _routes_check
-import rds.kernel.sync as _sync
+import rds.kernel.sync as _sync_mod
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-_FRESH_SKIP_DIRS = frozenset({
-    ".git", "__pycache__", ".pytest_cache", ".gate_cache", ".worktrees", ".rds",
-    "node_modules", "venv", ".venv", "checkpoints", "wandb", "dist", "build",
-})
-_FRESH_NOISE_PREFIXES = ("prompt_", "manifest_", "paper_gate_report", "template")
+REPO_ROOT = REPO = Path(__file__).resolve().parents[2]
+rds_profile = _profile
+write_local_profile, upgrade_local_profile = _profile.write_local_profile, _profile.upgrade_local_profile
+_auto_detect_frontier_worker = _profile._auto_detect_frontier_worker
+AGENT_DIRS = (".claude/skills", ".codex/skills", ".gemini/config/skills", ".agents/skills")
 _MAX_SCAN_BYTES = 2 * 1024 * 1024
 _HARD_GATE_TOKEN_RE = re.compile(r"\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest)\b", re.I)
 GOAL_GATE_LINE_RE = re.compile(r"(?:\b(?:card_gate|paper_gate|prereg\.launch\.sealed|pytest|hard\s*gate)\b|硬门槛|硬性关口|门禁)", re.I)
 _NEGATED_GATE_RE = re.compile(
     r"(?:不作为|并非|不是|非阻断|无|免|跳过|严禁作为|not\s+a|no\s+workflow|never\s+a|exempt\s+from)"
-    r".{0,24}(?:硬门槛|硬性关口|门禁|hard\s*gate|workflow\s*gate|gate)",
-    re.I,
+    r".{0,24}(?:硬门槛|硬性关口|门禁|hard\s*gate|workflow\s*gate|gate)", re.I,
 )
+
+
+def _sync():
+    return _sync_mod
 
 
 def _try_import(mod_name: str) -> Any | None:
@@ -46,8 +49,40 @@ def _try_import(mod_name: str) -> Any | None:
         return None
 
 
+def skills(repo: Path = REPO) -> list[str]:
+    return sorted(p.name for p in (repo / "skills").iterdir() if (p / "SKILL.md").is_file())
+
+
+def plan(home: Path, repo: Path = REPO, magpie: Path | None = None) -> list[tuple[str, Path, Path]]:
+    dirs = [home / ".agents" / "skills"] if magpie else [home / d for d in AGENT_DIRS if (home / d).is_dir()]
+    out = []
+    for name in skills(repo):
+        target = repo / "skills" / name
+        for d in dirs:
+            link = d / name
+            act = {"linked": "ok", "missing": "link"}.get(_sync_mod.link_state(link, target), "skip-existing")
+            if magpie and (home / ".config" / "magpie" / "library" / "skills" / name).exists():
+                act = "ok"
+            out.append((act, link, target))
+    return out
+
+
+def apply(steps: list[tuple[str, Path, Path]], magpie: Path | None, repo: Path = REPO) -> int:
+    handed = []
+    for action, link, target in steps:
+        if action == "link":
+            _sync_mod.make_link(link, target)
+            handed.append(link.name)
+            print(f"linked {link} -> {target}")
+        elif action == "skip-existing":
+            print(f"left alone {link}: a folder with this name exists; compare it with {target} before replacing it")
+    if magpie and handed:
+        subprocess.run([str(magpie), "library", "skill", "hand-over", *handed], check=False)
+    _sync_mod.install_hook(repo)
+    return 0
+
+
 def find_goal_gate_lines(text: str) -> list[dict]:
-    """Return GOAL.md lines mixing workflow gates, ignoring explicit negated disclaimers."""
     return [
         {"line": i, "text": r.strip()[:120]}
         for i, r in enumerate(text.splitlines(), 1)
@@ -55,338 +90,196 @@ def find_goal_gate_lines(text: str) -> list[dict]:
     ]
 
 
-def read_jsonl_tail(path: Path, *, max_bytes: int = 2 * 1024 * 1024, max_lines: int = 2000) -> tuple[list[dict], bool]:
-    """Bounded tail reader for JSONL ledgers (<=max_bytes and <=max_lines); returns `(rows, truncated)`."""
+def read_jsonl_tail(path: Path, *, max_bytes: int = _MAX_SCAN_BYTES, max_lines: int = 2000) -> tuple[list[dict], bool]:
     try:
         st = os.lstat(path)
         if path.is_symlink() or _fs.stat_is_reparse_or_link(st, str(path)) or not path.is_file():
             return [], False
-        truncated = st.st_size > max_bytes
+        trunc = st.st_size > max_bytes
         with path.open("rb") as fh:
-            if truncated:
+            if trunc:
                 fh.seek(st.st_size - max_bytes)
-            raw = fh.read(max_bytes).decode("utf-8-sig" if not truncated else "utf-8", errors="replace")
+            raw = fh.read(max_bytes).decode("utf-8-sig" if not trunc else "utf-8", errors="replace")
     except OSError:
         return [], False
-    if truncated:
-        raw = raw.split("\n", 1)[1] if "\n" in raw else ""
-    lines = raw.splitlines()
+    lines = (raw.split("\n", 1)[1] if "\n" in raw else "" if trunc else raw).splitlines() if trunc else raw.splitlines()
     if len(lines) > max_lines:
-        lines, truncated = lines[-max_lines:], True
+        lines, trunc = lines[-max_lines:], True
     rows: list[dict] = []
     for ln in lines:
         if ln.strip():
             with contextlib.suppress(ValueError):
                 if isinstance(obj := json.loads(ln), dict):
                     rows.append(obj)
-    return rows, truncated
+    return rows, trunc
 
 
-def _fmt_ts(ts: float) -> str:
-    return dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
-
-
-def _fmt_iso(ts: float) -> str:
-    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
-
-
-def _is_fresh_noise(p: Path) -> bool:
-    low = p.name.lower()
-    if low.startswith(_FRESH_NOISE_PREFIXES) or low in ("readme.md", "license", "changelog.md", "number_provenance.json"):
-        return True
-    try:
-        return p.stat().st_size > _MAX_SCAN_BYTES
-    except OSError:
-        return True
-
-
-def _extract_artifact_headline(p: Path) -> str:
-    try:
-        raw = p.read_text(encoding="utf-8-sig", errors="replace")[:4096]
-    except OSError:
-        return ""
-    if p.suffix.lower() == ".md":
-        title = ""
-        for ln in raw.splitlines()[:20]:
-            s = ln.strip()
-            if not s or s.startswith(("<!--", "---")):
-                continue
-            if s.startswith("#"):
-                return s.lstrip("#").strip()[:110]
-            if not title and len(s) >= 8:
-                title = s
-        return title[:110]
-    if p.suffix.lower() == ".json":
-        with contextlib.suppress(ValueError):
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                for k in ("headline", "summary"):
-                    val = obj.get(k)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()[:110]
-                parts = [f"{k}={obj[k]}" for k in ("verdict", "status", "best_model", "pass", "ok") if k in obj and not isinstance(obj[k], (dict, list))]
-                if parts:
-                    return ", ".join(parts)[:110]
-    return ""
-
-
-def _collect_primary_artifacts(root: Path) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    seen: set[Path] = set()
-
-    def _add(p: Path, kind: str, bucket: str) -> None:
-        with contextlib.suppress(OSError):
-            rp = p.resolve()
-            if rp in seen or not rp.is_file() or (st := rp.stat()).st_size > _MAX_SCAN_BYTES:
-                return
-            seen.add(rp)
-            items.append({
-                "path": rp.relative_to(root).as_posix() if (root in rp.parents or rp == root) else rp.name,
-                "abs_path": str(rp), "kind": kind, "bucket": bucket,
-                "mtime": float(st.st_mtime), "mtime_str": _fmt_ts(st.st_mtime),
-            })
-
-    if (cards_dir := root / "cards").is_dir():
-        for p in cards_dir.glob("*.md"):
-            if not _is_fresh_noise(p):
-                _add(p, "card", "cards")
-    doc_dirs = [root / "docs", *(p for p in (root / "experiments").glob("*/docs") if p.is_dir())] if (root / "experiments").is_dir() else [root / "docs"]
-    for d in doc_dirs:
-        if d.is_dir():
-            for p in d.glob("*.md"):
-                if not _is_fresh_noise(p):
-                    _add(p, "doc", f"doc:{d.parent.name}")
-    if (ro_dir := root / "research_outputs").is_dir():
-        for p in ro_dir.rglob("*.md"):
-            rel_parts = p.relative_to(ro_dir).parts
-            if not any(part in _FRESH_SKIP_DIRS for part in rel_parts[:-1]) and not _is_fresh_noise(p):
-                _add(p, "report", f"report:{rel_parts[0] if len(rel_parts) > 1 else 'root'}")
+def scan_freshness(project_root: Path, *, profile: dict[str, Any] | None = None, lag_hours: float = 1.0, max_newer: int = 4) -> dict[str, Any]:
+    del profile
+    root, arts = Path(project_root).expanduser().resolve(), []
+    specs = ((root / "cards", "*.md", "card"), (root / "results", "*.json", "results"), (root / "scratch", "*.json", "results"))
+    cands = [(p, k) for d, pat, k in specs if d.is_dir() for p in d.glob(pat)]
     if (root / "RESULTS.json").is_file():
-        _add(root / "RESULTS.json", "results", "results:root")
-    if (res_dir := root / "results").is_dir():
-        for p in res_dir.rglob("*.json"):
-            if not any(part in _FRESH_SKIP_DIRS for part in p.relative_to(res_dir).parts[:-1]) and not _is_fresh_noise(p):
-                _add(p, "results", f"results:{p.relative_to(res_dir).parts[0]}")
-    if (exp_dir := root / "experiments").is_dir():
-        for sub in exp_dir.iterdir():
-            if not sub.is_dir() or sub.name in _FRESH_SKIP_DIRS:
-                continue
-            for rd in [sub / "results", *(d / "results" for d in sub.iterdir() if d.is_dir() and d.name not in _FRESH_SKIP_DIRS)]:
-                if rd.is_dir():
-                    for p in rd.glob("*.json"):
-                        if not _is_fresh_noise(p):
-                            _add(p, "results", f"exp:{sub.name}")
-    if (scratch_dir := root / "scratch").is_dir():
-        for p in scratch_dir.glob("*.json"):
-            if not _is_fresh_noise(p):
-                _add(p, "results", "scratch")
-    for rel in ("knowledge.jsonl", "ledger/knowledge.jsonl", ".rds/knowledge.jsonl"):
-        if (kp := root / rel).is_file():
-            _add(kp, "kb", f"kb:{kp.stem}")
-    return items
-
-
-def _select_diverse_newer(items: list[dict[str, Any]], cutoff_ts: float, max_items: int) -> list[dict[str, Any]]:
-    newer = sorted((it for it in items if it["mtime"] > cutoff_ts), key=lambda it: it["mtime"], reverse=True)
-    picked: list[dict[str, Any]] = []
-    seen_buckets: set[tuple[str, str]] = set()
-    used_paths: set[str] = set()
-    for it in newer:
-        key = (it["kind"], it["bucket"])
-        if key not in seen_buckets:
-            seen_buckets.add(key)
-            used_paths.add(it["abs_path"])
-            picked.append(it)
-            if len(picked) >= max_items:
-                return picked
-    for it in newer:
-        if it["abs_path"] not in used_paths:
-            used_paths.add(it["abs_path"])
-            picked.append(it)
-            if len(picked) >= max_items:
-                break
-    return picked
-
-
-def _norm_key(raw: str | Path) -> str:
-    p = Path(str(raw).strip()).expanduser()
-    try:
-        s = str(p.resolve()) if p.exists() else str(p)
-    except OSError:
-        s = str(p)
-    s = s.replace("\\", "/").rstrip("/")
-    return s.lower() if os.name == "nt" else s
-
-
-def _shared_subline_kbs(root: Path, prof: dict[str, Any]) -> list[tuple[str, bool, Path]]:
-    raw_v = prof.get("vault")
-    if not isinstance(raw_v, str) or not raw_v.strip():
-        return []
-    vault = Path(raw_v.strip()).expanduser()
-    data_dir = next((vault / rel for rel in (Path("知识库") / "_数据", Path("knowledge") / "_data") if (vault / rel).is_dir()), None)
-    if data_dir is None:
-        return []
-    reg_file = next((data_dir / fn for fn in ("项目.json", "projects.json") if (data_dir / fn).is_file()), None)
-    reg = _fs.read_json_safe(reg_file) if reg_file else None
-    if not isinstance(reg, dict):
-        return []
-    tkey, out = _norm_key(root), []
-    for name, cfg in reg.items():
-        if not isinstance(cfg, dict) or str(cfg.get("status") or "active").lower() not in ("active", ""):
-            continue
-        rstr = str(cfg.get("root") or "").strip()
-        srcs = [str(s) for s in (cfg.get("sources") or []) if isinstance(s, str) and s.strip()]
-        if (_norm_key(rstr) if rstr else "") != tkey and not any(_norm_key(s) == tkey or _norm_key(s).startswith(tkey + "/") for s in srcs):
-            continue
-        if (kb := data_dir / f"{name}.jsonl").is_file():
-            out.append((str(name), bool(rstr and Path(rstr).name.lower() == str(name).lower()), kb.resolve()))
-    return out
-
-
-def scan_freshness(
-    project_root: Path, *, profile: dict[str, Any] | None = None, lag_hours: float = 1.0, max_newer: int = 4,
-) -> dict[str, Any]:
-    """Compare top-level ledgers against primary artifacts and shared-root sub-line KBs."""
-    root = Path(project_root).expanduser().resolve()
-    prof = profile if isinstance(profile, dict) else (_profile.load_profile() or {})
-    artifacts = _collect_primary_artifacts(root)
-    newest_ts = max((it["mtime"] for it in artifacts), default=0.0)
-    ledgers: dict[str, float] = {}
-    for fn in ("STATUS.md", "BELIEFS.md", "NOTEBOOK.md", "program.json"):
-        if (p := root / fn).is_file():
-            with contextlib.suppress(OSError):
-                ledgers[fn] = float(p.stat().st_mtime)
-    ref_name = "STATUS.md" if "STATUS.md" in ledgers else (max(ledgers, key=ledgers.get) if ledgers else "")
-    ref_ts = ledgers.get(ref_name, 0.0)
-    lag_sec = max(0.0, float(lag_hours)) * 3600.0
-    stale_ledgers = sorted(
-        (
-            {"file": fn, "mtime": _fmt_iso(lts), "mtime_short": _fmt_ts(lts), "lag_hours": round((newest_ts - lts) / 3600.0, 1)}
-            for fn, lts in ledgers.items() if newest_ts > 0.0 and (newest_ts - lts) >= lag_sec
-        ),
-        key=lambda x: x["lag_hours"], reverse=True,
-    )
-    newer_picked = _select_diverse_newer(artifacts, ref_ts + lag_sec, max_newer) if (ref_ts > 0.0 and newest_ts > ref_ts + lag_sec) else []
-    shared_kbs = _shared_subline_kbs(root, prof)
-    kb_lag, active_kb_lag = [], []
-    primary_kb = next((kp for _, is_p, kp in shared_kbs if is_p), None)
-    if primary_kb is not None:
-        pkb_ts = primary_kb.stat().st_mtime
-        for _, is_p, skp in shared_kbs:
-            if not is_p:
-                skp_ts = skp.stat().st_mtime
-                if skp_ts - pkb_ts >= lag_sec:
-                    msg = f"{skp.name}({_fmt_ts(skp_ts)}) > {primary_kb.name}({_fmt_ts(pkb_ts)})"
-                    kb_lag.append(msg)
-                    if ref_ts <= 0.0 or skp_ts > ref_ts + lag_sec:
-                        active_kb_lag.append(msg)
-    is_stale = bool(newer_picked) or bool(active_kb_lag)
-    ref_lag_h = round((newest_ts - ref_ts) / 3600.0, 1) if (ref_ts > 0.0 and newest_ts > ref_ts) else 0.0
-    summary_line = ""
-    if is_stale:
-        top_refs = ", ".join(f"{Path(it['path']).name}({it['mtime_str']})" for it in newer_picked[:4])
-        if top_refs:
-            head = f"{ref_name}({_fmt_ts(ref_ts)}) 落后 {ref_lag_h:.1f}h" if ref_name else "顶层台账滞后"
-            summary_line = f"{head}；先核更新一手产物: {top_refs}"
-        elif active_kb_lag:
-            summary_line = f"子线知识库未并回主线: {'; '.join(active_kb_lag[:2])}"
+        cands.append((root / "RESULTS.json", "results"))
+    for p, kind in cands:
+        with contextlib.suppress(OSError):
+            if p.is_file() and (st := p.stat()).st_size <= _MAX_SCAN_BYTES:
+                mt = float(st.st_mtime)
+                arts.append({"path": p.relative_to(root).as_posix(), "kind": kind, "mtime": dt.datetime.fromtimestamp(mt).strftime("%m-%d %H:%M"), "ts": mt})
+    ledgers = {fn: float((root / fn).stat().st_mtime) for fn in ("STATUS.md", "BELIEFS.md", "NOTEBOOK.md") if (root / fn).is_file()}
+    ref = "STATUS.md" if "STATUS.md" in ledgers else (max(ledgers, key=ledgers.get) if ledgers else "")
+    ref_ts, newest_ts = ledgers.get(ref, 0.0), max((a["ts"] for a in arts), default=0.0)
+    newer = sorted((a for a in arts if ref_ts > 0.0 and a["ts"] > ref_ts + max(0.0, float(lag_hours)) * 3600.0), key=lambda x: x["ts"], reverse=True)[:max_newer]
+    lag_h = round((newest_ts - ref_ts) / 3600.0, 1) if (ref_ts > 0.0 and newest_ts > ref_ts) else 0.0
+    summary = f"{ref} 落后 {lag_h:.1f}h; newer: {', '.join(Path(a['path']).name for a in newer)}" if newer else ""
     return {
-        "stale": is_stale, "ref_ledger": ref_name, "ref_lag_hours": ref_lag_h,
-        "max_lag_hours": max((x["lag_hours"] for x in stale_ledgers), default=0.0),
-        "stale_ledgers": stale_ledgers,
-        "newer_artifacts": [
-            {"path": it["path"], "kind": it["kind"], "mtime": it["mtime_str"], "mtime_iso": _fmt_iso(it["mtime"]), "headline": _extract_artifact_headline(Path(it["abs_path"]))}
-            for it in newer_picked
-        ],
-        "shared_sublines": [nm for nm, is_p, _ in shared_kbs if not is_p],
-        "kb_lag": kb_lag, "hub_stale": False, "hub_mtime": "", "summary_line": summary_line,
+        "stale": bool(newer), "ref_ledger": ref, "ref_lag_hours": lag_h,
+        "newer_artifacts": [{k: a[k] for k in ("path", "kind", "mtime")} for a in newer], "summary_line": summary,
     }
 
 
-def _check_skills() -> tuple[str, str]:
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = int(_sync.status() or 0)
-        return ("OK", "installed links and copies match") if rc == 0 else ("WARN", "skill mirrors out of sync; run `rds sync`")
-    except SystemExit as exc:
-        return ("OK", "installed links and copies match") if int(exc.code or 0) == 0 else ("WARN", "skill mirrors out of sync")
-    except Exception as exc:
-        return ("WARN", f"sync check error: {exc}")
+def install_global_cli_shim(
+    repo: Path = REPO, bin_dir: Path | None = None, *, home: Path | None = None, platform_name: str | None = None, python_exe: str | None = None,
+) -> dict[str, Any]:
+    target_dir = Path(bin_dir) if bin_dir is not None else ((Path(home) if home is not None else Path.home()) / ".local" / "bin")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    is_win, py, cli_p = ((platform_name if platform_name is not None else os.name) == "nt"), str(python_exe or sys.executable), str(Path(repo).resolve() / "scripts" / "rds_cli.py")
+    if is_win:
+        shim = target_dir / "rds.cmd"
+        shim.write_bytes(f'@echo off\r\nset PYTHONDONTWRITEBYTECODE=1\r\n"{py}" -E -s -X utf8 -B "{cli_p}" %*\r\n'.encode("utf-8"))
+    else:
+        shim = target_dir / "rds"
+        shim.write_text(f'#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE=1\nexec {shlex.quote(py)} -E -s -X utf8 -B {shlex.quote(cli_p)} "$@"\n', encoding="utf-8", newline="\n")
+        with contextlib.suppress(OSError):
+            shim.chmod(0o755)
+    norm_t = os.path.normcase(str(target_dir.resolve()))
+    on_path = any(
+        os.path.normcase(str(Path(e).expanduser().resolve())) == norm_t
+        for e in os.environ.get("PATH", "").split(os.pathsep) if e.strip() and os.path.exists(os.path.expanduser(e))
+    )
+    hint = f"`rds` is ready on PATH ({shim})" if on_path else f"add {target_dir} to your PATH to run `rds`"
+    return {"ok": True, "shim_path": str(shim), "bin_dir": str(target_dir), "on_path": on_path, "hint": hint}
 
 
-def _check_routes() -> tuple[str, str]:
-    try:
-        errs = _routes_check.run_checks()
-        return ("OK", "repo link and path checks passed") if not errs else ("FAIL", f"{len(errs)} route/contract error(s): {errs[0][:90]}")
-    except Exception as exc:
-        return ("FAIL", str(exc))
+def init_project(
+    project_dir: Path, *, name: str, mode: str, vault: Path | None = None, role: str = "research",
+    paper_dir: Path | None = None, shared_repo: Path | None = None, memory_dir: Path | None = None, repo: Path = REPO,
+) -> dict[str, Any]:
+    del repo
+    if mode not in ("probe", "paper", "program") or role not in ("research", "tool"):
+        raise ValueError(f"unsupported mode/role: {mode}/{role}")
+    proj, k_paths, reg_path, reg_issues = project_dir.resolve(), [], None, []
+    proj.mkdir(parents=True, exist_ok=True)
+    if (vroot := vault.resolve() if vault is not None else None) is not None:
+        ddir = vroot / "知识库" / "_数据"
+        ddir.mkdir(parents=True, exist_ok=True)
+        if not (cross := ddir / "跨项目.jsonl").exists():
+            cross.write_text("", encoding="utf-8")
+        k_paths.append(cross.as_posix())
+        if (lkb := ddir / f"{name}.jsonl").is_file():
+            k_paths.append(lkb.as_posix())
+    if not (nb := proj / "NOTEBOOK.md").exists():
+        nb.write_text("# Project Notebook\n\n## Verified Core Mechanisms\n- (TBD)\n", encoding="utf-8")
+    bp = proj / ".agents" / "brief.json"
+    if not bp.is_file() or not bp.read_text(encoding="utf-8").strip():
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        cfg = {"project": name, "mode": mode, "notebook": "NOTEBOOK.md", "knowledge": k_paths, **({"memory_dir": memory_dir.resolve().as_posix()} if memory_dir else {})}
+        bp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if role == "research":
+        res_j = json.dumps({"project": name, "mode": mode, "metrics": {}}, indent=2) + "\n"
+        for fn, body in (("GOAL.md", f"# {name} — Research Goal\n\n- Mode: `{mode}`\n"), ("RESULTS.json", res_j)):
+            if not (fp := proj / fn).exists():
+                fp.write_text(body, encoding="utf-8")
+    if vroot is not None:
+        reg_path, reg = vroot / "知识库" / "_数据" / "项目.json", {}
+        if reg_path.is_file():
+            try:
+                loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(loaded, dict):
+                    reg, reg_issues = None, [f"registry {reg_path} root is {type(loaded).__name__}; refused to overwrite"]
+                else:
+                    reg = loaded
+            except (OSError, ValueError) as exc:
+                reg, reg_issues = None, [f"registry {reg_path} is corrupt ({exc}); refused to overwrite"]
+        if reg is not None:
+            entry = {**(reg[name] if isinstance(reg.get(name), dict) else {}), "role": role, "status": "active", "root": proj.as_posix(), "mode": mode}
+            if paper_dir is not None:
+                entry["paper_dirs"] = list(dict.fromkeys([*(entry.get("paper_dirs") or []), paper_dir.resolve().as_posix()]))
+            if shared_repo is not None:
+                entry["shared_repo"] = shared_repo.resolve().as_posix()
+            reg[name] = entry
+            _fs.atomic_write_json(reg_path, reg, indent=2, fsync=True)
+    return {"ok": bp.is_file() and not reg_issues, "issues": reg_issues, "brief": bp, "registry": reg_path}
 
 
 def _check_env(*, detailed: bool = False) -> tuple[str, str]:
-    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_v = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     tools = ("rds", "proofline", "obelisk", "pi", "xelatex", "gh") if detailed else ("rds", "proofline", "obelisk", "pi")
-    statuses = []
-    for c in tools:
-        if c == "rds":
-            statuses.append("rds=OK" if shutil.which("rds") else "rds=missing(run `rds ops install-cli`)")
-        elif c == "proofline":
-            statuses.append(f"proofline={'OK' if (shutil.which('proofline') or importlib.util.find_spec('proofline')) else 'missing'}")
-        else:
-            statuses.append(f"{c}={'OK' if shutil.which(c) else 'missing'}")
-    return ("OK", f"python {py_ver}, backend={_profile.detect_provider_backend()}, tools: {', '.join(statuses)}")
-
-
-def _check_resources() -> tuple[str, str]:
-    hw = _try_import("rds.compute.hardware")
-    if hw is not None and hasattr(hw, "resolve_active_guard"):
-        info = hw.resolve_active_guard(_profile.load_profile(), include_storage=False)
-        return ("OK", hw.format_guard_summary(info["resources"], info["guard"]))
-    return ("OK", f"cpu_count={os.cpu_count() or 1}")
-
-
-def _check_storage() -> tuple[str, str]:
-    st = _fs.resolve_storage_guard(_profile.load_profile())
-    summary, alerts = _fs.format_storage_summary(st), st.get("alerts") or []
-    return ("WARN", f"{summary}; ALERTS: {'; '.join(alerts)}") if alerts else ("OK", summary)
+    def _st(c: str) -> str:
+        ok = bool(shutil.which(c) or (c == "proofline" and importlib.util.find_spec("proofline")))
+        return f"{c}=OK" if ok else (f"{c}=missing(run `rds ops install-cli`)" if c == "rds" else f"{c}=missing")
+    return "OK", f"python {py_v}, backend={_profile.detect_provider_backend()}, tools: {', '.join(_st(c) for c in tools)}"
 
 
 def _check_frontier() -> tuple[str, str]:
-    fr_mod = _try_import("rds.memory.frontier")
-    if fr_mod is None or not hasattr(fr_mod, "frontier_freshness"):
-        return ("OK", "frontier module optional")
-    fr = fr_mod.frontier_freshness()
-    if fr["total"] == 0:
-        return ("OK", "no frontier.jsonl yet")
-    if fr["stale"]:
-        return ("WARN", f"{fr['total']} entries, latest {fr['latest_date']} ({fr['age_days']}d ago > {fr['stale_days']}d)")
-    return ("OK", f"{fr['total']} entries, latest {fr['latest_date']} ({fr['age_days']}d ago)")
+    if callable(ff := getattr(_try_import("rds.memory.frontier"), "frontier_freshness", None)):
+        try:
+            info = ff(Path.cwd()) or {}
+            if info.get("stale"):
+                return "WARN", f"frontier timeline stale ({info.get('age_days')}d > {info.get('stale_days')}d)"
+            return "OK", f"frontier entries={info.get('total', 0)}"
+        except Exception as exc:
+            return "WARN", f"frontier check error: {exc}"
+    return "OK", "frontier unavailable"
 
 
-def _check_tasks(*, skip: bool = False) -> tuple[str, str]:
-    if skip:
-        return ("OK", "skipped (--no-tasks)")
-    hub_dir = _profile.resolve_colab_hub_dir()
-    return ("OK", f"colab hub dir={hub_dir.name}, daemon_pid={'present' if (hub_dir / 'daemon.pid').is_file() else 'none'}")
+def _run_checks(*, detailed: bool = False) -> list[tuple[str, str, str]]:
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            sk = ("OK", "installed links and copies match") if int(_sync_mod.status() or 0) == 0 else ("WARN", "skill mirrors out of sync; run `rds sync`")
+    except Exception as exc:
+        sk = ("WARN", f"sync check error: {exc}")
+    hw = _try_import("rds.compute.hardware")
+    if hw is not None and hasattr(hw, "resolve_active_guard"):
+        info = hw.resolve_active_guard(_profile.load_profile(), include_storage=False)
+        res_s = hw.format_guard_summary(info["resources"], info["guard"])
+    else:
+        res_s = f"cpu_count={os.cpu_count() or 1}"
+    st = _fs.resolve_storage_guard(_profile.load_profile())
+    st_s, alerts = _fs.format_storage_summary(st), st.get("alerts") or []
+    return [
+        ("skills", *sk),
+        ("env", *_check_env(detailed=detailed)),
+        ("resources", "OK", res_s),
+        ("storage", "WARN" if alerts else "OK", f"{st_s}; ALERTS: {'; '.join(alerts)}" if alerts else st_s),
+        ("frontier", *_check_frontier()),
+    ]
+
+
+def main_bootstrap(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Project onboarding (`rds init`).")
+    ap.add_argument("--init-project", type=Path, required=True)
+    ap.add_argument("--name")
+    ap.add_argument("--mode", choices=("probe", "paper", "program"), default="paper")
+    ap.add_argument("--role", choices=("research", "tool"), default="research")
+    ap.add_argument("--vault", type=Path, default=None)
+    args = ap.parse_args(argv)
+    vault = args.vault or (Path(v).expanduser() if (v := _profile.profile_str("vault", "").strip()) else None)
+    res = init_project(args.init_project, name=args.name or args.init_project.resolve().name, mode=args.mode, vault=vault, role=args.role)
+    print(f"INIT_PROJECT {'OK' if res['ok'] else 'FAIL'} -> {res['brief']}")
+    return 0 if res["ok"] else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Check the local RDS research stack (0 LLM tokens, read-only).")
-    ap.add_argument("--env", action="store_true", help="Include expanded toolchain status")
-    ap.add_argument("--no-tasks", action="store_true", help="Skip background scheduler/daemon inspection")
-    ap.add_argument("--json", action="store_true")
+    for fl in ("--env", "--no-tasks", "--json"):
+        ap.add_argument(fl, action="store_true")
     args = ap.parse_args(argv)
-    rows = [
-        ("skills", *_check_skills()), ("routes", *_check_routes()),
-        ("env", *_check_env(detailed=bool(args.env))), ("resources", *_check_resources()),
-        ("storage", *_check_storage()), ("frontier", *_check_frontier()),
-        ("tasks", *_check_tasks(skip=bool(args.no_tasks))),
-    ]
+    rows = _run_checks(detailed=bool(args.env))
     if args.json:
         print(json.dumps([{"check": k, "status": s, "details": d} for k, s, d in rows], ensure_ascii=False, indent=2))
     else:
-        print(f"{'CHECK':10s} {'STATUS':6s} DETAILS")
-        for k, s, d in rows:
-            print(f"{k:10s} {s:6s} {d}")
+        print(f"{'CHECK':10s} {'STATUS':6s} DETAILS\n" + "\n".join(f"{k:10s} {s:6s} {d}" for k, s, d in rows))
     return 1 if any(s == "FAIL" for _, s, _ in rows) else 0
 
 

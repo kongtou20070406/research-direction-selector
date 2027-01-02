@@ -81,7 +81,7 @@ SKILL_TOTAL_LOC_CAPS: dict[str, int] = {
 RESEARCH_GATE_LOC_CAP = 6_800
 _BINARY_ASSET_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".pyc", ".zip", ".gz"}
 
-_SPEC = importlib.util.spec_from_file_location("check_routes", ROOT / "scripts" / "check_routes.py")
+_SPEC = importlib.util.spec_from_file_location("check_routes", ROOT / "tests" / "helpers" / "routes_check.py")
 check_routes = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(check_routes)
 
@@ -883,7 +883,6 @@ def test_no_noop_argparse_flags_in_core_cli(tmp_path):
         ROOT / "rds" / "kernel" / "status.py",
         ROOT / "rds" / "doc" / "cli.py",
         ROOT / "rds" / "solve" / "formal.py",
-        ROOT / "rds" / "solve" / "program.py",
         ROOT / "rds" / "solve" / "symbolic.py",
     ]
     all_dead = [err for p in targets for err in find_noop_argparse_flags(p)]

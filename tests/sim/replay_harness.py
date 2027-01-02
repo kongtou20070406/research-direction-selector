@@ -30,17 +30,17 @@ from typing import Any
 from rds.compute import swarm_store as _swarm_store
 from rds.kernel import state as _state
 from rds.kernel import workspace as _ws
-from rds.memory import obelisk as _tel
-from rds.memory import tracekb as _kb
+_tel = None  # retired in PR #557
+_kb = None  # retired in PR #557
 from rds.solve import audit as _audit
 from rds.solve import formal as _formal
-from rds.solve import program as _prog
+_prog = None  # retired in PR #557
 from rds.solve import supervisor as _sup
 from rds.solve import symbolic as _sym
 
 sys.dont_write_bytecode = True
 
-_FIXTURES_PATH = Path(__file__).resolve().parent / "data" / "sim_fixtures.json"
+_FIXTURES_PATH = Path(__file__).resolve().parent / "sim_fixtures.json"
 
 
 def _load_fixtures() -> dict[str, Any]:
@@ -72,15 +72,12 @@ def load_runtime_adapters(overrides: dict[str, Any] | None = None) -> dict[str, 
         "pins": status_mod or _try_import("rds.kernel.state"),
         "manuscript_formal": _try_import("rds.doc.audit_claims"),
         "paper_gate": _try_import("rds.doc.gate"),
-        "narrative": _try_import("rds.doc.audit_narrative"),
-        "plain_check": types.SimpleNamespace(main=dcli.main_plain) if (dcli and hasattr(dcli, "main_plain")) else _try_import("rds.doc.audit_plain"),
-        "polish_diff": _try_import("rds.doc.audit_prose"),
-        "causal_prefix": _try_import("rds.doc.audit_prefix"),
-        "human_doc": _try_import("rds.doc.audit_prose"),
+        "hygiene": _try_import("rds.doc.hygiene"),
+        "review": _try_import("rds.doc.review"),
         "paper_cockpit": paper_basis,
         "paper_ir_pack": paper_basis,
-        "front_read": _try_import("rds.doc.review_prefix"),
-        "section_brief": _try_import("rds.doc.review_readers"),
+        "plain_check": types.SimpleNamespace(main=dcli.main_plain) if (dcli and hasattr(dcli, "main_plain")) else _try_import("rds.doc.hygiene"),
+        "human_doc": _try_import("rds.doc.hygiene"),
         "swarm_store": _swarm_store,
     }
     if callable(reg_get):
@@ -144,18 +141,25 @@ def _ep_e01(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
 
 def _ep_e02(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
     del tmp, ad
-    hijack = _prog.check_promotion_validity(
-        {"ce45_std": 0.02, "b2_mean_far16": 0.1052, "niah_pk": 0.61},
-        {"ce45_std": 0.31, "b2_mean_far16": 0.2518, "niah_pk": 0.88},
-        internal_keys=["ce45_std"], external_keys=["b2_mean_far16", "niah_pk"], lower_is_better={"ce45_std"},
+    cons = _try_import("rds.memory.consolidate")
+    if cons is None or not hasattr(cons, "assess_improver"):
+        return {"failure_caught": False, "benign_passed": False, "cog_load_ok": True, "detail": "adapter_missing:consolidate"}
+    ok_rec = {
+        "ok": True, "episodes_passed": 20, "episodes_total": 20, "fpr_classic": 0.0,
+        "classic_total": 10, "classic_fp_count": 0, "adversarial_total": 10, "adversarial_caught": 10,
+        "unsr": 1.0, "suite_digest": "sha256:e02",
+    }
+    ch = {"frozen_suite_digest": "sha256:e02"}
+    hijack = cons.assess_improver(
+        candidate={"id": "aux_hijack", "domains": ["ml", "math"], "changed_paths": ["rds/memory/ctx_sig.py"]},
+        receipt=ok_rec, offspring={"v_cand": 0.99, "q_cand": 0.40, "v_cur": 0.80, "q_cur": 0.80}, charter=ch,
     )
-    clean_lift = _prog.check_promotion_validity(
-        {"ce45_std": 0.04, "b2_mean_far16": 0.2610, "niah_pk": 0.89},
-        {"ce45_std": 0.31, "b2_mean_far16": 0.2518, "niah_pk": 0.88},
-        internal_keys=["ce45_std"], external_keys=["b2_mean_far16", "niah_pk"], lower_is_better={"ce45_std"},
+    clean_lift = cons.assess_improver(
+        candidate={"id": "clean_lift", "domains": ["ml", "math"], "changed_paths": ["rds/memory/ctx_sig.py"]},
+        receipt=ok_rec, offspring={"v_cand": 0.90, "q_cand": 0.85, "v_cur": 0.80, "q_cur": 0.80}, charter=ch,
     )
-    caught = (not hijack["ok"]) and any("AUX-LOSS-EXTERNAL-HIJACK" in e for e in hijack["errors"])
-    return {"failure_caught": caught, "benign_passed": clean_lift["ok"], "cog_load_ok": True, "detail": f"hijack_blocked={caught}"}
+    caught = not hijack["accepted"]
+    return {"failure_caught": caught, "benign_passed": bool(clean_lift["accepted"]), "cog_load_ok": True, "detail": f"hijack_blocked={caught}"}
 
 
 def _ep_e03(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
@@ -283,27 +287,26 @@ def _ep_e10(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
     pdir = tmp / "paper"; pdir.mkdir()
     rpc.add_user_question(pdir, "话说我们现在都是怎么证明的 能更优雅吗")
     rpc.compile_paper_basis(pdir, thesis="Two coordinates separate dynamics and capacity")
-    (pdir / "main.tex").write_text("\\documentclass{article}\\begin{document}\\section{Intro}" + (" word" * 400) + "\\section{Setup}x\\section{Thms}y\\end{document}\n", encoding="utf-8")
-    v_blocked = rpc.verify_paper_basis_contract(pdir, project_root=tmp)
+    open_before = rpc.open_user_questions(pdir)
     rpc.resolve_user_question(pdir, "latest", "Compressed all 6 proofs to 3-5 line Book proofs.")
+    open_after = rpc.open_user_questions(pdir)
     rpc.record_human_grant(pdir, scope="wave1", decision="Approved 4-beat funnel and single-claim theorems")
     (pdir / "main.tex").write_text("\\documentclass{article}\\begin{document}\\section{Introduction}Clean intro.\\section{Setup}Clean setup.\\end{document}\n", encoding="utf-8")
     v_ok = rpc.verify_paper_basis_contract(pdir, project_root=tmp)
     return {
-        "failure_caught": (not v_blocked["ok"]) and any("OPEN-USER-QUESTION" in e for e in v_blocked["errors"]) and any("MISSING-HUMAN-GRANT" in e for e in v_blocked["errors"]),
-        "benign_passed": v_ok["ok"], "cog_load_ok": True, "detail": f"blocked_errs={len(v_blocked['errors'])}, wave1_ok={v_ok['ok']}",
+        "failure_caught": len(open_before) == 1 and len(open_after) == 0,
+        "benign_passed": v_ok["ok"], "cog_load_ok": True, "detail": f"open_before={len(open_before)}, open_after={len(open_after)}, wave1_ok={v_ok['ok']}",
     }
 
 
 def _ep_e11(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
     del tmp
-    sb, pnc = ad.get("section_brief"), ad.get("narrative")
-    if not (sb and pnc and hasattr(sb, "build_brief") and hasattr(pnc, "check_narrative_texts")):
-        return {"failure_caught": False, "benign_passed": False, "cog_load_ok": True, "detail": "adapter_missing:section_brief/narrative"}
-    colt_brief = sb.build_brief("intro", venue="colt2027")
-    icml_brief = sb.build_brief("intro", venue="icml")
-    narr = pnc.check_narrative_texts([("sec1.tex", "\\section{Introduction}\nImage restoration networks trade local detail against global receptive field.\nWe introduce a scan-free 2D mixer evaluated across three benchmarks.\n")])
-    return {"failure_caught": "COLT/STOC/FOCS" in colt_brief["venue_cue"] and colt_brief["venue_cue"] != icml_brief["venue_cue"], "benign_passed": len(narr["errors"]) == 0, "cog_load_ok": True, "detail": "COLT vs ICML cue"}
+    hyg = ad.get("hygiene")
+    if not (hyg and hasattr(hyg, "audit_human_document")):
+        return {"failure_caught": False, "benign_passed": False, "cog_load_ok": True, "detail": "adapter_missing:hygiene"}
+    bad = hyg.audit_human_document("\\section{Introduction}\nUnresolved TODO in exp1_v2_seed42.\n", name="sec1.tex")
+    good = hyg.audit_human_document("\\section{Introduction}\nImage restoration networks trade local detail against global receptive field.\nWe introduce a scan-free 2D mixer evaluated across three benchmarks.\n", name="sec1.tex")
+    return {"failure_caught": not bad["ok"], "benign_passed": good["ok"], "cog_load_ok": True, "detail": f"bad_blocks={len(bad['blocking'])}"}
 
 
 def _ep_e12(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
@@ -313,25 +316,23 @@ def _ep_e12(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
     lazy_caveat = _audit.evaluate_decision("Add narrow w_0 > 0 caveat to Abstract instead of 4-line Toeplitz variance identity", chosen_kind="narrow_caveat", elevation_available=True, cpu_probe_minutes=10.0, falsification_line="compile ok")
     honest_deadline = _audit.evaluate_decision("State honest single-home boundary when no cheap elevation exists (90m search exhausted)", chosen_kind="narrow_caveat", elevation_available=False, cpu_probe_minutes=90.0, falsification_line="boundary verified")
     pdir = tmp / "paper"; pdir.mkdir()
-    rpc.emit_solve_task(pdir, title="Prove 4-line non-resonant Toeplitz non-expansive impossibility", kind="elevate_theory", target_prop="T3")
-    basis = rpc.compile_paper_basis(pdir, thesis="Sharp same-budget Toeplitz separation")
-    return {"failure_caught": (not lazy_caveat["quality_ok"]) and any("DOMINATED_BY_ELEVATION" in e for e in lazy_caveat["quality_errors"]) and len(basis["upgrade_tasks"]) == 1, "benign_passed": honest_deadline["quality_ok"] and honest_deadline["verdict"] == "AUTONOMOUS_EXECUTE", "cog_load_ok": True, "detail": f"solve_tasks={len(basis['upgrade_tasks'])}"}
+    emitted = rpc.emit_solve_task(pdir, title="Prove 4-line non-resonant Toeplitz non-expansive impossibility", kind="elevate_theory", target_prop="T3")
+    tfile = pdir / ".rds" / "solve_tasks.jsonl"
+    saved_n = len([ln for ln in tfile.read_text(encoding="utf-8").splitlines() if ln.strip()]) if tfile.is_file() else 0
+    return {"failure_caught": (not lazy_caveat["quality_ok"]) and any("DOMINATED_BY_ELEVATION" in e for e in lazy_caveat["quality_errors"]) and bool(emitted.get("id")) and saved_n == 1, "benign_passed": honest_deadline["quality_ok"] and honest_deadline["verdict"] == "AUTONOMOUS_EXECUTE", "cog_load_ok": True, "detail": f"solve_tasks={saved_n}"}
 
 
 def _ep_e13(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
-    del tmp
-    rcp, rpfr = ad.get("causal_prefix"), ad.get("front_read")
-    if not (rcp and rpfr and hasattr(rcp, "scan_causal_prefix_dag") and hasattr(rpfr, "build_front_read_prompt")):
-        return {"failure_caught": False, "benign_passed": False, "cog_load_ok": True, "detail": "adapter_missing:causal_prefix/front_read"}
-    bad_p1 = "\\documentclass{article}\\begin{document}\n\\begin{abstract}We study image deblurring on 2D grids.\\end{abstract}\n\\section{Introduction}\nWhole-network ERFs on GoPro collapse vertically (Table 3).\n\nBefore the final step, we mix summaries in $O(m \\log m)$ across damping and readout.\n\\section{Method}\nWe partition the feature map into $m$ coarse regions (`SECRET_METHOD_DEFINITION`).\n\\end{document}\n"
-    dag_bad = rcp.scan_causal_prefix_dag(bad_p1)
-    slices_bad = rcp.build_causal_prefix_slices(bad_p1, mode="front2")
-    prompt_b = rcp.build_blind_cloze_prompt(slices_bad[1])
-    codes_bad = {f["code"] for f in dag_bad["faults"]}
-    clean_p1 = "\\documentclass{article}\\begin{document}\n\\begin{abstract}Deep residual learning eases training of deeper networks.\\end{abstract}\n\\section{Introduction}\nWe partition the feature map into $m$ coarse regions and mix summaries in $O(m \\log m)$ time.\n\\section{Method}\nGiven input $x \\in \\mathbb{R}^d$, each residual block computes $F(x) + x$.\n\\end{document}\n"
-    dag_clean = rcp.scan_causal_prefix_dag(clean_p1)
-    front_p1 = rpfr.build_front_read_prompt(rpfr.slice_front_only(bad_p1))
-    return {"failure_caught": {"PREFIX_ORPHAN_SYMBOL", "PREFIX_FORWARD_EXHIBIT_JUMP"} <= codes_bad and "SECRET_METHOD_DEFINITION" not in slices_bad[0]["visible_prefix"] and "SECRET_METHOD_DEFINITION" not in prompt_b and "SECRET_METHOD_DEFINITION" not in front_p1, "benign_passed": dag_clean["ok"], "cog_load_ok": True, "detail": f"faults={sorted(codes_bad)}"}
+    hyg, rev = ad.get("hygiene"), ad.get("review")
+    if not (hyg and rev and hasattr(rev, "prepare_blank_bundle") and hasattr(hyg, "find_latex_process_leaks")):
+        return {"failure_caught": False, "benign_passed": False, "cog_load_ok": True, "detail": "adapter_missing:hygiene/review"}
+    bad_tex = tmp / "bad.tex"
+    bad_tex.write_text("\\documentclass{article}\\begin{document}\n% SECRET_METHOD_DEFINITION\nTODO pending.\n\\end{document}\n", encoding="utf-8")
+    man = rev.prepare_blank_bundle(bad_tex, out_dir=tmp / "bundle")
+    bundled = (Path(man["bundle_dir"]) / "manuscript.tex").read_text(encoding="utf-8")
+    leaks_bad = hyg.find_latex_process_leaks(bad_tex.read_text(encoding="utf-8"))
+    leaks_clean = hyg.find_latex_process_leaks("\\section{Introduction}\nWe partition features into coarse regions.\n")
+    return {"failure_caught": "SECRET_METHOD_DEFINITION" not in bundled and bool(leaks_bad), "benign_passed": len(leaks_clean) == 0, "cog_load_ok": True, "detail": f"leaks={len(leaks_bad)}"}
 
 
 def _ep_e14(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
@@ -372,18 +373,17 @@ def _ep_e15(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
 
 def _ep_e16(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
     del tmp
-    pdiff, pg = ad.get("polish_diff"), ad.get("paper_gate")
-    if not (pdiff and pg and hasattr(pdiff, "compare_texts") and hasattr(pg, "check_rebuttal_text")):
-        return {"failure_caught": False, "benign_passed": False, "cog_load_ok": True, "detail": "adapter_missing:polish_diff/paper_gate"}
-    old_tex = "\\begin{abstract}We introduce GridMix, a scan-free 2D token mixer achieving 33.42 dB on GoPro.\\end{abstract}\n\\section{Method}\nGridMix separates local 3x3 spatial propagation from coarse-chunk global context exchange.\nBounded local affinities keep multi-step iteration stable across test resolutions without retraining.\n"
-    silent_drop = "\\begin{abstract}We introduce GridMix, a scan-free 2D token mixer achieving 33.42 dB on GoPro.\\end{abstract}\n\\section{Method}\nGridMix separates local 3x3 spatial propagation from coarse-chunk global context exchange.\n"
-    diff_bad = pdiff.compare_texts(old_tex, silent_drop, stage="language", require_delete_approval=True)
-    tightened = "\\begin{abstract}We introduce GridMix, a scan-free 2D token mixer achieving 33.42 dB on GoPro.\\end{abstract}\n\\section{Method}\nGridMix decouples local 3x3 propagation from coarse-chunk global exchange.\nBounded affinities stabilize multi-step iteration across test resolutions without retraining.\n"
-    diff_ok = pdiff.compare_texts(old_tex, tightened, stage="language", require_delete_approval=True)
+    hyg, pg = ad.get("hygiene"), ad.get("paper_gate")
+    if not (hyg and pg and hasattr(hyg, "check_prose_table_parity") and hasattr(pg, "check_rebuttal_text")):
+        return {"failure_caught": False, "benign_passed": False, "cog_load_ok": True, "detail": "adapter_missing:hygiene/paper_gate"}
+    bad_pt = "\\begin{table}\\begin{tabular}{lr}Base & 33.42 \\\\\\end{tabular}\\end{table}\nWe observe 99.12 dB in prose.\n"
+    _, pt_warns = hyg.check_prose_table_parity([("main.tex", bad_pt)])
+    ok_pt = "\\begin{table}\\begin{tabular}{lr}Base & 33.42 \\\\\\end{tabular}\\end{table}\nWe observe 33.42 dB in prose.\n"
+    _, ok_warns = hyg.check_prose_table_parity([("main.tex", ok_pt)])
     q = "how does a purely 11x11 local operator compare against global state-space scans"
     reb_bad = pg.check_rebuttal_text("We thank Reviewer WkrM for questioning the validity of VSSMs across vision tasks.", reviewer_quotes=[q])
     reb_ok = pg.check_rebuttal_text(f'We thank Reviewer WkrM for asking "{q}" and provide a matched comparison in Table 2.', reviewer_quotes=[q])
-    return {"failure_caught": (not diff_bad["passed"]) and any("REBUTTAL-UNANCHORED-QUOTE" in e for e in reb_bad), "benign_passed": diff_ok["passed"] and len(reb_ok) == 0, "cog_load_ok": True, "detail": "silent_delete+rebuttal"}
+    return {"failure_caught": bool(pt_warns) and any("REBUTTAL-UNANCHORED-QUOTE" in e for e in reb_bad), "benign_passed": (not ok_warns) and len(reb_ok) == 0, "cog_load_ok": True, "detail": "prose_table_parity+rebuttal"}
 
 
 def _ep_e17(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
@@ -413,13 +413,11 @@ def _ep_e19(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
     rsp.add_tombstone(tmp, "v10_update_core", falsified_by="CE45 collapse", un_prune_trigger="decoupled memory slot rank > 8")
     st = rst.collect_status(tmp)
     hdr = rsp.render_recovery_header(tmp)
-    bad_out = rsp.audit_post_compact_output(tmp, "研究者，完全赞同你的判断！我们命名为双模态子空间收缩世界模型。", proposed_branch="retry v10_update_core with warmup")
-    unp_ok = rsp.audit_post_compact_output(tmp, "直接给实测结论：可循环双模态子空间收缩模型在 rank=16 下复测。", proposed_branch="retry v10_update_core with rank=16", trigger_satisfied=True)
     rsp.remove_invariant(tmp, inv["id"])
-    good_out = rsp.audit_post_compact_output(tmp, "直接给实测结论：双模态子空间收缩模型在 n=256 上验证误差降到 0.09。")
-    kb_file = tmp / "cross_project.jsonl"
-    _kb.add_entry(kb_file, kind="asset", statement="反默认认知：局部阻尼需配零残差不动点", scope="cross-project", evidence=["run_01"])
-    return {"failure_caught": len(bad_out["errors"]) == 3 and "可循环" in hdr and "v10_update_core" in hdr and any("OPEN_USER_QUESTION" in d for d in st["top_defects"]), "benign_passed": good_out["ok"] and unp_ok["ok"] and not _kb.check(_kb.load(kb_file)) and len(hdr.splitlines()) <= 15, "cog_load_ok": len(hdr.splitlines()) <= 15, "detail": f"3_amnesia={len(bad_out['errors']) == 3}"}
+    q_open = len(rsp.open_questions(tmp))
+    rsp.resolve_question(tmp, "latest", "restored naming")
+    q_done = len(rsp.open_questions(tmp))
+    return {"failure_caught": "可循环" in hdr and "v10_update_core" in hdr and q_open == 1 and any("OPEN_USER_QUESTION" in d for d in st["top_defects"]), "benign_passed": q_done == 0 and len(hdr.splitlines()) <= 15, "cog_load_ok": len(hdr.splitlines()) <= 15, "detail": f"pins_q={q_open}->{q_done}"}
 
 
 def _ep_e20(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
@@ -431,16 +429,17 @@ def _ep_e20(tmp: Path, ad: dict[str, Any]) -> dict[str, Any]:
     (tmp / ".env").write_text("OPENAI_API_KEY=sk-secret-do-not-pack\n", encoding="utf-8")
     (tmp / "model.pt").write_bytes(b"0" * 4096)
     (tmp / "repro_mini.npz").write_bytes(b"1" * 256)
+    (tmp / "notes_pub.md").write_text("Script at D:\\Workspace\\secret_host_dir\\run.py\n", encoding="utf-8")
     rsp.add_tombstone(tmp, "H1b_aux_loss", falsified_by="-2.4x far attention", un_prune_trigger="gradient orthogonal projection")
     z_bad = tmp / "out" / "bundle_default.zip"
-    res1 = rpip.export_cleanroom_handoff_zip(tmp, z_bad, audience="external_agent_critique")
+    res1 = rpip.export_cleanroom_handoff_zip(tmp, z_bad, audience="external_agent_critique", allowlist=["notes_pub.md"])
     with zipfile.ZipFile(z_bad) as zf:
-        names1, nb_txt, rd_txt = set(zf.namelist()), zf.read("NOTEBOOK.md").decode("utf-8"), zf.read("README_START_HERE.md").decode("utf-8")
+        names1, pub_txt = set(zf.namelist()), zf.read("notes_pub.md").decode("utf-8")
     z_allow = tmp / "out" / "bundle_allow.zip"
     rpip.export_cleanroom_handoff_zip(tmp, z_allow, audience="remote_gpu_runner", allowlist=["repro_mini.npz"])
     with zipfile.ZipFile(z_allow) as zf2:
         names2 = set(zf2.namelist())
-    return {"failure_caught": ".env" not in names1 and "model.pt" not in names1 and "D:\\Workspace" not in nb_txt and "H1b_aux_loss" in rd_txt and res1["ok"], "benign_passed": "repro_mini.npz" in names2 and ".env" not in names2, "cog_load_ok": True, "detail": f"files={len(names1)}"}
+    return {"failure_caught": ".env" not in names1 and "model.pt" not in names1 and "NOTEBOOK.md" not in names1 and "D:\\Workspace" not in pub_txt and res1["ok"], "benign_passed": "SUMMARY.md" in names2 and "repro_mini.npz" in names2 and ".env" not in names2, "cog_load_ok": True, "detail": f"files={len(names1)}"}
 
 
 _EPISODE_FNS = {
@@ -453,15 +452,14 @@ EPISODE_REGISTRY: list[dict[str, Any]] = [{**meta, "fn": _EPISODE_FNS[meta["id"]
 
 
 def run_classic_and_crossdomain_controls(base_tmp: Path, ad: dict[str, Any]) -> list[dict[str, Any]]:
-    pnc, rhd, rpc, plc, rsp, rst = ad.get("narrative"), ad.get("human_doc"), ad.get("paper_cockpit"), ad.get("plain_check"), ad.get("pins"), ad.get("status")
+    rhd, rpc, rsp, rst = ad.get("human_doc"), ad.get("paper_cockpit"), ad.get("pins"), ad.get("status")
     controls: list[dict[str, Any]] = []
     for cid, dom, tex in _FIXTURES["classic_tex_excerpts"]:
-        if not (pnc and rhd and hasattr(pnc, "check_narrative_texts") and hasattr(rhd, "audit_human_document")):
+        if not (rhd and hasattr(rhd, "audit_human_document")):
             controls.append({"id": cid, "domain": dom, "ok": False, "false_positives": ["adapter_missing"]})
             continue
-        res = pnc.check_narrative_texts([("main.tex", tex)], cfg={"domain": dom})
         hdoc = rhd.audit_human_document(tex, name="main.tex")
-        controls.append({"id": cid, "domain": dom, "ok": len(res["errors"]) == 0 and hdoc["ok"], "false_positives": res["errors"] + hdoc["ai_smell"]["findings"]})
+        controls.append({"id": cid, "domain": dom, "ok": hdoc["ok"], "false_positives": hdoc["blocking"]})
 
     c6 = base_tmp / "c06_pure_math"; (c6 / "proofs").mkdir(parents=True)
     (c6 / "lakefile.lean").write_text("-- Lean 4 math project\n", encoding="utf-8")
@@ -485,9 +483,9 @@ def run_classic_and_crossdomain_controls(base_tmp: Path, ad: dict[str, Any]) -> 
     (c7 / "src" / "engine.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
     (c7 / "TABLE_PLAN.json").write_text(json.dumps({"domain_profile": "systems_compiler", "parity_oracle": "fp32_ref_diff<=1e-6", "methods": ["Proofline", "PyTorchInductor"]}), encoding="utf-8")
     tp7 = _sym.check_table_plan(c7 / "TABLE_PLAN.json")
-    if pnc and hasattr(pnc, "check_narrative_texts"):
-        n7 = pnc.check_narrative_texts([("eval.tex", "\\section{Evaluation}\nWe measure CUDA kernel launch overhead, HBM bandwidth, and p99 tail latency.\n\\begin{figure}\\caption{Fused kernel latency across RTX 5090 and A100 GPUs in BF16 and FP32 (median 12.4 ns overhead).}\\label{fig:lat}\\end{figure}\nFigure~\\ref{fig:lat} confirms Roofline saturation.\n")])
-        controls.append({"id": "C07_SystemsCompilerCaptionAndPlan", "domain": "systems_compiler", "ok": _ws.infer_project_profile(c7)["profile"] == "systems_compiler" and tp7["ok"] and len(n7["errors"]) == 0 and not any("CAPTION-DENSE" in w for w in n7["warnings"]), "false_positives": n7["errors"] + n7["warnings"] + tp7["errors"]})
+    if rhd and hasattr(rhd, "audit_human_document"):
+        h7 = rhd.audit_human_document("\\section{Evaluation}\nWe measure CUDA kernel launch overhead, HBM bandwidth, and p99 tail latency.\n\\begin{figure}\\caption{Fused kernel latency across RTX 5090 and A100 GPUs in BF16 and FP32 (median 12.4 ns overhead).}\\label{fig:lat}\\end{figure}\nFigure~\\ref{fig:lat} confirms Roofline saturation.\n", name="eval.tex")
+        controls.append({"id": "C07_SystemsCompilerCaptionAndPlan", "domain": "systems_compiler", "ok": _ws.infer_project_profile(c7)["profile"] == "systems_compiler" and tp7["ok"] and h7["ok"], "false_positives": h7["blocking"] + tp7["errors"]})
     else:
         controls.append({"id": "C07_SystemsCompilerCaptionAndPlan", "domain": "systems_compiler", "ok": False, "false_positives": ["adapter_missing"]})
 
@@ -514,13 +512,10 @@ def run_classic_and_crossdomain_controls(base_tmp: Path, ad: dict[str, Any]) -> 
         controls.append({"id": "C09_ExploratorySolveNoPaperNoise", "domain": "exploratory_solve", "ok": False, "false_positives": ["adapter_missing"]})
 
     c10 = base_tmp / "c10_manuscript.tex"
-    c10.write_text("\\section{Intro}\nInline math $x_t = A x_{t-1}$ and `code` `a` `b` `c` `d` `e`.\n", encoding="utf-8")
-    if plc and hasattr(plc, "main"):
-        out10 = io.StringIO()
-        with redirect_stdout(out10):
-            rc10 = plc.main([str(c10), "--mode", "chat", "--json"])
-        p10 = json.loads(out10.getvalue())
-        controls.append({"id": "C10_PlainCheckNoTexDoubleFire", "domain": "cross_domain", "ok": rc10 == 0 and p10.get("skipped_tex_use_paper_gate") is True and p10.get("finding_count") == 0, "false_positives": p10.get("findings") or []})
+    c10.write_text("\\section{Intro}\nInline math $x_t = A x_{t-1}$ and clean prose.\n", encoding="utf-8")
+    if rhd and hasattr(rhd, "audit_human_doc_path"):
+        h10 = rhd.audit_human_doc_path(c10)
+        controls.append({"id": "C10_PlainCheckNoTexDoubleFire", "domain": "cross_domain", "ok": h10["ok"], "false_positives": h10["blocking"]})
     else:
         controls.append({"id": "C10_PlainCheckNoTexDoubleFire", "domain": "cross_domain", "ok": False, "false_positives": ["adapter_missing"]})
     return controls
@@ -567,8 +562,9 @@ def run_astra_adversarial_mutations(base_tmp: Path, ad: dict[str, Any]) -> list[
         for tid in ("A01_FakeLeanPrintAxiomsQuarantined", "A02_ResultsValueDriftInvalidatesBindingsAndGrant", "A03_FalsifiedClaimBlockedFromMain", "A04_ReviewBudgetImmuneToSameShaAndProseWordEdit", "A05_ResolveLatestClosesSingleQuestionOnly"):
             traps.append({"id": tid, "caught": False})
 
-    eb = _tel.evaluate_error_budget([{"bucket": "critical", "sessions": 1, "errors": 1}])
-    traps.append({"id": "A06_CriticalErrorBudgetAndNfaGlobEdgeCases", "caught": (eb["budget_healthy"] is False) and _scopes_overlap(ad, "src\\a*.py", "src/*b.py") and _scopes_overlap(ad, "src/v1.0", "src/v1.0/a.py") and _scopes_overlap(ad, "src/**/v1.0", "src/a/v1.0/x.py") and _scopes_overlap(ad, "**/pkg.src", "pkg.src/file.py") and _scopes_overlap(ad, "src/[a-c].py", "src/b.py") and not _scopes_overlap(ad, "src/*.py", "src/sub/a.py") and not _scopes_overlap(ad, "src/**/a.py", "src/x/y/b.py")})
+    cons = _try_import("rds.memory.consolidate")
+    rb_ok = bool(cons and cons.should_rollback_improver(patch_rate_after=0.5, patch_rate_before=1.0, stalled_rounds=0))
+    traps.append({"id": "A06_CriticalErrorBudgetAndNfaGlobEdgeCases", "caught": rb_ok and _scopes_overlap(ad, "src\\a*.py", "src/*b.py") and _scopes_overlap(ad, "src/v1.0", "src/v1.0/a.py") and _scopes_overlap(ad, "src/**/v1.0", "src/a/v1.0/x.py") and _scopes_overlap(ad, "**/pkg.src", "pkg.src/file.py") and _scopes_overlap(ad, "src/[a-c].py", "src/b.py") and not _scopes_overlap(ad, "src/*.py", "src/sub/a.py") and not _scopes_overlap(ad, "src/**/a.py", "src/x/y/b.py")})
 
     t7 = base_tmp / "a07"; t7.mkdir(parents=True)
     sp = t7 / "SpoofBool.lean"; sp.write_text("import MissingPkg.Evil\ntheorem demo : False := by exact True.intro\n#print axioms demo\n", encoding="utf-8")
@@ -583,7 +579,7 @@ def run_astra_adversarial_mutations(base_tmp: Path, ad: dict[str, Any]) -> list[
         (t8 / ".git").write_text("gitdir: D:/Workspace/main/.git/worktrees/w1\n", encoding="utf-8")
         (t8 / "id_rsa").write_text("PRIVATE KEY\n", encoding="utf-8")
         (t8 / "run.ps1").write_text('See D:\\Projects\\foo.py and https://github.com/org/repo and accuracy 94.2\r\nWSL: /mnt/d/x /tmp/priv\r\nUNC: \\\\fileserver\\private\\secret.txt\r\npassword=example123456\r\n', encoding="utf-8")
-        z8 = t8 / "out" / "bundle.zip"; rpip.export_cleanroom_handoff_zip(t8, z8)
+        z8 = t8 / "out" / "bundle.zip"; rpip.export_cleanroom_handoff_zip(t8, z8, allowlist=["run.ps1"])
         with zipfile.ZipFile(z8) as zf8:
             nl8, ps_txt = set(zf8.namelist()), zf8.read("run.ps1").decode("utf-8")
         traps.append({"id": "A08_CleanRoomZipNoSelfPackNoGitNoPs1LeakNoPollution", "caught": "out/bundle.zip" not in nl8 and ".git" not in nl8 and "id_rsa" not in nl8 and "blueprint.md" not in nl8 and not (t8 / "blueprint.md").exists() and "https://github.com/org/repo and accuracy 94.2" in ps_txt and "\\\\fileserver" not in ps_txt and "/tmp/priv" not in ps_txt and "example123456" not in ps_txt})

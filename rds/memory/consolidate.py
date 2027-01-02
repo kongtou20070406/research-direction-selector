@@ -4,7 +4,7 @@ Gates: (1) static schema/Charter/protected-path immutability + >=2 distinct veri
 (2) fixed-baseline `SimulationReceipt` (20/20, 0.0% classic FP, 10/10 adversarial, unsr==1.0) +
 App C.5 `(V_n, Q_n)` dominance with simplicity tie rule; (3) delayed regression monitor
 (`<60%` baseline patch rate or `>=2` consecutive stagnant rounds) with reversible rollback ledger.
-Acyclic DAG: NEVER imports `rds.solve.sim`; consumes a `SimulationReceipt` passed by the caller.
+Acyclic DAG: NEVER imports `tests/sim/replay_harness.py`; consumes a `SimulationReceipt` passed by the caller.
 """
 
 from __future__ import annotations
@@ -29,8 +29,8 @@ ROLLBACK_PATCH_RATIO = 0.60
 MAX_STAGNANT_ROUNDS = 2
 
 PROTECTED_CHARTER_PATHS: frozenset[str] = frozenset({
-    "CHARTER.md", "GOAL.md", "AGENTS.md", "rds/kernel/state.py",
-    "rds/solve/sim.py", "rds/solve/audit.py", "rds/solve/formal.py", "rds/memory/consolidate.py",
+    "CHARTER.md", "GOAL.md", "AGENTS.md", "rds/kernel/state.py", "tests/sim/replay_harness.py",
+    "tests/sim/sim_fixtures.json", "rds/solve/audit.py", "rds/solve/formal.py", "rds/memory/consolidate.py",
 })
 HUMAN_REVIEW_REQUIRED_FILES: frozenset[str] = frozenset({"AGENTS.md", "SKILL.md"})
 DecisionVerdict = Literal["ACTIVATE", "STAGE_HUMAN_REVIEW", "REJECT", "INCONCLUSIVE", "ROLLBACK"]

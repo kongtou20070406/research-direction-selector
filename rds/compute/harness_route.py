@@ -1,555 +1,305 @@
 """Capability-tier routing, auth-aware harness probing, official-only policy, and custom harness registry."""
-
 from __future__ import annotations
-
-import argparse
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import time
-import urllib.parse
-from dataclasses import dataclass, field
+import argparse, contextlib, json, os, re, shutil, subprocess, sys, time, urllib.parse
+from dataclasses import field, make_dataclass
 from pathlib import Path
 from typing import Any
-
 sys.dont_write_bytecode = True
-
-from rds.compute import exec as _exec
-from rds.compute import metering as _metering
-from rds.compute import quota as _quota
-from rds.kernel import fs as _fs
-from rds.kernel import profile as _profile
-
-SUPPORTED_HARNESSES: tuple[str, ...] = ("pi", "agy", "codex", "claude", "gemini")
+from rds.compute import exec as _exec, metering as _metering, quota as _quota
+from rds.kernel import fs as _fs, profile as _profile
+SUPPORTED_HARNESSES = ALL_HARNESSES = ("pi", "agy", "codex", "claude", "gemini")
 OPTIONAL_HARNESSES: tuple[str, ...] = ()
-ALL_HARNESSES: tuple[str, ...] = SUPPORTED_HARNESSES
-VALID_HARNESS_OPTS: tuple[str, ...] = ("auto", *ALL_HARNESSES)
-CAPABILITY_TIERS: tuple[str, ...] = ("bulk-free", "workhorse", "flagship", "redteam")
-ESCALATION_LADDER: tuple[str, ...] = ("bulk-free", "workhorse", "flagship")
+VALID_HARNESS_OPTS = ("auto", *ALL_HARNESSES)
+CAPABILITY_TIERS, ESCALATION_LADDER = ("bulk-free", "workhorse", "flagship", "redteam"), ("bulk-free", "workhorse", "flagship")
 DEFAULT_SWARM_FALLBACK_MODEL = "stepthesis/step-5"
-
-_MATH_ROLE_RE = re.compile(r"(?:^|[-_\s])(math|proof|redteam|adversarial|formal|theorem|falsif|strict|hostile)", re.I)
-_CODE_ROLE_RE = re.compile(r"(?:^|[-_\s])(code|coder|impl|eng|ablat|test|fix|build|patch|kernel)", re.I)
-_LONG_CTX_ROLE_RE = re.compile(r"(?:^|[-_\s])(long|whole[-_]?repo|full[-_]?repo|closeread|monorepo|context)", re.I)
-_FAST_ROLE_RE = re.compile(r"(?:^|[-_\s])(fast|map|quick|cheap|batch|probe|scan|triage)", re.I)
-_REVIEW_ROLE_RE = re.compile(r"(?:^|[-_\s])(arch|review|audit|critic|refactor|design|verify|advisor|editorial)", re.I)
-_LONG_CTX_MODEL_RE = re.compile(r"(?:@(?:256k|500k|1m)|[-_](?:256k|500k|1m|long))\b", re.I)
-_SECRET_FIELD_NAMES = frozenset({"api_key", "apikey", "token", "secret", "password", "bearer", "access_token", "auth_token"})
-_CUSTOM_PROTOCOLS = frozenset({"cli", "cli-jsonl", "acp", "openai-compat", "openai_compat"})
-_SAFE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
-_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
-
-_ROLE_AFFINITY: dict[str, list[str]] = {
-    "pi": ["research", "review", "long-context", "fast", "probe", "map", "coding"],
-    "agy": ["research", "review", "long-context", "architecture", "redteam"],
-    "codex": ["coding", "math", "redteam", "implementation", "tests", "fix"],
-    "claude": ["architecture", "review", "editorial", "refactor"],
+_MATH_RE = re.compile(r"(?:^|[-_\s])(math|proof|redteam|adversarial|formal|theorem|falsif|strict|hostile)", re.I)
+_CODE_RE = re.compile(r"(?:^|[-_\s])(code|coder|impl|eng|ablat|test|fix|build|patch|kernel)", re.I)
+_LONG_RE = re.compile(r"(?:^|[-_\s])(long|whole[-_]?repo|full[-_]?repo|closeread|monorepo|context)", re.I)
+_FAST_RE = re.compile(r"(?:^|[-_\s])(fast|map|quick|cheap|batch|probe|scan|triage)", re.I)
+_REV_RE = re.compile(r"(?:^|[-_\s])(arch|review|audit|critic|refactor|design|verify|advisor|editorial)", re.I)
+_LONG_M_RE = re.compile(r"(?:@(?:256k|500k|1m)|[-_](?:256k|500k|1m|long))\b", re.I)
+_CRED_RE = re.compile(r"(?:^sk-[A-Za-z0-9_-]{12,}$|^bearer\s+\S+|(?:--api[-_]?key|--token|--secret)=(?!\{)\S+)", re.I)
+_SECRET_FIELDS = frozenset({"api_key", "apikey", "token", "secret", "password", "bearer", "access_token", "auth_token"})
+_CUSTOM_PROTOS = frozenset({"cli", "cli-jsonl", "acp", "openai-compat", "openai_compat"})
+_SAFE_NAME_RE, _ENV_VAR_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$"), re.compile(r"^[A-Z][A-Z0-9_]*$")
+_ROLE_AFF = {
+    "pi": ["research", "review", "long-context", "fast", "probe", "map", "coding"], "agy": ["research", "review", "long-context", "architecture", "redteam"],
+    "codex": ["coding", "math", "redteam", "implementation", "tests", "fix"], "claude": ["architecture", "review", "editorial", "refactor"],
     "gemini": ["research", "long-context", "probe", "compare"],
 }
-_HARNESS_PROVIDER_MAP: dict[str, tuple[str, ...]] = {
-    "codex": ("openai", "codex", "chatgpt"),
-    "agy": ("agy", "agy-gemini", "agy-claude", "antigravity"),
-    "claude": ("anthropic", "claude"),
-    "gemini": ("google", "gemini"),
-    "pi": ("stepfun", "stepthesis", "cursor", "workbuddy", "pi"),
+_H_PROV = {
+    "codex": ("openai", "codex", "chatgpt"), "agy": ("agy", "agy-gemini", "agy-claude", "antigravity"),
+    "claude": ("anthropic", "claude"), "gemini": ("google", "gemini"), "pi": ("stepfun", "stepthesis", "cursor", "workbuddy", "pi"),
 }
-_BUCKET_POOL_MAP: dict[str, tuple[str, ...]] = {
+_B_POOLS = {
     "coding": ("coding",), "math": ("math", "review"), "review": ("review", "math"),
     "long-context": ("long_context", "review", "research", "coding"), "fast": ("fast", "research"), "research": ("research", "review"),
 }
-_BUCKET_PROFILE_ROLES: dict[str, tuple[str, ...]] = {
-    "coding": ("engineering-worker", "editorial-worker"),
-    "math": ("cross-family-reviewer", "independent-reviewer", "engineering-worker"),
-    "review": ("independent-reviewer", "cross-family-reviewer", "editorial-reviewer"),
-    "long-context": ("independent-reviewer", "research-worker", "cross-family-reviewer"),
-    "fast": ("pi-worker", "research-worker"),
-    "research": ("research-worker", "pi-worker", "independent-reviewer"),
+_B_ROLES = {
+    "coding": ("engineering-worker", "editorial-worker"), "math": ("cross-family-reviewer", "independent-reviewer", "engineering-worker"),
+    "review": ("independent-reviewer", "cross-family-reviewer", "editorial-reviewer"), "long-context": ("independent-reviewer", "research-worker", "cross-family-reviewer"),
+    "fast": ("pi-worker", "research-worker"), "research": ("research-worker", "pi-worker", "independent-reviewer"),
 }
-_BUCKET_HARNESS_ORDER: dict[str, tuple[str, ...]] = {
-    "coding": ("codex", "claude", "pi", "agy", "gemini"),
-    "math": ("codex", "claude", "pi", "agy", "gemini"),
-    "review": ("claude", "pi", "agy", "codex", "gemini"),
-    "long-context": ("pi", "agy", "gemini", "claude", "codex"),
-    "fast": ("pi", "agy", "gemini", "codex", "claude"),
-    "research": ("pi", "agy", "gemini", "codex", "claude"),
-}
-DEFAULT_TIER_CANDIDATES: dict[str, tuple[str, ...]] = {
+_ORD_C, _ORD_P = ("codex", "claude", "pi", "agy", "gemini"), ("pi", "agy", "gemini", "codex", "claude")
+_B_ORDER = {"coding": _ORD_C, "math": _ORD_C, "review": ("claude", "pi", "agy", "codex", "gemini"), "long-context": _ORD_P, "fast": _ORD_P, "research": _ORD_P}
+DEFAULT_TIER_CANDIDATES = {
     "bulk-free": ("stepthesis/step-5", "workbuddy/kimi-k3.1-pro", "workbuddy/glm-5.4"),
-    "workhorse": ("codex/gpt-5.4", "claude-sonnet-4-6", "gemini-2.5-pro"),
-    "flagship": ("codex/o3-pro", "claude-opus-4-6", "gemini-2.5-pro"),
+    "workhorse": ("codex/gpt-5.4", "claude-sonnet-4-6", "gemini-2.5-pro"), "flagship": ("codex/o3-pro", "claude-opus-4-6", "gemini-2.5-pro"),
 }
-
-
-@dataclass(frozen=True)
-class SpawnRequest:
-    prompt: str
-    cwd: Path
-    model: str = ""
-    effort: str = ""
-    fast: bool | None = None
-    write_enabled: bool = False
-    allow_unsandboxed: bool = False
-    pure_reasoning: bool = False
-    tools: str = ""
-    with_mcp: bool = False
-    system_prompt: str = ""
-    json_schema: str = ""
-    session_dir: Path | None = None
-    session_id: str = ""
-    role: str = "worker"
-    timeout: int = _exec.DEFAULT_EXEC_TIMEOUT
-    idle_timeout: Any = _exec.UNSET_IDLE_TIMEOUT
-
-
-@dataclass(frozen=True)
-class HarnessProbeResult:
-    name: str
-    installed: bool
-    auth_ok: bool
-    available: bool
-    status: str
-    version: str = ""
-    auth_detail: str = ""
-    configured_models: list[str] = field(default_factory=list)
-    probe_ms: float = 0.0
-    sandboxed_readonly: bool = True
-
-
-@dataclass(frozen=True)
-class HarnessQuotaSnapshot:
-    harness: str
-    available: bool
-    pace_status: str = "BALANCED"
-    remaining_pct: float | None = None
-    cooled_down: bool = False
-    source: str = "none"
-    accounts: list[dict[str, Any]] = field(default_factory=list)
-
-
-@dataclass(frozen=True)
-class ParsedStreamResult:
-    text: str
-    json_payload: dict[str, Any] | None
-    session_id: str | None
-    token_usage: dict[str, int]
-    tool_calls: list[dict[str, Any]]
-    stop_reason: str = ""
-    error_message: str = ""
-
-
-_INLINE_CRED_RE = re.compile(r"(?:^sk-[A-Za-z0-9_-]{12,}$|^bearer\s+\S+|(?:--api[-_]?key|--token|--secret)=(?!\{)\S+)", re.I)
-
-
-def is_disallowed_pi_bridge_model(model: str, *, provider: str = "") -> bool:
-    """Block unofficial AGY-bundled Gemini bridge IDs from executing through `pi` (official paths only)."""
-    return _exec.is_disallowed_pi_gemini(model, provider=provider)
-
-
+_BIN_ENV = {"pi": "RDS_PI_BIN", "agy": "RDS_AGY_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN", "gemini": "RDS_GEMINI_BIN"}
+SpawnRequest = make_dataclass("SpawnRequest", [
+    ("prompt", str), ("cwd", Path), ("model", str, ""), ("effort", str, ""), ("fast", bool | None, None), ("write_enabled", bool, False),
+    ("allow_unsandboxed", bool, False), ("pure_reasoning", bool, False), ("tools", str, ""), ("with_mcp", bool, False),
+    ("system_prompt", str, ""), ("json_schema", str, ""), ("session_dir", Path | None, None), ("session_id", str, ""),
+    ("role", str, "worker"), ("timeout", int, _exec.DEFAULT_EXEC_TIMEOUT), ("idle_timeout", Any, _exec.UNSET_IDLE_TIMEOUT)], frozen=True)
+HarnessProbeResult = make_dataclass("HarnessProbeResult", [
+    ("name", str), ("installed", bool), ("auth_ok", bool), ("available", bool), ("status", str), ("version", str, ""),
+    ("auth_detail", str, ""), ("configured_models", list, field(default_factory=list)), ("probe_ms", float, 0.0), ("sandboxed_readonly", bool, True)], frozen=True)
+HarnessQuotaSnapshot = make_dataclass("HarnessQuotaSnapshot", [
+    ("harness", str), ("available", bool), ("pace_status", str, "BALANCED"), ("remaining_pct", float | None, None),
+    ("cooled_down", bool, False), ("source", str, "none"), ("accounts", list, field(default_factory=list))], frozen=True)
+ParsedStreamResult = make_dataclass("ParsedStreamResult", [
+    ("text", str), ("json_payload", Any), ("session_id", str | None), ("token_usage", dict),
+    ("tool_calls", list), ("stop_reason", str, ""), ("error_message", str, "")], frozen=True)
+is_disallowed_pi_bridge_model = _exec.is_disallowed_pi_gemini
+_prof_map = lambda prof, k: v if isinstance(v := prof.get(k), dict) else {}
+_slist = lambda seq, lo=False: [(str(x).strip().lower() if lo else str(x).strip()) for x in (seq or ()) if isinstance(x, str) and x.strip()]
+_first_env = lambda *ks: next((k for k in ks if os.environ.get(k, "").strip()), "")
 def gemini_executable(*, which_fn=None) -> list[str]:
     rels = ("node_modules/@google/gemini-cli/dist/index.js", "node_modules/@google/gemini-cli/bundle/gemini.js")
     return _fs.resolve_node_cli("gemini", rels, env_var="RDS_GEMINI_BIN", which_fn=which_fn, fallback_name=True) or ["gemini"]
-
-
 def agy_executable(*, which_fn=None) -> list[str]:
-    if explicit := os.environ.get("RDS_AGY_BIN", "").strip():
-        return [explicit]
-    if which_fn is not None:
-        return [which_fn("agy") or "agy"]
-    return _profile.agy_executable()
-
-
-def _custom_harnesses_path(path: Path | None = None) -> Path | None:
-    if path is not None:
-        return Path(path).expanduser()
-    if env_p := os.environ.get("RDS_HARNESSES_FILE", "").strip():
-        return Path(env_p).expanduser()
+    return [exp] if (exp := os.environ.get("RDS_AGY_BIN", "").strip()) else ([which_fn("agy") or "agy"] if which_fn is not None else _profile.agy_executable())
+def _custom_path(path: Path | None = None) -> Path | None:
+    if path is not None or (env_p := os.environ.get("RDS_HARNESSES_FILE", "").strip()):
+        return Path(path if path is not None else env_p).expanduser()
     return None if ("PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules) else (Path.home() / ".rds" / "harnesses.json")
-
-
-def _check_argv_field(name: str, field: str, val: Any, *, required: bool = False) -> list[str]:
+def _chk_argv(name: str, field_n: str, val: Any, *, req: bool = False) -> list[str]:
     if val is None:
-        return [f"{name}: {field} must be non-empty argv list (shell=False)"] if required else []
-    if not isinstance(val, list) or (required and not val) or not all(isinstance(x, str) and x.strip() for x in val):
-        return [f"{name}: {field} must be argv list of non-empty strings (shell=False)"]
-    return [f"{name}: embedded credential forbidden in {field}"] if any(_INLINE_CRED_RE.search(x.strip()) for x in val) else []
-
-
+        return [f"{name}: {field_n} must be non-empty argv list (shell=False)"] if req else []
+    if not isinstance(val, list) or (req and not val) or not all(isinstance(x, str) and x.strip() for x in val):
+        return [f"{name}: {field_n} must be argv list of non-empty strings (shell=False)"]
+    return [f"{name}: embedded credential forbidden in {field_n}"] if any(_CRED_RE.search(x.strip()) for x in val) else []
 def validate_custom_harnesses_registry(cfg: dict[str, Any]) -> list[str]:
-    """Validate `~/.rds/harnesses.json` (`rds.harnesses.v1`) security guardrails."""
-    errs: list[str] = []
-    if cfg.get("schema") != "rds.harnesses.v1":
-        errs.append("invalid schema")
-    harnesses = cfg.get("harnesses")
-    if not isinstance(harnesses, dict):
+    errs = ["invalid schema"] if cfg.get("schema") != "rds.harnesses.v1" else []
+    if not isinstance(hs := cfg.get("harnesses"), dict):
         return [*errs, "harnesses must be a dict"]
-    for name, spec in harnesses.items():
-        if not isinstance(spec, dict):
+    for name, s in hs.items():
+        if not isinstance(s, dict):
             errs.append(f"{name}: spec must be dict")
             continue
-        proto = str(spec.get("protocol") or spec.get("kind") or "").strip().lower()
-        if proto not in _CUSTOM_PROTOCOLS:
-            errs.append(f"{name}: unsupported protocol {proto!r}")
-        if spec.get("shell") is True:
-            errs.append(f"{name}: shell=True is forbidden")
-        for k in spec:
-            if str(k).strip().lower() in _SECRET_FIELD_NAMES:
-                errs.append(f"{name}: plaintext secret field {k!r} forbidden; use auth_env/api_key_env")
-        if proto in {"acp", "cli", "cli-jsonl"}:
-            cmd = spec.get("command") if "command" in spec else spec.get("exe")
-            errs.extend(_check_argv_field(name, "command", cmd, required=True))
-        for arg_k in ("spawn_args", "resume_args", "probe_cmd", "quota_cmd"):
-            if arg_k in spec:
-                errs.extend(_check_argv_field(name, arg_k, spec.get(arg_k), required=False))
-        if proto in {"openai-compat", "openai_compat"}:
-            bu = str(spec.get("base_url") or "").strip()
-            parsed = urllib.parse.urlsplit(bu) if bu else None
-            if not parsed or parsed.scheme not in ("http", "https") or not parsed.netloc:
+        p = str(s.get("protocol") or s.get("kind") or "").strip().lower()
+        bad_ae = "auth_env" in s and (not isinstance(s["auth_env"], list) or not all(isinstance(v, str) and _ENV_VAR_RE.fullmatch(v) for v in s["auth_env"]))
+        errs.extend([
+            *([f"{name}: unsupported protocol {p!r}"] if p not in _CUSTOM_PROTOS else []),
+            *([f"{name}: shell=True is forbidden"] if s.get("shell") is True else []),
+            *(f"{name}: plaintext secret field {k!r} forbidden; use auth_env/api_key_env" for k in s if str(k).strip().lower() in _SECRET_FIELDS),
+            *(_chk_argv(name, "command", s.get("command") if "command" in s else s.get("exe"), req=True) if p in {"acp", "cli", "cli-jsonl"} else []),
+            *(e for ak in ("spawn_args", "resume_args", "probe_cmd", "quota_cmd") if ak in s for e in _chk_argv(name, ak, s.get(ak))),
+            *([f"{name}: auth_env must list uppercase env var names"] if bad_ae else []),
+            *([f"{name}: api_key_env must be uppercase env var name"] if s.get("api_key_env") is not None and not _ENV_VAR_RE.fullmatch(str(s["api_key_env"])) else []),
+            *([f"{name}: sandboxed_readonly must be declared explicitly"] if p in {"cli", "cli-jsonl"} and not isinstance(s.get("sandboxed_readonly"), bool) else []),
+        ])
+        if p in {"openai-compat", "openai_compat"}:
+            pr = urllib.parse.urlsplit(bu) if (bu := str(s.get("base_url") or "").strip()) else None
+            if not pr or pr.scheme not in ("http", "https") or not pr.netloc:
                 errs.append(f"{name}: base_url must be a valid http(s) URL")
-            elif parsed.username or parsed.password or re.search(r"(?:^|&)(?:api_key|key|token|secret)=", parsed.query, re.I):
+            elif pr.username or pr.password or re.search(r"(?:^|&)(?:api_key|key|token|secret)=", pr.query, re.I):
                 errs.append(f"{name}: embedded credential forbidden in base_url; use api_key_env")
-        if "auth_env" in spec:
-            ae = spec["auth_env"]
-            if not isinstance(ae, list) or not all(isinstance(v, str) and _ENV_VAR_RE.fullmatch(v) for v in ae):
-                errs.append(f"{name}: auth_env must list uppercase env var names")
-        if spec.get("api_key_env") is not None and not _ENV_VAR_RE.fullmatch(str(spec["api_key_env"])):
-            errs.append(f"{name}: api_key_env must be uppercase env var name")
-        if proto in {"cli", "cli-jsonl"} and not isinstance(spec.get("sandboxed_readonly"), bool):
-            errs.append(f"{name}: sandboxed_readonly must be declared explicitly")
     return errs
-
-
 def load_custom_harnesses(*, path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Load declarative `~/.rds/harnesses.json` (`rds.harnesses.v1`) enforcing symlink, shell=False, and env-var guards."""
-    cfg_path = _custom_harnesses_path(path)
-    if cfg_path is None or not cfg_path.exists():
+    if (cp := _custom_path(path)) is None or not cp.exists():
         return {}
-    if _fs.is_reparse_or_link(cfg_path):
-        raise PermissionError(f"SYMLINK_REJECTED: refusing linked harnesses registry: {cfg_path}")
-    data = _fs.read_json_safe(cfg_path, max_bytes=256_000, reject_links=True)
-    if not isinstance(data, dict) or not isinstance(raw_map := data.get("harnesses"), dict):
+    if _fs.is_reparse_or_link(cp):
+        raise PermissionError(f"SYMLINK_REJECTED: refusing linked harnesses registry: {cp}")
+    data = _fs.read_json_safe(cp, max_bytes=256_000, reject_links=True)
+    if not isinstance(data, dict) or not isinstance(rmap := data.get("harnesses"), dict):
         return {}
     if errs := validate_custom_harnesses_registry(data):
-        joined = "; ".join(errs)
-        if any(tok in joined for tok in ("shell=True", "plaintext secret", "embedded credential")):
-            raise PermissionError(f"HARNESS_REGISTRY_POLICY: {joined}")
-        raise ValueError(f"HARNESS_REGISTRY_INVALID: {joined}")
+        j, is_pol = "; ".join(errs), any(t in "; ".join(errs) for t in ("shell=True", "plaintext secret", "embedded credential"))
+        raise (PermissionError(f"HARNESS_REGISTRY_POLICY: {j}") if is_pol else ValueError(f"HARNESS_REGISTRY_INVALID: {j}"))
     out: dict[str, dict[str, Any]] = {}
-    for raw_name, spec in raw_map.items():
-        name = str(raw_name or "").strip().lower()
-        if not name or not _SAFE_NAME_RE.fullmatch(name) or name in ALL_HARNESSES or name == "auto" or not isinstance(spec, dict):
+    for rn, s in rmap.items():
+        name = str(rn or "").strip().lower()
+        if not name or not _SAFE_NAME_RE.fullmatch(name) or name in ALL_HARNESSES or name == "auto" or not isinstance(s, dict):
             continue
-        proto = str(spec.get("protocol") or spec.get("kind") or "").strip().lower()
-        norm_proto = "openai-compat" if proto == "openai_compat" else ("cli-jsonl" if proto == "cli" else proto)
-        cmd = spec.get("command") if "command" in spec else spec.get("exe")
-        auth_env = [str(e).strip() for e in (spec.get("auth_env") or []) if str(e).strip()]
-        api_key_env = str(spec.get("api_key_env") or "").strip()
-        if api_key_env and api_key_env not in auth_env:
-            auth_env.append(api_key_env)
-        resume_args = list(spec.get("resume_args") or [])
+        p = str(s.get("protocol") or s.get("kind") or "").strip().lower()
+        np = "openai-compat" if p == "openai_compat" else ("cli-jsonl" if p == "cli" else p)
+        cmd, ake, ra = (s.get("command") if "command" in s else s.get("exe")), str(s.get("api_key_env") or "").strip(), list(s.get("resume_args") or [])
         out[name] = {
-            "name": name, "protocol": norm_proto, "command": list(cmd) if isinstance(cmd, list) else [],
-            "spawn_args": list(spec.get("spawn_args") or []), "resume_args": resume_args,
-            "supports_resume": (bool(resume_args) if norm_proto == "cli-jsonl" else norm_proto == "acp"),
-            "prompt_via": str(spec.get("prompt_via") or "stdin").strip().lower(),
-            "stream_format": str(spec.get("stream_format") or "openai-jsonl").strip().lower(),
-            "base_url": str(spec.get("base_url") or "").strip(), "api_key_env": api_key_env, "auth_env": auth_env,
-            "models": [str(m).strip() for m in (spec.get("models") or []) if isinstance(m, str) and m.strip()],
-            "role_affinity": [str(r).strip().lower() for r in (spec.get("role_affinity") or ["research"]) if isinstance(r, str)],
-            "sandboxed_readonly": bool(spec.get("sandboxed_readonly") is True),
-            "quota_cmd": list(spec["quota_cmd"]) if isinstance(spec.get("quota_cmd"), list) else None,
-            "probe_cmd": list(spec["probe_cmd"]) if isinstance(spec.get("probe_cmd"), list) else None,
+            "name": name, "protocol": np, "command": list(cmd) if isinstance(cmd, list) else [],
+            "spawn_args": list(s.get("spawn_args") or []), "resume_args": ra, "supports_resume": (bool(ra) if np == "cli-jsonl" else np == "acp"),
+            "prompt_via": str(s.get("prompt_via") or "stdin").strip().lower(), "stream_format": str(s.get("stream_format") or "openai-jsonl").strip().lower(),
+            "base_url": str(s.get("base_url") or "").strip(), "api_key_env": ake,
+            "auth_env": list(dict.fromkeys([*_slist(s.get("auth_env")), *([ake] if ake else [])])),
+            "models": _slist(s.get("models")), "role_affinity": _slist(s.get("role_affinity") or ["research"], True),
+            "sandboxed_readonly": bool(s.get("sandboxed_readonly") is True),
+            "quota_cmd": list(s["quota_cmd"]) if isinstance(s.get("quota_cmd"), list) else None,
+            "probe_cmd": list(s["probe_cmd"]) if isinstance(s.get("probe_cmd"), list) else None,
         }
     return out
-
-
 def harness_executable(harness: str, *, which_fn=None, custom_map: dict[str, dict[str, Any]] | None = None) -> list[str]:
     h = (harness or "").strip().lower()
-    if h == "gemini":
-        return gemini_executable(which_fn=which_fn)
-    if h == "agy":
-        return agy_executable(which_fn=which_fn)
-    env_map = {"pi": "RDS_PI_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN"}
-    if h in env_map:
-        if (explicit := os.environ.get(env_map[h], "").strip()) and (h != "pi" or which_fn is not None):
-            return [explicit]
-        if which_fn is not None:
-            return [which_fn(h) or h]
-        return {"pi": _profile.pi_executable, "codex": _profile.codex_executable, "claude": _profile.claude_executable}[h]()
+    if h in ("gemini", "agy"):
+        return gemini_executable(which_fn=which_fn) if h == "gemini" else agy_executable(which_fn=which_fn)
+    if h in ("pi", "codex", "claude"):
+        if (exp := os.environ.get(_BIN_ENV[h], "").strip()) and (h != "pi" or which_fn is not None):
+            return [exp]
+        fn = {"pi": _profile.pi_executable, "codex": _profile.codex_executable, "claude": _profile.claude_executable}[h]
+        return [which_fn(h) or h] if which_fn is not None else fn()
     cmap = custom_map if custom_map is not None else load_custom_harnesses()
     if h in cmap and cmap[h].get("command"):
         return list(cmap[h]["command"])
     raise ValueError(f"unsupported harness: {harness}")
-
-
 def _binary_present(harness: str, *, which_fn=None) -> str | None:
-    env_map = {"pi": "RDS_PI_BIN", "agy": "RDS_AGY_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN", "gemini": "RDS_GEMINI_BIN"}
-    if explicit := os.environ.get(env_map.get(harness, ""), "").strip():
-        return explicit if Path(explicit).is_file() or (which_fn or shutil.which)(explicit) else None
+    if exp := os.environ.get(_BIN_ENV.get(harness, ""), "").strip():
+        return exp if Path(exp).is_file() or (which_fn or shutil.which)(exp) else None
     return (which_fn or shutil.which)(harness)
-
-
-def _pi_agent_dir(home: Path | None = None) -> Path:
-    if home is None and (env_dir := os.environ.get("PI_CODING_AGENT_DIR", "").strip()):
-        return Path(env_dir).expanduser()
-    return (home or Path.home()) / ".pi" / "agent"
-
-
+_pi_dir = lambda home=None: Path(ed).expanduser() if (home is None and (ed := os.environ.get("PI_CODING_AGENT_DIR", "").strip())) else ((home or Path.home()) / ".pi" / "agent")
 def read_pi_model_catalog(*, home: Path | None = None, include_disallowed: bool = False) -> dict[str, dict[str, Any]]:
     if home is None and ("PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules):
         return {}
-    data = _fs.read_json_safe(_pi_agent_dir(home) / "models.json")
-    provs = data.get("providers") if isinstance(data, dict) else None
-    if not isinstance(provs, dict):
-        return {}
-    catalog: dict[str, dict[str, Any]] = {}
-    for prov_name, pinfo in provs.items():
-        if not isinstance(pinfo, dict):
+    data, cat = _fs.read_json_safe(_pi_dir(home) / "models.json"), {}
+    for pname, pi in (_prof_map(data, "providers") if isinstance(data, dict) else {}).items():
+        if not isinstance(pi, dict):
             continue
-        def_api = str(pinfo.get("api") or "").strip()
-        for m in pinfo.get("models") or ():
-            if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not (mid := m["id"].strip()):
-                continue
-            if not include_disallowed and is_disallowed_pi_bridge_model(mid, provider=str(prov_name)):
-                continue
-            catalog.setdefault(mid, {
-                "id": mid, "provider": str(prov_name).strip(), "api": str(m.get("api") or def_api).strip(),
-                "context_window": m.get("contextWindow"), "max_tokens": m.get("maxTokens"),
-                "reasoning": bool(m.get("reasoning", False)),
-                "thinking_map": m.get("thinkingLevelMap") if isinstance(m.get("thinkingLevelMap"), dict) else {},
-            })
-    return catalog
-
-
-def read_pi_configured_models(*, home: Path | None = None) -> list[str]:
-    return list(read_pi_model_catalog(home=home, include_disallowed=False).keys())
-
-
+        dapi = str(pi.get("api") or "").strip()
+        for m in pi.get("models") or ():
+            if isinstance(m, dict) and isinstance(m.get("id"), str) and (mid := m["id"].strip()):
+                if include_disallowed or not is_disallowed_pi_bridge_model(mid, provider=str(pname)):
+                    cat.setdefault(mid, {
+                        "id": mid, "provider": str(pname).strip(), "api": str(m.get("api") or dapi).strip(),
+                        "context_window": m.get("contextWindow"), "max_tokens": m.get("maxTokens"), "reasoning": bool(m.get("reasoning", False)),
+                        "thinking_map": m.get("thinkingLevelMap") if isinstance(m.get("thinkingLevelMap"), dict) else {},
+                    })
+    return cat
+read_pi_configured_models = lambda *, home=None: list(read_pi_model_catalog(home=home, include_disallowed=False))
 def resolve_pi_model_meta(model: str, *, home: Path | None = None) -> dict[str, Any]:
-    raw = (model or "").strip()
-    if not raw or is_disallowed_pi_bridge_model(raw):
+    if not (raw := (model or "").strip()) or is_disallowed_pi_bridge_model(raw):
         return {}
-    cat = read_pi_model_catalog(home=home, include_disallowed=False)
+    cat, low = read_pi_model_catalog(home=home, include_disallowed=False), raw.lower()
     if raw in cat and not is_disallowed_pi_bridge_model(cat[raw]["id"], provider=cat[raw]["provider"]):
         return cat[raw]
-    low = raw.lower()
-    for mid, meta in cat.items():
-        if (mid.lower() == low or f"{meta['provider']}/{mid}".lower() == low) and not is_disallowed_pi_bridge_model(mid, provider=meta["provider"]):
-            return meta
+    for mid, mt in cat.items():
+        if (mid.lower() == low or f"{mt['provider']}/{mid}".lower() == low) and not is_disallowed_pi_bridge_model(mid, provider=mt["provider"]):
+            return mt
     return {}
-
-
-def _run_probe_cmd(cmd: list[str], *, timeout: float, runner=None) -> subprocess.CompletedProcess[str]:
+def _run_probe(cmd: list[str], *, timeout: float, runner=None) -> subprocess.CompletedProcess[str]:
     win_kw = {"creationflags": _fs.WIN_NO_WINDOW} if os.name == "nt" else {}
     if runner is not None:
         return runner(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL, shell=False, check=False, **win_kw)
-
-
-def _probe_harness_auth(harness: str, exe: list[str], *, timeout: float = 4.0, runner=None, home: Path | None = None) -> tuple[bool, str, list[str]]:
-    h_home = home or Path.home()
-    if harness == "claude":
-        for env_k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"):
-            if os.environ.get(env_k, "").strip():
-                return True, f"env:{env_k}", []
+def _probe_auth(h: str, exe: list[str], *, timeout: float = 4.0, runner=None, home: Path | None = None) -> tuple[bool, str, list[str]]:
+    hh = home or Path.home()
+    if h == "claude":
+        if ek := _first_env("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"):
+            return True, f"env:{ek}", []
         try:
-            proc = _run_probe_cmd([*exe, "auth", "status"], timeout=min(timeout, 4.0), runner=runner)
-            try:
-                obj = json.loads(proc.stdout or "{}")
-                if isinstance(obj, dict) and "loggedIn" in obj:
-                    ok_l = obj.get("loggedIn") is True
-                    return ok_l, f"{'oauth' if ok_l else 'not_logged_in'}({obj.get('authMethod') or 'none'})", []
-            except ValueError:
-                pass
-            if re.search(r'"loggedIn"\s*:\s*false|not\s+logged\s+in', (proc.stdout or "") + "\n" + (proc.stderr or ""), re.I):
+            p = _run_probe([*exe, "auth", "status"], timeout=min(timeout, 4.0), runner=runner)
+            with contextlib.suppress(ValueError):
+                if isinstance(o := json.loads(p.stdout or "{}"), dict) and "loggedIn" in o:
+                    return (ok := o.get("loggedIn") is True), f"{'oauth' if ok else 'not_logged_in'}({o.get('authMethod') or 'none'})", []
+            if re.search(r'"loggedIn"\s*:\s*false|not\s+logged\s+in', f"{p.stdout or ''}\n{p.stderr or ''}", re.I):
                 return False, "not_logged_in", []
-            return (proc.returncode == 0), ("cli_auth_ok" if proc.returncode == 0 else f"auth_rc={proc.returncode}"), []
+            return (p.returncode == 0), ("cli_auth_ok" if p.returncode == 0 else f"auth_rc={p.returncode}"), []
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, f"auth_probe_{type(exc).__name__}", []
-
-    if harness == "agy":
+    if h == "agy":
         try:
-            proc = _run_probe_cmd([*exe, "usage", "--json"], timeout=min(timeout, 6.0), runner=runner)
-            raw_s = (proc.stdout or "").strip()
-            idx = raw_s.find("{")
-            if proc.returncode == 0 and idx >= 0 and isinstance(obj := json.loads(raw_s[idx:]), dict) and str(obj.get("status") or "").upper() == "SUCCESS":
+            p = _run_probe([*exe, "usage", "--json"], timeout=min(timeout, 6.0), runner=runner)
+            rs = (p.stdout or "").strip()
+            if p.returncode == 0 and (i := rs.find("{")) >= 0 and isinstance(o := json.loads(rs[i:]), dict) and str(o.get("status") or "").upper() == "SUCCESS":
                 return True, "agy_usage_ok", ["gemini-4-carbon-high", "gemini-4-neon-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"]
-            return False, f"agy_auth_rc={proc.returncode}", []
+            return False, f"agy_auth_rc={p.returncode}", []
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             return False, f"agy_probe_{type(exc).__name__}", []
-
-    if harness == "codex":
-        cfg = _profile.load_codex_config(h_home if home is not None else None)
-        models = [m] if (m := str(cfg.get("model") or "").strip()) else []
-        if cfg.get("model_provider") or (isinstance(cfg.get("model_providers"), dict) and cfg["model_providers"]):
-            return True, "codex_config_provider", models
-        if os.environ.get("OPENAI_API_KEY", "").strip():
-            return True, "env:OPENAI_API_KEY", models
-        if (h_home / ".codex" / "auth.json").is_file():
-            return True, "codex_auth_json", models
-        return bool(cfg), ("codex_config" if cfg else "unconfigured"), models
-
-    if harness == "pi":
-        if models := read_pi_configured_models(home=home):
-            return True, f"pi_models({len(models)})", models
-        base = _pi_agent_dir(home) if home is None else (h_home / ".pi" / "agent")
-        if (base / "settings.json").is_file() or (base / "auth.json").is_file():
-            return True, "pi_settings", []
-        for env_k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"):
-            if os.environ.get(env_k, "").strip():
-                return True, f"env:{env_k}", []
-        return False, "no_pi_provider", []
-
-    if harness == "gemini":
-        for env_k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
-            if os.environ.get(env_k, "").strip():
-                return True, f"env:{env_k}", []
-        if (h_home / ".gemini" / "oauth_creds.json").is_file() or (h_home / ".gemini" / "settings.json").is_file():
-            return True, "gemini_oauth", []
-        return False, "unconfigured", []
-
+    if h == "codex":
+        cfg = _profile.load_codex_config(hh if home is not None else None)
+        ms = [m] if (m := str(cfg.get("model") or "").strip()) else []
+        if cfg.get("model_provider") or _prof_map(cfg, "model_providers"):
+            return True, "codex_config_provider", ms
+        return ((True, "env:OPENAI_API_KEY", ms) if os.environ.get("OPENAI_API_KEY", "").strip()
+                else ((True, "codex_auth_json", ms) if (hh / ".codex" / "auth.json").is_file() else (bool(cfg), ("codex_config" if cfg else "unconfigured"), ms)))
+    if h == "pi":
+        if ms := read_pi_configured_models(home=home):
+            return True, f"pi_models({len(ms)})", ms
+        base = _pi_dir(home) if home is None else (hh / ".pi" / "agent")
+        return ((True, "pi_settings", []) if any((base / f).is_file() for f in ("settings.json", "auth.json"))
+                else ((True, f"env:{ek}", []) if (ek := _first_env("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")) else (False, "no_pi_provider", [])))
+    if h == "gemini":
+        return ((True, f"env:{ek}", []) if (ek := _first_env("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+                else ((True, "gemini_oauth", []) if any((hh / ".gemini" / f).is_file() for f in ("oauth_creds.json", "settings.json")) else (False, "unconfigured", [])))
     return False, "unsupported", []
-
-
-def probe_harnesses(
-    *, include_version: bool = True, include_auth: bool = True, include_optional: bool = False,
-    include_custom: bool = True, timeout: float = 4.0, which_fn=None, runner=None, auth_fn=None,
-    profile: dict[str, Any] | None = None, custom_path: Path | None = None,
+_probe_harness_auth = _probe_auth
+def _probe_row(
+    avail: bool, inst: bool, aok: bool, adet: str, path: Any, exe: list[str], models: list[str], t0: float,
+    *, resume: bool = True, acp: bool = False, sb: bool = True, aff: list[str] = (), extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    t_all = time.perf_counter()
-    harnesses, optional_harnesses, custom_harnesses = {}, {}, {}
-    mocked_env = which_fn is not None or runner is not None
-
+    return {"available": avail, "installed": inst, "auth_ok": aok, "status": "READY" if avail else ("UNAUTH" if inst else "MISSING"), "auth_detail": adet,
+            "path": path, "executable": exe, "configured_models_count": len(models), "configured_models": models[:60], "probe_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "supports_resume": resume, "supports_stream_json": True, "supports_acp": acp, "sandboxed_readonly": sb, "role_affinity": list(aff), "error": None, **(extra or {})}
+def probe_harnesses(
+    *, include_version: bool = True, include_auth: bool = True, include_optional: bool = False, include_custom: bool = True,
+    timeout: float = 4.0, which_fn=None, runner=None, auth_fn=None, profile: dict[str, Any] | None = None, custom_path: Path | None = None,
+) -> dict[str, Any]:
+    t_all, hs, chs, mocked = time.perf_counter(), {}, {}, (which_fn is not None or runner is not None)
     for h in ALL_HARNESSES:
         t0, found = time.perf_counter(), _binary_present(h, which_fn=which_fn)
-        exe, version, err, installed = (harness_executable(h, which_fn=which_fn) if found else []), "", None, bool(found)
-        if installed and include_version:
+        exe, ver, err, inst = (harness_executable(h, which_fn=which_fn) if found else []), "", None, bool(found)
+        if inst and include_version:
             try:
-                proc = _run_probe_cmd([*exe, "--version"], timeout=timeout, runner=runner)
-                lines = [ln.strip() for ln in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines() if ln.strip()]
-                version = lines[0][:120] if lines else ""
-                if proc.returncode != 0 and not version:
-                    err = f"version_rc={proc.returncode}"
+                p = _run_probe([*exe, "--version"], timeout=timeout, runner=runner)
+                lns = [ln.strip() for ln in f"{p.stdout or ''}\n{p.stderr or ''}".splitlines() if ln.strip()]
+                ver, err = (lns[0][:120] if lns else ""), (f"version_rc={p.returncode}" if (p.returncode != 0 and not lns) else None)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                err = type(exc).__name__
-                if isinstance(exc, FileNotFoundError):
-                    installed = False
-
-        auth_ok, auth_detail, cfg_models = False, "not_installed", []
-        if installed:
+                err, inst = type(exc).__name__, (False if isinstance(exc, FileNotFoundError) else inst)
+        aok, adet, cms = False, "not_installed", []
+        if inst:
             if auth_fn is not None:
-                res_a = auth_fn(h, exe)
-                if isinstance(res_a, tuple):
-                    auth_ok, auth_detail, cfg_models = bool(res_a[0]), (str(res_a[1]) if len(res_a) > 1 else "ok"), (list(res_a[2]) if len(res_a) > 2 else [])
-                else:
-                    auth_ok, auth_detail = bool(res_a), ("ok" if res_a else "unauth")
-            elif not include_auth or mocked_env:
-                auth_ok, auth_detail = True, "mocked_or_skipped"
+                ra = auth_fn(h, exe)
+                aok, adet, cms = ((bool(ra[0]), str(ra[1]) if len(ra) > 1 else "ok", list(ra[2]) if len(ra) > 2 else [])
+                                  if isinstance(ra, tuple) else (bool(ra), "ok" if ra else "unauth", []))
+            elif not include_auth or mocked:
+                aok, adet = True, "mocked_or_skipped"
             else:
-                auth_ok, auth_detail, cfg_models = _probe_harness_auth(h, exe, timeout=timeout, runner=runner)
-
-        available = bool(installed and auth_ok)
-        auth_kind = (
-            "verified_cli" if auth_detail.startswith(("oauth:", "cli_auth_ok", "agy_usage_ok"))
-            else ("env" if auth_detail.startswith("env:") else ("config_file" if auth_ok else "none"))
-        )
-        entry = {
-            "available": available, "installed": installed, "auth_ok": auth_ok, "auth_kind": auth_kind,
-            "status": "READY" if available else ("UNAUTH" if installed else "MISSING"),
-            "auth_detail": auth_detail, "path": found, "executable": exe, "version": version,
-            "configured_models_count": len(cfg_models), "configured_models": cfg_models[:60],
-            "probe_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "supports_resume": True, "supports_stream_json": True, "supports_acp": (h == "agy"),
-            "sandboxed_readonly": True, "role_affinity": list(_ROLE_AFFINITY[h]), "error": err,
-        }
-        if h in SUPPORTED_HARNESSES:
-            harnesses[h] = entry
-        else:
-            optional_harnesses[h] = entry
-            if include_optional:
-                harnesses[h] = entry
-
+                aok, adet, cms = _probe_auth(h, exe, timeout=timeout, runner=runner)
+        ak = "verified_cli" if adet.startswith(("oauth:", "cli_auth_ok", "agy_usage_ok")) else ("env" if adet.startswith("env:") else ("config_file" if aok else "none"))
+        hs[h] = _probe_row(bool(inst and aok), inst, aok, adet, found, exe, cms, t0, acp=(h == "agy"), aff=_ROLE_AFF[h], extra={"auth_kind": ak, "version": ver, "error": err})
     if include_custom:
-        try:
+        cmap: dict[str, dict[str, Any]] = {}
+        with contextlib.suppress(OSError, PermissionError, ValueError):
             cmap = load_custom_harnesses(path=custom_path)
-        except (OSError, PermissionError, ValueError):
-            cmap = {}
-        for cname, spec in cmap.items():
-            t0 = time.perf_counter()
-            if spec["protocol"] == "openai-compat":
-                found_bin = spec.get("base_url") or None
-            else:
-                b0 = spec["command"][0]
-                found_bin = b0 if Path(b0).is_file() else (which_fn or shutil.which)(b0)
-            installed = bool(found_bin)
-            auth_envs = spec.get("auth_env") or []
-            auth_ok = True if not auth_envs else any(bool(os.environ.get(ek, "").strip()) for ek in auth_envs)
-            available = bool(installed and auth_ok)
-            custom_harnesses[cname] = {
-                "available": available, "installed": installed, "auth_ok": auth_ok,
-                "status": "READY" if available else ("UNAUTH" if installed else "MISSING"),
-                "auth_detail": ("env_ok" if auth_ok else f"missing_env:{','.join(auth_envs)}"),
-                "protocol": spec["protocol"], "path": found_bin, "executable": spec["command"], "version": "",
-                "configured_models_count": len(spec["models"]), "configured_models": spec["models"][:60],
-                "probe_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                "supports_resume": bool(spec["resume_args"] or spec["protocol"] == "acp"),
-                "supports_stream_json": True, "supports_acp": (spec["protocol"] == "acp"),
-                "sandboxed_readonly": bool(spec["sandboxed_readonly"]), "role_affinity": list(spec["role_affinity"]), "error": None,
-            }
-
+        for cn, s in cmap.items():
+            t0, c0 = time.perf_counter(), (s["command"][0] if s["command"] else "")
+            fb = (s.get("base_url") or None) if s["protocol"] == "openai-compat" else (c0 if Path(c0).is_file() else (which_fn or shutil.which)(c0))
+            inst, aenvs = bool(fb), s.get("auth_env") or []
+            aok = True if not aenvs else any(bool(os.environ.get(ek, "").strip()) for ek in aenvs)
+            chs[cn] = _probe_row(bool(inst and aok), inst, aok, ("env_ok" if aok else f"missing_env:{','.join(aenvs)}"), fb, s["command"], s["models"], t0,
+                                 resume=bool(s["resume_args"] or s["protocol"] == "acp"), acp=(s["protocol"] == "acp"),
+                                 sb=bool(s["sandboxed_readonly"]), aff=s["role_affinity"], extra={"protocol": s["protocol"], "version": ""})
     prof = profile if isinstance(profile, dict) else _profile.load_profile()
-    role_probes = (
-        ("coding", "coder", True), ("math", "math-redteam", False), ("review", "reviewer", False),
-        ("long-context", "whole-repo-closeread", False), ("fast", "fast-map", False), ("research", "researcher", False),
-    )
-    rec_pairs = {
-        b: {k: s[k] for k in ("harness", "model", "reason")}
-        for b, r, w in role_probes
-        for s in [select_harness("auto", role=r, write_enabled=w, available=harnesses, profile=prof)]
-    }
-    return {
-        "ok": True, "harnesses": harnesses, "optional_harnesses": optional_harnesses, "custom_harnesses": custom_harnesses,
-        "available_harnesses": [h for h in SUPPORTED_HARNESSES if harnesses[h]["available"]],
-        "unauthenticated_harnesses": [h for h in SUPPORTED_HARNESSES if harnesses[h]["installed"] and not harnesses[h]["auth_ok"]],
-        "recommended_by_role": {k: rec_pairs[k]["harness"] for k in ("coding", "review", "research")},
-        "recommended_pairs": rec_pairs, "total_probe_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
-    }
-
-
+    probes = (("coding", "coder", True), ("math", "math-redteam", False), ("review", "reviewer", False),
+              ("long-context", "whole-repo-closeread", False), ("fast", "fast-map", False), ("research", "researcher", False))
+    rec = {b: {k: s[k] for k in ("harness", "model", "reason")} for b, r, w in probes for s in [select_harness("auto", role=r, write_enabled=w, available=hs, profile=prof)]}
+    return {"ok": True, "harnesses": hs, "optional_harnesses": {}, "custom_harnesses": chs, "available_harnesses": [h for h in SUPPORTED_HARNESSES if hs[h]["available"]],
+            "unauthenticated_harnesses": [h for h in SUPPORTED_HARNESSES if hs[h]["installed"] and not hs[h]["auth_ok"]],
+            "recommended_by_role": {k: rec[k]["harness"] for k in ("coding", "review", "research")}, "recommended_pairs": rec,
+            "total_probe_ms": round((time.perf_counter() - t_all) * 1000.0, 1)}
 def classify_role_bucket(role: str = "", *, write_enabled: bool = False) -> str:
     rs = (role or "").strip()
-    if _MATH_ROLE_RE.search(rs):
-        return "math"
-    if _LONG_CTX_ROLE_RE.search(rs):
-        return "long-context"
-    if _FAST_ROLE_RE.search(rs) and not write_enabled:
-        return "fast"
-    if write_enabled or _CODE_ROLE_RE.search(rs):
-        return "coding"
-    return "review" if _REVIEW_ROLE_RE.search(rs) else "research"
-
-
+    return ("math" if _MATH_RE.search(rs) else ("long-context" if _LONG_RE.search(rs) else (
+        "fast" if (_FAST_RE.search(rs) and not write_enabled) else ("coding" if (write_enabled or _CODE_RE.search(rs)) else ("review" if _REV_RE.search(rs) else "research")))))
 def _model_preferred_harness(model: str) -> str | None:
-    bare = (model or "").strip().lower()
-    if not bare:
+    if not (bare := (model or "").strip().lower()):
         return None
-    if is_disallowed_pi_bridge_model(bare):
+    pfx, tail = (bare.split("/", 1)[0] if "/" in bare else ""), bare.split("/")[-1].split(":")[0]
+    if is_disallowed_pi_bridge_model(bare) or pfx in ("agy", "agy-cli", "antigravity"):
         return "agy"
-    prefix = bare.split("/", 1)[0] if "/" in bare else ""
-    tail = bare.split("/")[-1].split(":")[0]
-    if prefix in ("agy", "agy-cli", "antigravity"):
-        return "agy"
-    if prefix in ("anthropic", "claude") or tail.startswith("claude-"):
+    if pfx in ("anthropic", "claude") or tail.startswith("claude-"):
         return "claude"
-    if prefix in ("codex", "openai", "openai-codex") or tail.startswith(("gpt-", "o1", "o3", "o4", "codex")):
+    if pfx in ("codex", "openai", "openai-codex") or tail.startswith(("gpt-", "o1", "o3", "o4", "codex")):
         return "codex"
-    if prefix in ("google", "gemini") or tail.startswith(("gemini-", "gemini-4", "gemini-helium")):
-        return "gemini"
-    return "pi"
-
-
+    return "gemini" if (pfx in ("google", "gemini") or tail.startswith(("gemini-", "gemini-4", "gemini-helium"))) else "pi"
 def infer_harness_for_model(model: str, *, harness_preference: str = "native-first", pi_models: list[str] | set[str] | None = None) -> tuple[str, list[str]]:
     raw = (model or "").strip()
     if is_disallowed_pi_bridge_model(raw):
@@ -558,308 +308,182 @@ def infer_harness_for_model(model: str, *, harness_preference: str = "native-fir
     if pref == "codex":
         pi_has = bool(pi_models and any(str(m).lower() in (raw.lower(), f"codex/{raw}".lower()) for m in pi_models))
         return ("pi", ["pi", "codex"]) if (harness_preference == "pi-first" or (harness_preference == "auto" and pi_has)) else ("codex", ["codex", "pi"])
-    if pref == "agy":
-        return "agy", ["agy"]
-    if pref == "claude":
-        return "claude", ["claude", "agy", "pi"]
-    if pref == "gemini":
-        return "agy", ["agy", "gemini"]
-    return "pi", ["pi"]
-
-
+    return {"agy": ("agy", ["agy"]), "claude": ("claude", ["claude", "agy", "pi"]), "gemini": ("agy", ["agy", "gemini"])}.get(pref, ("pi", ["pi"]))
 def is_model_compatible_with_harness(harness: str, model: str) -> bool:
     h, raw = (harness or "").strip().lower(), (model or "").strip()
-    if not raw:
-        return True
-    if h == "pi" and is_disallowed_pi_bridge_model(raw):
-        return False
-    return h in infer_harness_for_model(raw)[1]
-
-
-def _resolve_swarm_default_model() -> str:
-    for role in ("swarm-worker", "pi-worker"):
-        cand = (_profile.role_model(role) or "").strip()
-        if cand and cand != role and not _profile.is_unmapped_role(cand):
-            return cand
-    return DEFAULT_SWARM_FALLBACK_MODEL
-
-
+    return True if not raw else (False if (h == "pi" and is_disallowed_pi_bridge_model(raw)) else (h in infer_harness_for_model(raw)[1]))
 def _default_model_for_harness(harness: str, *, write_enabled: bool = False, bucket: str = "", profile: dict[str, Any] | None = None) -> str:
-    prof = profile if isinstance(profile, dict) else _profile.load_profile()
-    eff_bucket = bucket or ("coding" if write_enabled else "research")
-    pools = prof.get("quota_pools") if isinstance(prof.get("quota_pools"), dict) else {}
-    for pname in _BUCKET_POOL_MAP.get(eff_bucket, ()):
-        for cand in pools.get(pname) or ():
-            c_s = str(cand).strip()
-            if not c_s or not is_model_compatible_with_harness(harness, c_s):
-                continue
-            pref = _model_preferred_harness(c_s)
-            if (harness in ("codex", "claude", "gemini") and pref == harness) or (harness == "agy" and pref in ("agy", "gemini", "claude")) or harness == "pi":
-                return c_s
-    models_map = prof.get("models") if isinstance(prof.get("models"), dict) else {}
-    for rk in _BUCKET_PROFILE_ROLES.get(eff_bucket, ()):
-        cand = str(models_map.get(rk) or "").strip()
-        if cand and not _profile.is_unmapped_role(cand) and is_model_compatible_with_harness(harness, cand):
-            if harness in ("codex", "claude", "gemini") and _model_preferred_harness(cand) != harness:
-                continue
-            return cand
+    prof, eb = (profile if isinstance(profile, dict) else _profile.load_profile()), (bucket or ("coding" if write_enabled else "research"))
+    pools, mmap = _prof_map(prof, "quota_pools"), _prof_map(prof, "models")
+    cands = [*(str(m).strip() for pn in _B_POOLS.get(eb, ()) for m in (pools.get(pn) or ())), *(str(mmap.get(rk) or "").strip() for rk in _B_ROLES.get(eb, ()))]
+    for c in cands:
+        if c and not _profile.is_unmapped_role(c) and is_model_compatible_with_harness(harness, c):
+            pref = _model_preferred_harness(c)
+            if harness == "pi" or (harness == "agy" and pref in ("agy", "gemini", "claude")) or (harness in ("codex", "claude", "gemini") and pref == harness):
+                return c
     if harness == "pi":
-        return _resolve_swarm_default_model()
+        pi_cands = ((_profile.role_model(r) or "").strip() for r in ("swarm-worker", "pi-worker"))
+        return next((c for c in pi_cands if c and c not in ("swarm-worker", "pi-worker") and not _profile.is_unmapped_role(c)), DEFAULT_SWARM_FALLBACK_MODEL)
     if harness == "agy":
         return "claude-sonnet-5-5-high" if write_enabled else "gemini-4-carbon-high"
-    w_role = "engineering-worker" if write_enabled else "cross-family-reviewer"
-    role_fb = {"codex": w_role, "claude": "editorial-reviewer"}.get(harness)
-    if role_fb:
-        cand = _profile.role_model(role_fb)
-        if cand and not _profile.is_unmapped_role(cand) and _model_preferred_harness(cand) == harness:
-            return cand
-    return ""
-
-
-def _alias_matches(alias: str, target: str) -> bool:
+    rfb = {"codex": ("engineering-worker" if write_enabled else "cross-family-reviewer"), "claude": "editorial-reviewer"}.get(harness)
+    c = _profile.role_model(rfb) if rfb else ""
+    return c if (c and not _profile.is_unmapped_role(c) and _model_preferred_harness(c) == harness) else ""
+def _alias_hit(alias: str, target: str) -> bool:
     a, t = (alias or "").strip().lower(), (target or "").strip().lower()
     return bool(a and t and (a == t or re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", t)))
-
-
 def _pair_quota_penalty(harness: str, model: str, *, cooldowns: dict[str, Any], providers: dict[str, Any]) -> int:
-    low_m = (model or "").strip().lower()
-    m_tokens = [tok for tok in (low_m, low_m.split("/", 1)[0] if "/" in low_m else "", low_m.split("/")[-1]) if tok]
-    h_aliases = _HARNESS_PROVIDER_MAP.get(harness, (harness,))
-    aliases = (*h_aliases, *m_tokens)
-    for key in cooldowns:
-        lk = str(key).lower()
-        if (low_m and _alias_matches(low_m, lk)) or any(_alias_matches(a, lk) for a in h_aliases):
-            return 2
-    prov_map = providers.get("providers") if isinstance(providers.get("providers"), dict) else providers
-    penalty = 0
-    for pname, pinfo in prov_map.items():
-        if not isinstance(pinfo, dict) or not any(_alias_matches(a, str(pname).lower()) for a in aliases):
-            continue
-        st = str(pinfo.get("pace_status") or pinfo.get("status") or "").lower()
-        if pinfo.get("cooled_down") is True or pinfo.get("available") is False or st in ("exhausted", "blocked", "rate_limited"):
-            return 2
-        if st in ("conserve", "warning", "low"):
-            penalty = max(penalty, 1)
-    return penalty
-
-
+    lm, ha = (model or "").strip().lower(), _H_PROV.get(harness, (harness,))
+    aliases = (*ha, *(t for t in (lm, lm.split("/", 1)[0] if "/" in lm else "", lm.split("/")[-1]) if t))
+    if any((lm and _alias_hit(lm, str(k).lower())) or any(_alias_hit(a, str(k).lower()) for a in ha) for k in cooldowns):
+        return 2
+    pmap, pen = (_prof_map(providers, "providers") or providers), 0
+    for pn, pi in pmap.items():
+        if isinstance(pi, dict) and any(_alias_hit(a, str(pn).lower()) for a in aliases):
+            st = str(pi.get("pace_status") or pi.get("status") or "").lower()
+            if pi.get("cooled_down") is True or pi.get("available") is False or st in ("exhausted", "blocked", "rate_limited"):
+                return 2
+            pen = max(pen, 1) if st in ("conserve", "warning", "low") else pen
+    return pen
 def _tier_candidates(tier: str, profile: dict[str, Any]) -> list[str]:
-    cfg_tiers = profile.get("capability_tiers") if isinstance(profile.get("capability_tiers"), dict) else {}
-    raw = cfg_tiers.get(tier)
-    if isinstance(raw, list) and raw:
-        return [str(x).strip() for x in raw if isinstance(x, str) and x.strip()]
-    pools = profile.get("quota_pools") if isinstance(profile.get("quota_pools"), dict) else {}
-    tier_pools = {"bulk-free": ("research", "fast"), "workhorse": ("coding", "review"), "flagship": ("math", "review", "coding")}.get(tier, ())
-    out = [str(m).strip() for pn in tier_pools for m in (pools.get(pn) or ()) if isinstance(m, str) and m.strip()]
-    for m in DEFAULT_TIER_CANDIDATES.get(tier, ()):
-        if m not in out:
-            out.append(m)
-    return out
-
-
+    if isinstance(raw := _prof_map(profile, "capability_tiers").get(tier), list) and raw:
+        return _slist(raw)
+    pools, tp = _prof_map(profile, "quota_pools"), {"bulk-free": ("research", "fast"), "workhorse": ("coding", "review"), "flagship": ("math", "review", "coding")}.get(tier, ())
+    out = [m for pn in tp for m in _slist(pools.get(pn))]
+    return [*out, *(m for m in DEFAULT_TIER_CANDIDATES.get(tier, ()) if m not in out)]
 def next_escalation_tier(current_tier: str, *, consecutive_failures: int, escalate_after: int = 2, max_tier: str = "flagship") -> str | None:
     cur, cap = (current_tier or "bulk-free").strip().lower(), (max_tier or "flagship").strip().lower()
     if consecutive_failures < max(1, int(escalate_after)) or cur not in ESCALATION_LADDER or cap not in ESCALATION_LADDER:
         return None
-    idx, cap_idx = ESCALATION_LADDER.index(cur), ESCALATION_LADDER.index(cap)
-    return ESCALATION_LADDER[idx + 1] if idx < cap_idx else None
-
-
+    idx, cidx = ESCALATION_LADDER.index(cur), ESCALATION_LADDER.index(cap)
+    return ESCALATION_LADDER[idx + 1] if idx < cidx else None
+def _ready_state(available: dict[str, dict[str, Any]] | None, prof: dict[str, Any], which_fn: Any, auth_fn: Any) -> tuple[dict[str, dict[str, Any]], set[str], list[str]]:
+    pmap = available if isinstance(available, dict) else probe_harnesses(include_version=False, include_auth=True, which_fn=which_fn, auth_fn=auth_fn, profile=prof)["harnesses"]
+    ready = {h for h in SUPPORTED_HARNESSES if isinstance(pmap.get(h), dict) and pmap[h].get("available")}
+    pi_m = [str(m) for m in ((pmap.get("pi") or {}).get("configured_models") or []) if not is_disallowed_pi_bridge_model(str(m))]
+    return pmap, ready, pi_m
+def _expand_pairs(
+    cands: list[str], *, ready: set[str], pref: str, pi_m: list[str], seen: set[tuple[str, str]],
+    out: list[tuple[str, str]], all_compat: bool = False, skip_lineage: str = "",
+) -> None:
+    for m in cands:
+        if not (ms := str(m).strip()) or _profile.is_unmapped_role(ms) or is_disallowed_pi_bridge_model(ms) or (skip_lineage and _profile.model_lineage(ms) == skip_lineage):
+            continue
+        prim, compat = infer_harness_for_model(ms, harness_preference=pref, pi_models=pi_m)
+        for h in (prim, *(c for c in compat if c != prim)):
+            if (not ready or h in ready) and not (h == "pi" and is_disallowed_pi_bridge_model(ms)):
+                if (sig := (h, ms.lower())) not in seen:
+                    seen.add(sig)
+                    out.append((h, ms))
+                if not all_compat:
+                    break
+_order_quota = lambda pairs, cds, provs: [p for _, p in sorted(enumerate(pairs), key=lambda it: (_pair_quota_penalty(it[1][0], it[1][1], cooldowns=cds, providers=provs), it[0]))]
+def _sel_res(h: str, m: str, bucket: str, tier: str, prof: dict[str, Any], fb: list[tuple[str, str]], reason: str, **extra: Any) -> dict[str, Any]:
+    return {
+        **extra, "harness": h, "model": m, "bucket": bucket, "tier": tier, "model_tier": _metering.classify_model_tier(m, profile=prof),
+        "fallback_pairs": fb, "fallback_chain": list(dict.fromkeys(fh for fh, _ in fb if fh != h)), "reason": reason,
+    }
 def resolve_redteam_pair(
     author_model: str, *, available: dict[str, dict[str, Any]] | None = None, profile: dict[str, Any] | None = None,
     strict: bool = True, allow_network: bool = False, which_fn=None, auth_fn=None,
 ) -> dict[str, Any]:
-    prof = profile if isinstance(profile, dict) else _profile.load_profile()
-    author_lineage = _profile.model_lineage(author_model) if author_model else ""
-    probe_map = (
-        available
-        if isinstance(available, dict)
-        else probe_harnesses(include_version=False, include_auth=True, which_fn=which_fn, auth_fn=auth_fn, profile=prof)["harnesses"]
+    prof, alin = (profile if isinstance(profile, dict) else _profile.load_profile()), (_profile.model_lineage(author_model) if author_model else "")
+    pmap, ready, pi_m = _ready_state(available, prof, which_fn, auth_fn)
+    cands, seen = [], set()
+    _expand_pairs(
+        [*_tier_candidates("flagship", prof), *_tier_candidates("workhorse", prof), *_tier_candidates("bulk-free", prof)],
+        ready=ready, pref=str(prof.get("harness_preference") or "pi-first").strip().lower(), pi_m=pi_m, seen=seen, out=cands, skip_lineage=alin,
     )
-    ready_set = {h for h in SUPPORTED_HARNESSES if isinstance(probe_map.get(h), dict) and probe_map[h].get("available")}
-    pi_models = (probe_map.get("pi") or {}).get("configured_models") or []
-    pref_mode = str(prof.get("harness_preference") or "pi-first").strip().lower()
-
-    candidates: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for m in (*_tier_candidates("flagship", prof), *_tier_candidates("workhorse", prof), *_tier_candidates("bulk-free", prof)):
-        if not m or is_disallowed_pi_bridge_model(m) or (author_lineage and _profile.model_lineage(m) == author_lineage):
-            continue
-        prim, compat = infer_harness_for_model(m, harness_preference=pref_mode, pi_models=pi_models)
-        for h in (prim, *[c for c in compat if c != prim]):
-            if not ready_set or h in ready_set:
-                if (sig := (h, m.lower())) not in seen:
-                    seen.add(sig)
-                    candidates.append((h, m))
-                break
-
-    if not candidates:
+    if not cands:
         if strict:
+            err = f"no ready cross-family verifier outside lineage `{alin or 'unknown'}`"
             return {
-                "ok": False, "error_code": "NO_CROSS_FAMILY_HARNESS",
-                "error": f"no ready cross-family verifier outside lineage `{author_lineage or 'unknown'}`",
-                "author_lineage": author_lineage, "harness": "", "model": "", "fallback_pairs": [], "fallback_chain": [],
+                "ok": False, "error_code": "NO_CROSS_FAMILY_HARNESS", "author_lineage": alin,
+                "error": err, "harness": "", "model": "", "fallback_pairs": [], "fallback_chain": [],
             }
-        fb_sel = select_harness("auto", role="reviewer", available=probe_map, profile=prof, allow_network=allow_network)
-        return {"ok": True, "warning": "cross_family_unavailable", "author_lineage": author_lineage, **fb_sel}
-
-    cd = _quota.load_cooldowns()
-    ordered = [pair for _, pair in sorted(enumerate(candidates), key=lambda it: (_pair_quota_penalty(it[1][0], it[1][1], cooldowns=cd, providers={}), it[0]))]
+        sel = select_harness("auto", role="reviewer", available=pmap, profile=prof, allow_network=allow_network)
+        return {"ok": True, "warning": "cross_family_unavailable", "author_lineage": alin, **sel}
+    ordered = _order_quota(cands, _quota.load_cooldowns(), {})
     h0, m0 = ordered[0]
-    fb_pairs = ordered[1:]
-    return {
-        "ok": True, "harness": h0, "model": m0, "tier": "redteam", "bucket": "review", "author_lineage": author_lineage,
-        "verifier_lineage": _profile.model_lineage(m0), "model_tier": _metering.classify_model_tier(m0, profile=prof),
-        "fallback_pairs": fb_pairs, "fallback_chain": list(dict.fromkeys(fh for fh, _ in fb_pairs if fh != h0)),
-        "reason": f"redteam:cross_family({author_lineage or 'any'}->{_profile.model_lineage(m0) or 'other'})",
-    }
-
-
+    vlin = _profile.model_lineage(m0)
+    rsn = f"redteam:cross_family({alin or 'any'}->{vlin or 'other'})"
+    return _sel_res(h0, m0, "review", "redteam", prof, ordered[1:], rsn, ok=True, author_lineage=alin, verifier_lineage=vlin)
 def select_harness(
     requested: str = "auto", *, role: str = "", tier: str = "", write_enabled: bool = False, allow_unsandboxed: bool = False,
-    model: str = "", author_model: str = "", available: dict[str, dict[str, Any]] | None = None, profile: dict[str, Any] | None = None,
-    allow_network: bool = False, which_fn=None, auth_fn=None, custom_path: Path | None = None,
+    model: str = "", author_model: str = "", available: dict[str, dict[str, Any]] | None = None,
+    profile: dict[str, Any] | None = None, allow_network: bool = False, which_fn=None, auth_fn=None, custom_path: Path | None = None,
 ) -> dict[str, Any]:
     req = (requested or "auto").strip().lower()
     cmap = load_custom_harnesses(path=custom_path) if req not in VALID_HARNESS_OPTS else {}
     if req not in VALID_HARNESS_OPTS and req not in cmap:
         raise ValueError(f"harness must be one of {', '.join(VALID_HARNESS_OPTS)} (or registered in ~/.rds/harnesses.json)")
     prof = profile if isinstance(profile, dict) else _profile.load_profile()
-    bucket, eff_tier = classify_role_bucket(role, write_enabled=write_enabled), (tier or "").strip().lower()
-    explicit_model = "" if (model or "").strip().lower() == "auto" else (model or "").strip()
-
+    bucket, etier = classify_role_bucket(role, write_enabled=write_enabled), (tier or "").strip().lower()
+    exp_m = "" if (model or "").strip().lower() == "auto" else (model or "").strip()
     if req != "auto":
         if req in cmap and not write_enabled and not allow_unsandboxed and not cmap[req]["sandboxed_readonly"]:
             raise PermissionError(f"UNSANDBOXED_HARNESS_REFUSED: custom harness `{req}` is not sandboxed for read-only mode")
-        if req == "pi" and is_disallowed_pi_bridge_model(explicit_model):
-            raise PermissionError(f"OFFICIAL_PATH_ONLY: `{explicit_model}` cannot route Gemini through `pi`; use official `agy` or `gemini`")
-        if req in cmap:
-            eff_model = explicit_model or (cmap[req]["models"][0] if cmap[req]["models"] else "")
-        elif explicit_model and is_model_compatible_with_harness(req, explicit_model):
-            eff_model = explicit_model
-        else:
-            eff_model = _default_model_for_harness(req, write_enabled=write_enabled, bucket=bucket, profile=prof)
-        return {
-            "harness": req, "model": eff_model, "bucket": bucket, "tier": eff_tier or "explicit",
-            "model_tier": _metering.classify_model_tier(eff_model, profile=prof),
-            "fallback_pairs": [], "fallback_chain": [], "reason": f"explicit:{req}",
-        }
-
-    if eff_tier == "redteam":
+        if req == "pi" and is_disallowed_pi_bridge_model(exp_m):
+            raise PermissionError(f"OFFICIAL_PATH_ONLY: `{exp_m}` cannot route Gemini through `pi`; use official `agy` or `gemini`")
+        dm = _default_model_for_harness(req, write_enabled=write_enabled, bucket=bucket, profile=prof)
+        eff_m = (exp_m or (cmap[req]["models"][0] if cmap[req]["models"] else "")) if req in cmap else (exp_m if (exp_m and is_model_compatible_with_harness(req, exp_m)) else dm)
+        return _sel_res(req, eff_m, bucket, etier or "explicit", prof, [], f"explicit:{req}")
+    if etier == "redteam":
         return resolve_redteam_pair(author_model, available=available, profile=prof, strict=True, allow_network=allow_network, which_fn=which_fn, auth_fn=auth_fn)
-
-    probe_map = (
-        available
-        if isinstance(available, dict)
-        else probe_harnesses(include_version=False, include_auth=True, which_fn=which_fn, auth_fn=auth_fn, profile=prof)["harnesses"]
-    )
-    ready_set = {h for h in SUPPORTED_HARNESSES if isinstance(probe_map.get(h), dict) and probe_map[h].get("available")}
-    pi_cfg = [m for m in ((probe_map.get("pi") or {}).get("configured_models") or []) if not is_disallowed_pi_bridge_model(str(m))]
-    pref_mode = str(prof.get("harness_preference") or ("pi-first" if eff_tier else "native-first")).strip().lower()
-
-    raw_pairs, seen_pairs = [], set()
-
-    def _add_pair(h: str, m: str) -> None:
-        m_s = (m or "").strip()
-        if not (h == "pi" and is_disallowed_pi_bridge_model(m_s)) and (sig := (h, m_s.lower())) not in seen_pairs:
-            seen_pairs.add(sig)
-            raw_pairs.append((h, m_s))
-
-    def _add_models(cands: list[str], *, all_compat: bool = False) -> None:
-        for m in cands:
-            m_s = str(m).strip()
-            if not m_s or _profile.is_unmapped_role(m_s) or is_disallowed_pi_bridge_model(m_s):
-                continue
-            prim, compat = infer_harness_for_model(m_s, harness_preference=pref_mode, pi_models=pi_cfg)
-            for h in (prim, *[c for c in compat if c != prim]):
-                if not ready_set or h in ready_set:
-                    _add_pair(h, m_s)
-                    if not all_compat:
-                        break
-
-    if explicit_model:
-        _add_models([explicit_model], all_compat=True)
-    if eff_tier in ESCALATION_LADDER:
-        _add_models(_tier_candidates(eff_tier, prof), all_compat=True)
-
-    pools = prof.get("quota_pools") if isinstance(prof.get("quota_pools"), dict) else {}
-    pool_models = list(dict.fromkeys(str(m).strip() for pn in _BUCKET_POOL_MAP.get(bucket, ()) for m in (pools.get(pn) or ()) if str(m).strip()))
+    _, ready, pi_cfg = _ready_state(available, prof, which_fn, auth_fn)
+    pref, raw_pairs, seen = str(prof.get("harness_preference") or ("pi-first" if etier else "native-first")).strip().lower(), [], set()
+    _expand_pairs([exp_m], ready=ready, pref=pref, pi_m=pi_cfg, seen=seen, out=raw_pairs, all_compat=True) if exp_m else None
+    _expand_pairs(_tier_candidates(etier, prof), ready=ready, pref=pref, pi_m=pi_cfg, seen=seen, out=raw_pairs, all_compat=True) if etier in ESCALATION_LADDER else None
+    pools, mmap = _prof_map(prof, "quota_pools"), _prof_map(prof, "models")
+    pms = list(dict.fromkeys(m for pn in _B_POOLS.get(bucket, ()) for m in _slist(pools.get(pn))))
     if bucket == "long-context":
-        long_hits = [m for m in [*pool_models, *pi_cfg] if _LONG_CTX_MODEL_RE.search(str(m))]
-        pool_models = [*long_hits, *[m for m in pool_models if m not in long_hits]]
-    if not eff_tier and bucket in ("coding", "math") and pref_mode != "pi-first" and ("codex" in ready_set or not ready_set):
-        native = [m for m in pool_models if _model_preferred_harness(m) == "codex"]
-        pool_models = [*native, *[m for m in pool_models if m not in native]]
-    _add_models(pool_models)
-
-    models_map = prof.get("models") if isinstance(prof.get("models"), dict) else {}
-    _add_models([str(models_map.get(rk) or "").strip() for rk in _BUCKET_PROFILE_ROLES.get(bucket, ())])
-
-    base_h = list(_BUCKET_HARNESS_ORDER.get(bucket, ("pi", "agy", "codex", "claude", "gemini")))
+        lh = [m for m in [*pms, *pi_cfg] if _LONG_M_RE.search(str(m))]
+        pms = [*lh, *(m for m in pms if m not in lh)]
+    if not etier and bucket in ("coding", "math") and pref != "pi-first" and ("codex" in ready or not ready):
+        nat = [m for m in pms if _model_preferred_harness(m) == "codex"]
+        pms = [*nat, *(m for m in pms if m not in nat)]
+    _expand_pairs([*pms, *(str(mmap.get(rk) or "").strip() for rk in _B_ROLES.get(bucket, ()))], ready=ready, pref=pref, pi_m=pi_cfg, seen=seen, out=raw_pairs)
+    base_h = list(_B_ORDER.get(bucket, SUPPORTED_HARNESSES))
+    def_m = lambda hh: _default_model_for_harness(hh, write_enabled=write_enabled, bucket=bucket, profile=prof)
     for h in base_h:
-        if (not ready_set or h in ready_set) and not any(ph == h for ph, _ in raw_pairs):
-            _add_pair(h, _default_model_for_harness(h, write_enabled=write_enabled, bucket=bucket, profile=prof))
-
-    filtered = [p for p in raw_pairs if (not ready_set or p[0] in ready_set)] or [
-        (h, _default_model_for_harness(h, write_enabled=write_enabled, bucket=bucket, profile=prof)) for h in base_h
-    ]
-    cooldowns, providers = {}, {}
-    try:
-        cooldowns = _quota.load_cooldowns() or {}
-    except Exception:
-        pass
-    try:
-        if pools or eff_tier:
-            q_live, _ = _quota.fetch_gateway_state(allow_network=allow_network, fresh_only=True, include_agy=("agy" in ready_set))
-            ps = _quota.summarize_providers(q_live) or {}
-            providers = ps.get("providers") if isinstance(ps.get("providers"), dict) else (ps if isinstance(ps, dict) else {})
-    except Exception:
-        pass
-
-    ordered = [pair for _, pair in sorted(enumerate(filtered), key=lambda it: (_pair_quota_penalty(it[1][0], it[1][1], cooldowns=cooldowns, providers=providers), it[0]))]
-    chosen_h, chosen_m = ordered[0]
-    fb_pairs = ordered[1:]
-    model_hint = _model_preferred_harness(explicit_model) if explicit_model else None
-    reason = (f"tier:{eff_tier}" if eff_tier else f"auto:{bucket}") + (f"+model:{model_hint}" if model_hint else "") + ("" if ready_set else "+no_cli_probed")
-    return {
-        "harness": chosen_h, "model": chosen_m, "bucket": bucket, "tier": eff_tier or bucket,
-        "model_tier": _metering.classify_model_tier(chosen_m, profile=prof),
-        "fallback_pairs": fb_pairs, "fallback_chain": list(dict.fromkeys(fh for fh, _ in fb_pairs if fh != chosen_h)), "reason": reason,
-    }
-
-
+        if (not ready or h in ready) and not any(ph == h for ph, _ in raw_pairs):
+            dm = def_m(h)
+            if not (h == "pi" and is_disallowed_pi_bridge_model(dm)) and (sig := (h, dm.lower())) not in seen:
+                seen.add(sig)
+                raw_pairs.append((h, dm))
+    filtered = [p for p in raw_pairs if (not ready or p[0] in ready)] or [(h, def_m(h)) for h in base_h]
+    cds, provs = {}, {}
+    with contextlib.suppress(Exception):
+        cds = _quota.load_cooldowns() or {}
+    with contextlib.suppress(Exception):
+        if pools or etier:
+            ps = _quota.summarize_providers(_quota.fetch_gateway_state(allow_network=allow_network, fresh_only=True, include_agy=("agy" in ready))[0]) or {}
+            provs = _prof_map(ps, "providers") or (ps if isinstance(ps, dict) else {})
+    ordered = _order_quota(filtered, cds, provs)
+    ch, cm, mhint = ordered[0][0], ordered[0][1], (_model_preferred_harness(exp_m) if exp_m else None)
+    reason = (f"tier:{etier}" if etier else f"auto:{bucket}") + (f"+model:{mhint}" if mhint else "") + ("" if ready else "+no_cli_probed")
+    return _sel_res(ch, cm, bucket, etier or bucket, prof, ordered[1:], reason)
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rds ops probe-harnesses", description="Probe installed and authenticated local harness CLIs.")
-    sub = ap.add_subparsers(dest="cmd")
-    p_pr = sub.add_parser("probe", help="Probe installed & authenticated harness CLIs (pi, agy, codex, claude, gemini)")
-    p_pr.add_argument("--no-version", action="store_true")
-    p_pr.add_argument("--no-auth", action="store_true")
-    p_pr.add_argument("--include-optional", action="store_true")
+    p_pr = ap.add_subparsers(dest="cmd").add_parser("probe")
+    [p_pr.add_argument(fl, action="store_true") for fl in ("--no-version", "--no-auth", "--include-optional", "--json")]
     p_pr.add_argument("--timeout", type=float, default=4.0)
-    p_pr.add_argument("--json", action="store_true")
-    args = ap.parse_args((list(sys.argv[1:]) if argv is None else list(argv)) or ["probe"])
-    inc_opt = bool(getattr(args, "include_optional", False))
+    a = ap.parse_args((list(sys.argv[1:]) if argv is None else list(argv)) or ["probe"])
+    inc_opt = bool(getattr(a, "include_optional", False))
     rep = probe_harnesses(
-        include_version=not getattr(args, "no_version", False),
-        include_auth=not getattr(args, "no_auth", False),
-        include_optional=inc_opt, timeout=getattr(args, "timeout", 4.0),
+        include_version=not getattr(a, "no_version", False), include_auth=not getattr(a, "no_auth", False),
+        include_optional=inc_opt, timeout=getattr(a, "timeout", 4.0),
     )
-    if getattr(args, "json", False):
+    if getattr(a, "json", False):
         print(json.dumps(rep, ensure_ascii=False, indent=2))
-    else:
-        print(f"RDS HARNESSES (total_probe_ms={rep['total_probe_ms']}ms):")
-        for h in (ALL_HARNESSES if inc_opt else SUPPORTED_HARNESSES):
-            info = rep["harnesses"][h]
-            ver, auth_note = (f" {info['version']}" if info["version"] else ""), (f" [{info['auth_detail']}]" if info.get("auth_detail") else "")
-            print(f"  {h:8s} {info['status']:7s} {info['probe_ms']:6.1f}ms{ver}{auth_note}  ({info['path'] or 'not installed'})")
-        for cname, cinfo in (rep.get("custom_harnesses") or {}).items():
-            print(f"  {cname:8s} {cinfo['status']:7s} {cinfo['probe_ms']:6.1f}ms [custom:{cinfo['protocol']}]")
-        for role_k in ("coding", "math", "review", "long-context", "fast", "research"):
-            if role_k in (pairs := rep.get("recommended_pairs") or {}):
-                p = pairs[role_k]
-                print(f"  {role_k:12s}: {p['harness']} x {p['model'] or '(cli-default)'}  ({p['reason']})")
+        return 0
+    print(f"RDS HARNESSES (total_probe_ms={rep['total_probe_ms']}ms):")
+    for h in (ALL_HARNESSES if inc_opt else SUPPORTED_HARNESSES):
+        i = rep["harnesses"][h]
+        v, an = (f" {i['version']}" if i["version"] else ""), (f" [{i['auth_detail']}]" if i.get("auth_detail") else "")
+        print(f"  {h:8s} {i['status']:7s} {i['probe_ms']:6.1f}ms{v}{an}  ({i['path'] or 'not installed'})")
+    [print(f"  {cn:8s} {ci['status']:7s} {ci['probe_ms']:6.1f}ms [custom:{ci['protocol']}]") for cn, ci in (rep.get("custom_harnesses") or {}).items()]
+    [print(f"  {rk:12s}: {p['harness']} x {p['model'] or '(cli-default)'}  ({p['reason']})") for rk, p in (rep.get("recommended_pairs") or {}).items()]
     return 0
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

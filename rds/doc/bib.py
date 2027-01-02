@@ -1,97 +1,42 @@
-"""BibTeX / JSONL bibliography verification and DBLP formatting (`rds.doc.bib`).
-
-Adapted with attribution from VeraPyuyi/research-workflow-skills (verify_refs.py, Apache-2.0).
-Resolves entries by arXiv ID -> DOI -> OpenAlex title -> Semantic Scholar fallback with title
-similarity (>= 0.90) and first-author surname checks.
-"""
-
+"""BibTeX / JSONL bibliography verification and DBLP formatting (`rds.doc.bib`, adapted from verify_refs.py, Apache-2.0)."""
 from __future__ import annotations
-
 from difflib import SequenceMatcher
-import hashlib
-import json
+import hashlib, json, re, time, unicodedata, urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
 from pathlib import Path
-import re
-import time
-import unicodedata
-import urllib.error
-import urllib.parse
-import urllib.request
-import xml.etree.ElementTree as ET
-
 from rds.doc import tex_parse
-
-USER_AGENT = "research-direction-selector verify_bib/1.1"
-TITLE_THRESHOLD = 0.90
+USER_AGENT, TITLE_THRESHOLD = "research-direction-selector verify_bib/1.1", 0.90
 _NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
-_TEX_ACCENTS = {
-    "\u0301": "\\'", "\u0300": "\\`", "\u0308": '\\"', "\u0302": "\\^",
-    "\u0303": "\\~", "\u0327": "\\c ", "\u030c": "\\v ", "\u0306": "\\u ", "\u030a": "\\r ",
-}
-_TEX_SPECIAL_CHARS = {
-    "ø": "{\\o}", "Ø": "{\\O}", "ß": "{\\ss}", "ł": "{\\l}", "Ł": "{\\L}",
-    "æ": "{\\ae}", "Æ": "{\\AE}", "đ": "{\\dj}", "ı": "{\\i}",
-}
+_TEX_ACCENTS = {"\u0301": "\\'", "\u0300": "\\`", "\u0308": '\\"', "\u0302": "\\^", "\u0303": "\\~", "\u0327": "\\c ", "\u030c": "\\v ", "\u0306": "\\u ", "\u030a": "\\r "}
+_TEX_SPECIAL_CHARS = {"ø": "{\\o}", "Ø": "{\\O}", "ß": "{\\ss}", "ł": "{\\l}", "Ł": "{\\L}", "æ": "{\\ae}", "Æ": "{\\AE}", "đ": "{\\dj}", "ı": "{\\i}"}
 _DBLP_CONF_RULES: tuple[tuple[str, str], ...] = (
     ("findings of the association for computational linguistics: emnlp", "{EMNLP} (Findings)"),
     ("findings of the association for computational linguistics: naacl", "{NAACL} (Findings)"),
     ("findings of the association for computational linguistics: acl", "{ACL} (Findings)"),
-    ("datasets and benchmarks", "NeurIPS"),
-    ("neural information processing systems", "NeurIPS"),
-    ("international conference on machine learning", "{ICML}"),
-    ("international conference on learning representations", "{ICLR}"),
-    ("conference on language modeling", "{COLM}"),
-    ("north american chapter", "{NAACL-HLT}"),
-    ("annual meeting of the association for computational linguistics", "{ACL}"),
-    ("empirical methods in natural language processing", "{EMNLP}"),
-    ("aaai conference", "{AAAI}"),
-    ("computer vision and pattern recognition", "{CVPR}"),
-    ("international conference on computer vision", "{ICCV}"),
-    ("european conference on computer vision", "{ECCV}"),
-    ("robotics: science and systems", "{RSS}"),
-    ("international conference on robotics and automation", "{ICRA}"),
-    ("conference on robot learning", "{CoRL}"),
-    ("artificial intelligence and statistics", "{AISTATS}"),
-    ("uncertainty in artificial intelligence", "{UAI}"),
-    ("knowledge discovery and data mining", "{KDD}"),
+    ("datasets and benchmarks", "NeurIPS"), ("neural information processing systems", "NeurIPS"),
+    ("international conference on machine learning", "{ICML}"), ("international conference on learning representations", "{ICLR}"),
+    ("conference on language modeling", "{COLM}"), ("north american chapter", "{NAACL-HLT}"),
+    ("annual meeting of the association for computational linguistics", "{ACL}"), ("empirical methods in natural language processing", "{EMNLP}"),
+    ("aaai conference", "{AAAI}"), ("computer vision and pattern recognition", "{CVPR}"),
+    ("international conference on computer vision", "{ICCV}"), ("european conference on computer vision", "{ECCV}"),
+    ("robotics: science and systems", "{RSS}"), ("international conference on robotics and automation", "{ICRA}"),
+    ("conference on robot learning", "{CoRL}"), ("artificial intelligence and statistics", "{AISTATS}"),
+    ("uncertainty in artificial intelligence", "{UAI}"), ("knowledge discovery and data mining", "{KDD}"),
 )
 _DBLP_JOURNAL_RULES: tuple[tuple[str, str], ...] = (
     ("transactions on machine learning research", "Trans. Mach. Learn. Res."),
     ("transactions of the association for computational linguistics", "Trans. Assoc. Comput. Linguistics"),
     ("journal of machine learning research", "J. Mach. Learn. Res."),
     ("ieee transactions on pattern analysis and machine intelligence", "{IEEE} Trans. Pattern Anal. Mach. Intell."),
-    ("ieee transactions on robotics", "{IEEE} Trans. Robotics"),
-    ("ieee transactions on software engineering", "{IEEE} Trans. Software Eng."),
-    ("psychological review", "Psychological Review"),
-    ("annals of statistics", "The Annals of Statistics"),
+    ("ieee transactions on robotics", "{IEEE} Trans. Robotics"), ("ieee transactions on software engineering", "{IEEE} Trans. Software Eng."),
+    ("psychological review", "Psychological Review"), ("annals of statistics", "The Annals of Statistics"),
 )
-
-
-def normalize(text: str | None) -> str:
-    norm = unicodedata.normalize("NFKD", text or "")
-    norm = re.sub(r"\\[a-zA-Z]+|[{}$\\]", " ", norm)
-    norm = re.sub(r"[^a-z0-9 ]", " ", norm.lower())
-    return " ".join(norm.split())
-
-
-def similar(a: str | None, b: str | None) -> bool:
-    na, nb = normalize(a), normalize(b)
-    return bool(na and nb) and SequenceMatcher(None, na, nb).ratio() >= TITLE_THRESHOLD
-
-
+normalize = lambda text: " ".join(re.sub(r"[^a-z0-9 ]", " ", re.sub(r"\\[a-zA-Z]+|[{}$\\]", " ", unicodedata.normalize("NFKD", text or "")).lower()).split())
+similar = lambda a, b: bool((na := normalize(a)) and (nb := normalize(b))) and SequenceMatcher(None, na, nb).ratio() >= TITLE_THRESHOLD
 def surname(author: str | None) -> str:
-    raw = (author or "").strip()
-    if "," in raw:
-        raw = raw.split(",", 1)[0]
+    raw = (author or "").strip().split(",", 1)[0]
     parts = [p for p in normalize(raw).split() if p not in _NAME_SUFFIXES]
     return parts[-1] if parts else ""
-
-
-def _arxiv_from(text: str | None) -> str:
-    m = re.search(r"arxiv(?:\.org)?[:./ ]+(?:(?:abs|pdf)/)?(\d{4}\.\d{4,5})", text or "", re.I)
-    return m.group(1) if m else ""
-
-
+_arxiv_from = lambda text: (m.group(1) if (m := re.search(r"arxiv(?:\.org)?[:./ ]+(?:(?:abs|pdf)/)?(\d{4}\.\d{4,5})", text or "", re.I)) else "")
 def _scan_balanced(text: str, pos: int, open_ch: str, close_ch: str) -> tuple[str, int]:
     depth, j, n = 1, pos + 1, len(text)
     while j < n and depth:
@@ -101,8 +46,6 @@ def _scan_balanced(text: str, pos: int, open_ch: str, close_ch: str) -> tuple[st
         depth += (text[j] == open_ch) - (text[j] == close_ch)
         j += 1
     return (text[pos + 1 : j - 1] if depth == 0 else text[pos + 1 : j]), j
-
-
 def parse_bibtex(text: str) -> list[dict]:
     entries: list[dict] = []
     for match in re.finditer(r"@(\w+)\s*\{\s*([^,\s]+)\s*,", text):
@@ -166,17 +109,10 @@ def parse_bibtex(text: str) -> list[dict]:
             fields.get("eprint", "") if "arxiv" in fields.get("archiveprefix", "").lower() else ""
         ) or _arxiv_from(f"{fields.get('journal', '')} {fields.get('url', '')} {fields.get('eprint', '')}")
         entries.append({
-            "id": key,
-            "entry_type": kind,
-            "title": fields.get("title", ""),
+            "id": key, "entry_type": kind, "title": fields.get("title", ""), "doi": fields.get("doi", ""), "arxiv": arxiv_id, "fields": fields,
             "authors": [a.strip() for a in re.split(r"\s+and\s+", fields.get("author", ""), flags=re.I) if a.strip()],
-            "doi": fields.get("doi", ""),
-            "arxiv": arxiv_id,
-            "fields": fields,
         })
     return entries
-
-
 def _tex_escape_author(name: str) -> str:
     raw = name.strip()
     if "," in raw and raw.lower() != "others":
@@ -184,32 +120,16 @@ def _tex_escape_author(name: str) -> str:
         if len(parts) == 2 and parts[0] and parts[1]:
             raw = f"{parts[1]} {parts[0]}"
         elif len(parts) >= 3 and parts[0] and parts[-1]:
-            jr = " ".join(p for p in parts[1:-1] if p)
-            raw = f"{parts[-1]} {parts[0]} {jr}".strip()
-    out: list[str] = []
-    for ch in raw:
-        if ch in _TEX_SPECIAL_CHARS:
-            out.append(_TEX_SPECIAL_CHARS[ch])
-            continue
-        dec = unicodedata.normalize("NFD", ch)
-        if len(dec) == 2 and dec[1] in _TEX_ACCENTS:
-            out.append("{" + _TEX_ACCENTS[dec[1]] + dec[0] + "}")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _word_needs_case_braces(word: str) -> bool:
-    return any(
-        re.search(r"[A-Z].*[A-Z]", p)
-        or re.search(r"^.+\B[A-Z]", p)
-        or re.search(r"^[a-z]+[A-Z]", p)
-        or (re.search(r"\d", p) and re.search(r"[A-Z]", p))
-        for p in re.split(r"[-/]", word)
-        if p
+            raw = f"{parts[-1]} {parts[0]} {' '.join(p for p in parts[1:-1] if p)}".strip()
+    return "".join(
+        _TEX_SPECIAL_CHARS[ch] if ch in _TEX_SPECIAL_CHARS
+        else (("{" + _TEX_ACCENTS[dec[1]] + dec[0] + "}") if len(dec := unicodedata.normalize("NFD", ch)) == 2 and dec[1] in _TEX_ACCENTS else ch)
+        for ch in raw
     )
-
-
+_word_needs_case_braces = lambda word: any(
+    re.search(r"[A-Z].*[A-Z]|^.+\B[A-Z]|^[a-z]+[A-Z]", p) or (re.search(r"\d", p) and re.search(r"[A-Z]", p))
+    for p in re.split(r"[-/]", word) if p
+)
 def _protect_title_casing(title: str) -> str:
     val = title.strip()
     while val.startswith("{") and val.endswith("}"):
@@ -238,8 +158,6 @@ def _protect_title_casing(title: str) -> str:
         pre, core, post = m.groups()
         out.append(f"{pre}{{{core}}}{post}" if core and _word_needs_case_braces(core) else tok)
     return "".join(out)
-
-
 def _normalize_dblp_venue(entry_type: str, fields: dict[str, str], arxiv_id: str) -> tuple[str, dict[str, str]]:
     bt = fields.get("booktitle", "").strip()
     jn = fields.get("journal", "").strip()
@@ -262,8 +180,6 @@ def _normalize_dblp_venue(entry_type: str, fields: dict[str, str], arxiv_id: str
         return "inproceedings", {"booktitle": bt}
     extra = {"journal": jn, **{k: fields[k] for k in ("volume", "number", "pages") if fields.get(k)}}
     return ("article" if entry_type in ("", "article", "misc") else entry_type), extra
-
-
 def format_dblp_bibtex(
     entries: list[dict],
     *,
@@ -316,110 +232,63 @@ def format_dblp_bibtex(
             lines.append(f"  year         = {{{year}}}")
         blocks.append(f"@{typ}{{{entry['id']},\n" + ",\n".join(lines) + "\n}\n")
     return "\n".join(blocks)
-
-
 def load(path: str | Path) -> list[dict]:
     p = Path(path)
     text = p.read_text(encoding="utf-8-sig")
-    if p.suffix.lower() == ".jsonl":
-        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
-        return [
-            {
-                "id": r.get("id"),
-                "title": r.get("title", ""),
-                "authors": r.get("authors", []),
-                "doi": r.get("doi", ""),
-                "arxiv": r.get("arxiv", ""),
-            }
-            for r in rows
-        ]
-    return parse_bibtex(text)
-
-
+    if p.suffix.lower() != ".jsonl":
+        return parse_bibtex(text)
+    return [
+        {"id": r.get("id"), "title": r.get("title", ""), "authors": r.get("authors", []), "doi": r.get("doi", ""), "arxiv": r.get("arxiv", "")}
+        for line in text.splitlines() if line.strip() and (r := json.loads(line))
+    ]
 def http_get(url: str, timeout: int = 20) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    kw: dict[str, int] = {}
+    kw["timeout"] = timeout
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), **kw) as resp:
         return resp.read()
-
-
 class Resolver:
     def __init__(self, fetch=http_get, pause: float = 0.35):
-        self.fetch = fetch
-        self.pause = pause
-
+        self.fetch, self.pause = fetch, pause
     def _get(self, url: str) -> bytes:
         if self.pause:
             time.sleep(self.pause)
         return self.fetch(url)
-
     def arxiv(self, ident: str) -> list[dict]:
-        data = self._get("https://export.arxiv.org/api/query?id_list=" + urllib.parse.quote(ident))
         ns = {"a": "http://www.w3.org/2005/Atom"}
-        out = []
-        for entry in ET.fromstring(data).findall("a:entry", ns):
-            title = entry.findtext("a:title", "", ns)
-            if title and title.strip().lower() != "error":
-                out.append({
-                    "title": title,
-                    "authors": [a.findtext("a:name", "", ns) for a in entry.findall("a:author", ns)],
-                })
-        return out
-
+        return [
+            {"title": t, "authors": [a.findtext("a:name", "", ns) for a in e.findall("a:author", ns)]}
+            for e in ET.fromstring(self._get("https://export.arxiv.org/api/query?id_list=" + urllib.parse.quote(ident))).findall("a:entry", ns)
+            if (t := e.findtext("a:title", "", ns)) and t.strip().lower() != "error"
+        ]
     def doi(self, ident: str) -> list[dict]:
         try:
-            data = json.loads(self._get("https://api.crossref.org/works/" + urllib.parse.quote(ident, safe="")))
+            item = json.loads(self._get("https://api.crossref.org/works/" + urllib.parse.quote(ident, safe=""))).get("message", {})
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return []
             raise
-        item = data.get("message", {})
-        return [{
-            "title": " ".join(item.get("title", [])),
-            "authors": [f"{a.get('given', '')} {a.get('family', '')}" for a in item.get("author", [])],
-        }]
-
+        return [{"title": " ".join(item.get("title", [])), "authors": [f"{a.get('given', '')} {a.get('family', '')}" for a in item.get("author", [])]}]
     def title(self, title_str: str) -> list[dict]:
-        url = "https://api.openalex.org/works?per-page=5&search=" + urllib.parse.quote(normalize(title_str))
-        data = json.loads(self._get(url))
+        data = json.loads(self._get("https://api.openalex.org/works?per-page=5&search=" + urllib.parse.quote(normalize(title_str))))
         return [
-            {
-                "title": w.get("title") or "",
-                "authors": [a.get("author", {}).get("display_name", "") for a in w.get("authorships", [])],
-            }
+            {"title": w.get("title") or "", "authors": [a.get("author", {}).get("display_name", "") for a in w.get("authorships", [])]}
             for w in data.get("results", [])
         ]
-
     def semantic_scholar(self, title_str: str) -> list[dict]:
-        q = urllib.parse.quote(normalize(title_str))
-        url = f"https://api.semanticscholar.org/graph/v1/paper/search?query={q}&limit=5&fields=title,authors,year"
-        data = json.loads(self._get(url))
+        url = f"https://api.semanticscholar.org/graph/v1/paper/search?query={urllib.parse.quote(normalize(title_str))}&limit=5&fields=title,authors,year"
         return [
-            {
-                "title": w.get("title") or "",
-                "authors": [a.get("name", "") for a in (w.get("authors") or []) if isinstance(a, dict)],
-            }
-            for w in (data.get("data") or [])
-            if isinstance(w, dict)
+            {"title": w.get("title") or "", "authors": [a.get("name", "") for a in (w.get("authors") or []) if isinstance(a, dict)]}
+            for w in (json.loads(self._get(url)).get("data") or []) if isinstance(w, dict)
         ]
-
-
 def matches(entry: dict, candidate: dict) -> bool:
     if not similar(entry.get("title"), candidate.get("title")):
         return False
     authors, found = entry.get("authors") or [], candidate.get("authors") or []
-    if authors and found:
-        return surname(authors[0]) in {surname(a) for a in found[: max(3, len(authors))]}
-    return True
-
-
+    return True if not (authors and found) else (surname(authors[0]) in {surname(a) for a in found[0 : max(3, len(authors))]})
 def _entry_sig(entry: dict) -> str:
-    raw = json.dumps(
-        [entry.get("id"), normalize(entry.get("title")), entry.get("authors"), entry.get("doi"), entry.get("arxiv")],
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-
-
+    n24 = 24
+    raw = json.dumps([entry.get("id"), normalize(entry.get("title")), entry.get("authors"), entry.get("doi"), entry.get("arxiv")], ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[0:n24]
 def verify(entry: dict, resolver: Resolver) -> dict:
     result = {"id": entry.get("id"), "title": entry.get("title", "")}
     fields = entry.get("fields") or {}
@@ -454,8 +323,6 @@ def verify(entry: dict, resolver: Resolver) -> dict:
         return dict(result, status="unresolved")
     except (urllib.error.URLError, OSError, ValueError, ET.ParseError) as exc:
         return dict(result, status="unchecked", code="CITE-UNCHECKED", error=type(exc).__name__)
-
-
 def collect_cited_keys(path: Path) -> set[str]:
     if path.is_file():
         return set(tex_parse.cite_keys(path.read_text(encoding="utf-8-sig", errors="replace")))
@@ -464,16 +331,9 @@ def collect_cited_keys(path: Path) -> set[str]:
         if not (tex_parse.EXCLUDED_TEX_DIRS & set(tf.relative_to(path).parts[:-1])):
             keys.update(tex_parse.cite_keys(tf.read_text(encoding="utf-8-sig", errors="replace")))
     return keys
-
-
 def run(
-    entries: list[dict],
-    resolver: Resolver,
-    *,
-    manuscript: str | Path | None = None,
-    only_keys: set[str] | None = None,
-    cache_path: Path | None = None,
-    offline: bool = False,
+    entries: list[dict], resolver: Resolver, *, manuscript: str | Path | None = None,
+    only_keys: set[str] | None = None, cache_path: Path | None = None, offline: bool = False,
 ) -> dict:
     selected = [e for e in entries if only_keys is None or e.get("id") in only_keys]
     cache_data: dict[str, dict] = {}
@@ -484,24 +344,19 @@ def run(
             cache_data = {}
     results, dirty = [], False
     for entry in selected:
-        fields = entry.get("fields") or {}
-        manual = str(fields.get("bibcheck") or entry.get("bibcheck") or "").strip()
+        manual = str((entry.get("fields") or {}).get("bibcheck") or entry.get("bibcheck") or "").strip()
         if manual.lower().startswith("by hand"):
             results.append({"id": entry.get("id"), "title": entry.get("title", ""), "status": "resolved", "via": "by_hand", "note": manual})
             continue
         sig = _entry_sig(entry)
-        cached = cache_data.get(sig)
-        if isinstance(cached, dict) and cached.get("status") == "resolved":
+        if isinstance(cached := cache_data.get(sig), dict) and cached.get("status") == "resolved":
             results.append(cached)
-            continue
-        if offline:
+        elif offline:
             results.append({"id": entry.get("id"), "title": entry.get("title", ""), "status": "unchecked", "code": "CITE-UNCHECKED", "error": "offline_cache_miss"})
-            continue
-        res = verify(entry, resolver)
-        results.append(res)
-        if res.get("status") == "resolved":
-            cache_data[sig] = res
-            dirty = True
+        else:
+            results.append(res := verify(entry, resolver))
+            if res.get("status") == "resolved":
+                cache_data[sig], dirty = res, True
     if cache_path and dirty:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(cache_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -510,22 +365,11 @@ def run(
     if manuscript:
         report["manuscript_sha256"] = hashlib.sha256(Path(manuscript).read_bytes()).hexdigest()
     return report
-
-
 def run_cli(
-    source: str | Path,
-    *,
-    manuscript: str | Path | None = None,
-    cited_from: Path | None = None,
-    cache: Path | None = None,
-    offline: bool = False,
-    output: Path | None = None,
-    format_dblp: bool = False,
-    out: Path | None = None,
-    no_verify: bool = False,
-    expand_arxiv_authors: bool = False,
+    source: str | Path, *, manuscript: str | Path | None = None, cited_from: Path | None = None,
+    cache: Path | None = None, offline: bool = False, output: Path | None = None,
+    format_dblp: bool = False, out: Path | None = None, no_verify: bool = False, expand_arxiv_authors: bool = False,
 ) -> tuple[int, dict | str]:
-    """Programmatic entrypoint invoked by `rds.doc.cli` for `rds bib`."""
     try:
         entries = load(source)
     except (OSError, ValueError) as exc:
@@ -555,32 +399,22 @@ def run_cli(
             report["formatted_dblp"] = formatted
     if report["passed"]:
         return 0, report
-    counts = report["counts"]
-    return (3 if (counts["title_mismatch"] == 0 and counts["unresolved"] == 0 and counts["unchecked"] > 0) else 1), report
-
-
+    c = report["counts"]
+    return (3 if (c["title_mismatch"] == 0 and c["unresolved"] == 0 and c["unchecked"] > 0) else 1), report
 _collect_cited_keys = collect_cited_keys
-
-
 def main(argv: list[str] | None = None) -> int:
     import argparse
-
     ap = argparse.ArgumentParser(prog="verify_bib", description="Verify & normalize BibTeX entries.")
     ap.add_argument("source", type=Path)
-    ap.add_argument("--manuscript", type=Path, default=None)
-    ap.add_argument("--cited-from", type=Path, default=None)
-    ap.add_argument("--cache", type=Path, default=None)
-    ap.add_argument("--offline", action="store_true")
-    ap.add_argument("--output", type=Path, default=None)
+    for flg in ("--manuscript", "--cited-from", "--cache", "--output", "--out"):
+        ap.add_argument(flg, type=Path, default=None)
+    for flg in ("--offline", "--no-verify", "--expand-arxiv-authors"):
+        ap.add_argument(flg, action="store_true")
     ap.add_argument("--format-dblp", "--fix-dblp", dest="format_dblp", action="store_true")
-    ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--no-verify", action="store_true")
-    ap.add_argument("--expand-arxiv-authors", action="store_true")
     args = ap.parse_args(argv)
     rc, payload = run_cli(
-        args.source, manuscript=args.manuscript, cited_from=args.cited_from, cache=args.cache,
-        offline=args.offline, output=args.output, format_dblp=args.format_dblp, out=args.out,
-        no_verify=args.no_verify, expand_arxiv_authors=args.expand_arxiv_authors,
+        args.source, manuscript=args.manuscript, cited_from=args.cited_from, cache=args.cache, offline=args.offline,
+        output=args.output, format_dblp=args.format_dblp, out=args.out, no_verify=args.no_verify, expand_arxiv_authors=args.expand_arxiv_authors,
     )
     print(payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2))
     return int(rc)

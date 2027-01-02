@@ -28,7 +28,6 @@ from rds.memory import ctx_lenses as cl  # noqa: E402
 from rds.memory import ctx_line as cln  # noqa: E402
 from rds.memory import ctx_sig as csig  # noqa: E402
 from rds.memory import ctx_stats as cstat  # noqa: E402
-from rds.solve import program as prog  # noqa: E402
 
 _CLI = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(ROOT / "scripts" / "rds_cli.py")]
 _ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -154,29 +153,6 @@ def test_soundness_consolidate_program_and_swarm_verify(tmp_path: Path) -> None:
     bad_led.write_text("{corrupt\n", encoding="utf-8")
     with pytest.raises(ValueError):
         cons.load_ledger(led_proj)
-
-    # program.py: unsealed dict rejected; missing eval_hash when eval_files non-empty rejected
-    ok_u, meta_u = prog.resolve_spec_metadata(
-        {"spec_id": "s1"}, verify_fn=lambda _p: {"ok": False}, degraded_fallback=False, degraded_from="", stage=""
-    )
-    assert ok_u is False and "unsealed_run_spec_dict_forbidden" in meta_u["errors"]
-    eval_f = tmp_path / "eval.py"
-    eval_f.write_text("x=1\n", encoding="utf-8")
-    sp_dir = tmp_path / "sp_no_hash"
-    sealed = prog.seal_run_spec(
-        sp_dir, run_id="r1", proposition="P1", pass_line="acc>0.8", falsify_line="acc<0.5",
-        repo_root=tmp_path, eval_files=[eval_f],
-    )
-    assert sealed["ok"] is True
-    import hashlib  # noqa: PLC0415
-    sp_json = sp_dir / "run_spec.sealed.json"
-    sp_obj = json.loads(sp_json.read_text(encoding="utf-8"))
-    sp_obj.pop("eval_hash", None)
-    blob = json.dumps(sp_obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    sp_json.write_text(blob, encoding="utf-8")
-    (sp_dir / "run_spec.sealed.json.sha256").write_text(hashlib.sha256(blob.encode("utf-8")).hexdigest() + "\n", encoding="utf-8")
-    res_spec = prog.verify_run_spec(sp_dir, root=tmp_path)
-    assert res_spec["ok"] is False
 
     # swarm_engine.swarm_verify detects protected-file tampering end-to-end
     wdir = tmp_path / "w_sw"

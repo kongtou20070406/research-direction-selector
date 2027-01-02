@@ -28,18 +28,14 @@ for sub in (
 import accept_worker_deliverable as awd  # noqa: E402
 import dispatch_gpt  # noqa: E402
 import doctor  # noqa: E402
-from rds.memory import taste as experience_brief  # noqa: E402
 from rds.doc import layout as layout_audit  # noqa: E402
 from rds.doc import gate as paper_gate  # noqa: E402
-from rds.doc import audit_narrative as pnc  # noqa: E402
-import program  # noqa: E402
+from rds.doc import review as rp  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402
 from rds.memory import frontier_align as fa  # noqa: E402
 from rds.memory import frontier_align as fw  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
-from rds.doc import review_panel as rp  # noqa: E402
-from rds.doc import review_triage as rtl  # noqa: E402
 
 
 # ── Batch 1: Deterministic Gate Integrity & CLI P1s ───────────────────────────
@@ -74,7 +70,7 @@ def test_batch1_verify_layout_bindings_offline_ask_and_doctor(tmp_path: Path, mo
     capsys.readouterr()
     doctor.main(["--no-tasks", "--json"])
     rows = json.loads(capsys.readouterr().out)
-    assert isinstance(rows, list) and any(r["check"] == "routes" for r in rows)
+    assert isinstance(rows, list) and any(r["check"] == "skills" for r in rows)
     assert prof_p.read_text(encoding="utf-8") == before_txt
 
     # C6: paper_gate properly consumes list[dict] from layout_audit.audit_pdf() and fails on PAGE_LIMIT error
@@ -99,15 +95,8 @@ def test_batch1_verify_layout_bindings_offline_ask_and_doctor(tmp_path: Path, mo
     out_c7 = json.loads(capsys.readouterr().out)
     assert any("Algebraic CI contradiction" in e for e in out_c7["errors"])
 
-    # C9 + C11: readability 10-year short caption vs 3pt 3-letter labels, layout `^` preservation, `\(x\)` math soup
+    # C9 + C11: readability 10-year short caption vs 3pt 3-letter labels, layout `^` preservation
     assert layout_audit._normalize_prose("$x^2$") != layout_audit._normalize_prose("$x 2$")
-    paren_soup = (
-        "\\section{Method}\n"
-        "Given \\(z_t\\), \\(U_r\\), \\(r\\), \\(\\alpha_t\\), \\(\\lambda\\), and \\(J_k\\), we update states. "
-        "Next, we evaluate \\(r_k\\), \\(J_k\\), \\(H_k\\), \\(g_k\\), \\(\\delta_k\\), and \\(\\beta_k\\) iteratively. "
-        "Finally, we gate \\(e_k\\), \\(c_k\\), and \\(\\tau_k\\) before stepping.\n"
-    )
-    assert any("NARR-INLINE-MATH-SOUP" in w for w in pnc.check_narrative_texts([("p.tex", paren_soup)])["warnings"])
 
     fitz = pytest.importorskip("fitz")
     from rds.doc import pdf_visual as pvr
@@ -132,77 +121,16 @@ def test_batch1_verify_layout_bindings_offline_ask_and_doctor(tmp_path: Path, mo
 
 # ── Batch 2: Tiered Review State Machine, Freeze, Compare, Code Audit, A5 ────
 
-def test_batch2_review_state_machine_compare_code_audit_and_lineage(tmp_path: Path, monkeypatch) -> None:
-    # C2: strict tier prompt isolation (method prompt must NOT ask for ai_slop_risk or exposition subscore)
-    pm = rp.build_prompt("Method body.", venue="ICML", tier="method")
-    assert "ai_slop_risk" not in pm and '"exposition"' not in pm
-
-    # C3 + C4: unified single-source decisions (all 4 Astra counterexamples blocked!)
-    def _rev(s6: float, subs: dict | None = None, blockers: list | None = None, ai_risk: str | None = None) -> dict:
-        raw = {"score_6": s6, "summary": "ok", "blockers": blockers or []}
-        if subs is not None:
-            raw["subscores"] = subs
-        if ai_risk is not None:
-            raw["ai_slop_risk"] = ai_risk
-        n = rtl.normalize_review(raw, "fair")
-        assert n is not None
-        n["ok"] = True
-        return n
-
-    # 1) overall=5, method=2 -> must NOT advance to novelty
-    t_m2 = rtl.build_triage([_rev(5.0, {"method": 2.0})], tier="method")
-    assert t_m2["recommended_track"] == "track1_method_upgrade"
-    assert t_m2["scoreboard"]["loop_decision"] != "advance_next_tier"
-
-    # 2) novelty=5 + fatal evidence blocker -> must NOT advance to exposition
-    fatal_b = [{"severity": "fatal", "kind": "evidence", "threatens": "main table", "issue": "missing baseline"}]
-    t_nf = rtl.build_triage([_rev(5.0, {"novelty": 5.0}, blockers=fatal_b)], tier="novelty")
-    assert t_nf["scoreboard"]["loop_decision"] != "advance_next_tier"
-
-    # 3) exposition=5 with NO prior method/novelty -> must NOT reach stage3_final
-    t_e_only = rtl.build_triage([_rev(5.0, {"exposition": 5.0}, ai_risk="low")], tier="exposition")
-    assert t_e_only["scoreboard"]["loop_decision"] != "ready_for_stage3_final"
-
-    # 4) all=5 with NO subscores -> must NOT reach stage3_final
-    t_all_empty = rtl.build_triage([_rev(5.0, {}, ai_risk="low")], tier="all")
-    assert t_all_empty["scoreboard"]["loop_decision"] != "ready_for_stage3_final"
-
-    # C3: Real save -> load cross-tier progression (Method 5.5 -> Novelty 4.8 NEVER falsely fires SCORE_REGRESSION_REVERT!)
-    hdir = tmp_path / "hist"
+def test_batch2_code_audit_and_dry_run(tmp_path: Path) -> None:
     pdir = tmp_path / "paper_c3"
     pdir.mkdir()
     (pdir / "main.tex").write_text("\\section{Method}\nPlain method.\n", encoding="utf-8")
-    tri_m = rtl.build_triage([_rev(5.5, {"method": 5.5})], cur_score=5.5, tier="method")
-    rtl.save_review_history(pdir, {"tier": "method", "consensus_score_6": 5.5, "best_score_6": 5.5, "review_round": 1, "scoreboard": tri_m["scoreboard"], "triage": tri_m}, history_dir=hdir)
-    loaded = rtl.load_review_history(pdir, history_dir=hdir)
-    assert loaded is not None and loaded["active_tier"] == "method" and loaded["planned_next_tier"] == "novelty"
-    tri_n = rtl.build_triage([_rev(4.8, {"novelty": 4.8})], prev_summary=loaded, cur_score=4.8, tier="novelty")
-    assert tri_n["regression_guard"]["regression"] is False
-    assert tri_n["scoreboard"]["loop_decision"] == "advance_next_tier"
-
-    # C4: Freeze with 1/2 reviewers failing -> ok=False, loop_decision=incomplete_panel
-    call_i = {"n": 0}
-    def half_fail_runner(cmd, **kw):
-        call_i["n"] += 1
-        if call_i["n"] == 1:
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"score_6": 5.0, "subscores": {"method": 5.0, "novelty": 5.0, "exposition": 5.0}, "ai_slop_risk": "low", "summary": "ok", "blockers": []}), "")
-        return subprocess.CompletedProcess(cmd, 1, "", "timeout")
-    fr = rp.run_panel(pdir, out_dir=tmp_path / "fr_out", freeze=True, runner=half_fail_runner, history_dir=hdir)
-    assert fr["ok"] is False and fr["panel_complete"] is False
-    assert fr["scoreboard"]["loop_decision"] == "incomplete_panel"
-
-    # C8: Code audit on missing/empty dir or minimal non-schema response NEVER returns clean=True (`run_compare` retired)
-    ca_empty = rp.run_code_audit([tmp_path / "no_such_code_dir"], out_dir=tmp_path / "ca_miss", runner=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not invoke reviewer")))
+    # C8: Code audit on missing/empty dir or minimal non-schema response NEVER returns clean=True
+    ca_empty = rp.run_code_audit([tmp_path / "no_such_code_dir"], out_dir=tmp_path / "ca_miss", llm_caller=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not invoke reviewer")))
     assert ca_empty["ok"] is False and ca_empty["clean"] is False
     code_ok = tmp_path / "src_ok"; code_ok.mkdir(); (code_ok / "m.py").write_text("x=1\n", encoding="utf-8")
-    ca_pseudo = rp.run_code_audit([code_ok], out_dir=tmp_path / "ca_ps", runner=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, '{"summary": "looks fine"}', ""))
+    ca_pseudo = rp.run_code_audit([code_ok], out_dir=tmp_path / "ca_ps", llm_caller=lambda *a, **k: (False, None, '{"summary": "looks fine"}', "mock", "schema_validation_failed"))
     assert ca_pseudo["ok"] is False and ca_pseudo["clean"] is False
-    prior_ca = tmp_path / "prior_ca.json"
-    prior_ca.write_text(json.dumps({"issues": [{"id": "C1", "severity": "critical", "summary": "bug"}]}), encoding="utf-8")
-    ca_re = rp.run_code_audit([code_ok], out_dir=tmp_path / "ca_re", recheck_from=prior_ca, runner=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, '{"soundness_5": 5, "summary": "ok", "issues": [], "resolved_ids": [], "still_open_ids": []}', ""))
-    assert ca_re["clean"] is False and "C1" in ca_re["missing_prior_ids"]
-
-    # C1 (v8.28.20): Stage 0 pitch check is a non-blocking advisory note (does not return 2 on --dry-run)
     assert rds_cli.main(["review", str(pdir), "--mode", "review", "--dry-run"]) == 0
     assert rds_cli.main(["review", str(pdir), "--mode", "freeze", "--dry-run"]) == 0
 
@@ -232,27 +160,7 @@ def test_batch3_pure_ask(tmp_path: Path) -> None:
 
 # ── Batch 4: Evidence Seal, Frontier, Joint Figure Audit, Hooks ──────────────
 
-def test_batch4_seal_frontier_figure_sync_and_hooks(tmp_path: Path, monkeypatch) -> None:
-    # Program P0: seal refuses silent overwrite & verify_run_spec re-hashes eval_file on disk
-    ev = tmp_path / "eval_fn.py"
-    ev.write_text("def score(): return 0.9\n", encoding="utf-8")
-    run_d = tmp_path / "runs" / "r1"
-    program.seal_run_spec(run_d, run_id="r1", proposition="P1", pass_line=">=0.8", falsify_line="<0.5", repo_root=tmp_path, eval_files=[ev])
-    with pytest.raises(FileExistsError):
-        program.seal_run_spec(run_d, run_id="r1", proposition="P1", pass_line=">=0.1", falsify_line="<0.0", repo_root=tmp_path, eval_files=[ev])
-    assert program.verify_run_spec(run_d, root=tmp_path)["ok"] is True
-    ev.write_text("def score(): return 999.0\n", encoding="utf-8")
-    ver_tampered = program.verify_run_spec(run_d, root=tmp_path)
-    assert ver_tampered["ok"] is False and any("tampered" in e for e in ver_tampered["errors"])
-
-    # B10: check_program catches parent cycle + missing file evidence
-    p_cyc = tmp_path / "cyc.json"
-    p_cyc.write_text(json.dumps({"goal": "g", "propositions": [{"id": "A", "parent": "B"}, {"id": "B", "parent": "A"}]}), encoding="utf-8")
-    assert program.check_program(p_cyc, root=tmp_path)["ok"] is False
-    p_miss = tmp_path / "miss.json"
-    p_miss.write_text(json.dumps({"goal": "g", "propositions": [{"id": "A", "status": "confirmed", "evidence": ["missing-file.json"]}]}), encoding="utf-8")
-    assert program.check_program(p_miss, root=tmp_path)["ok"] is False
-
+def test_batch4_frontier_hallucination_and_jsonl_integrity(tmp_path: Path, monkeypatch) -> None:
     # D2 + D3: frontier fallback reads `new_papers`, respects max_papers, blocks hallucinated IDs everywhere
     monkeypatch.setattr(rds_frontier, "fetch_arxiv_recent", lambda *a, **k: [])
     monkeypatch.setattr(rds_frontier, "fetch_openalex_recent", lambda *a, **k: [])
@@ -294,19 +202,3 @@ def test_batch4_seal_frontier_figure_sync_and_hooks(tmp_path: Path, monkeypatch)
     bad_jsonl.write_text('{"id":"ok"}\n{BROKEN JSON\n', encoding="utf-8")
     with pytest.raises(ValueError, match="corrupt JSONL"):
         rds_frontier.add_frontier_entry(bad_jsonl, paper_id="arXiv:2601.00001", title="T", finding="F")
-
-    # D5: alignment trigger precision
-    assert fa.should_trigger_alignment("换路线") is True
-    assert fa.should_trigger_alignment("ok, propose a new architecture") is True
-    assert fa.should_trigger_alignment("Please format this baseline row.") is False
-
-    # D7: experience_brief delta detects NOTEBOOK.md update
-    proj_eb = tmp_path / "eb_proj"
-    proj_eb.mkdir()
-    (proj_eb / "NOTEBOOK.md").write_text("Mechanism v1.\n", encoding="utf-8")
-    sid = "eb_delta_contract"
-    _ = experience_brief.build_brief(proj_eb, prompt="work", session_id=sid, delta_only=False)
-    assert experience_brief.build_brief(proj_eb, prompt="work", session_id=sid, delta_only=True) == ""
-    (proj_eb / "NOTEBOOK.md").write_text("Mechanism v2 with zero-residual fix.\n", encoding="utf-8")
-    delta_nb = experience_brief.build_brief(proj_eb, prompt="work", session_id=sid, delta_only=True)
-    assert "Mechanism v2" in delta_nb

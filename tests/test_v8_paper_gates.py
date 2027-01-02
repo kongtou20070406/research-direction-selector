@@ -17,7 +17,7 @@ for _p in (str(ROOT / "skills" / "paper-write" / "scripts"), str(ROOT / "scripts
 
 from rds.doc import audit_claims as manuscript_formal  # noqa: E402
 from rds.doc import gate as paper_gate  # noqa: E402
-from rds.doc import review_panel as review_panel  # noqa: E402
+from rds.doc import review as review_mod  # noqa: E402
 
 
 def test_paper_gate_autofix_sorry_refs_bundle_and_rebuttal(tmp_path):
@@ -108,7 +108,7 @@ def test_manuscript_formal_results_to_tex_ci_contradiction_and_symbols(tmp_path)
     assert any("sorry" in e for e in sym_errs)
 
 
-def test_review_panel_blank_bundle_taste_injection_triage_and_ab_veto(tmp_path):
+def test_review_blank_bundle_strips_comments(tmp_path):
     pdir = tmp_path / "paper"
     pdir.mkdir()
     (pdir / "main.tex").write_text(
@@ -116,24 +116,6 @@ def test_review_panel_blank_bundle_taste_injection_triage_and_ab_veto(tmp_path):
         "\\section{Introduction}\nWe test a minimal recurrent fixed-point update.\n",
         encoding="utf-8",
     )
-    m = review_panel.prepare_blank_bundle(pdir, out_dir=tmp_path / "bundle")
-    clean = Path(m["manuscript_file"]).read_text(encoding="utf-8")
+    m = review_mod.prepare_blank_bundle(pdir, out_dir=tmp_path / "bundle")
+    clean = (Path(m["bundle_dir"]) / "manuscript.tex").read_text(encoding="utf-8")
     assert "SECRET INTERNAL COMMENT" not in clean and "minimal recurrent" in clean
-
-    # Verify Scientific Taste Constitution is injected into reviewer prompts
-    prompt = review_panel.build_prompt(clean, venue="ICML")
-    assert "David Hilbert" in prompt or "Feynman" in prompt
-
-    # Mock runner for Gate 2 triage ([EVIDENCE] blocker -> return_to_experiment_loop)
-    def fake_review_runner(cmd, **kw):
-        reply = json.dumps({
-            "score_6": 3.5, "confidence": 4, "claim_alignment": "partial",
-            "summary": "Solid core but missing 3-seed baseline.",
-            "strengths": ["Simple mechanism"], "weaknesses": ["Needs matched baseline"],
-            "blockers": [{"severity": "major", "kind": "evidence", "location": "Sec 4", "issue": "Missing matched FLOP baseline", "fix": "Run baseline"}],
-        })
-        return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
-
-    res = review_panel.run_panel(pdir, out_dir=tmp_path / "rev_out", runner=fake_review_runner, history_dir=tmp_path / "hist")
-    assert res["ok"] is True and res["consensus_score_6"] == 3.5
-    assert res["triage"]["recommended_gate"] == "return_to_experiment_loop"

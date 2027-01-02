@@ -14,4 +14,4 @@ Output **one** self-contained fenced markdown block with active repo/branch and 
 3. `## Open Conflicts`: Unresolved contradictions or active `challenges` edges in `program.json` (or `none`).
 4. `## Unverified Criteria` + `Exact Next Step`: Unrun acceptance/falsification checks, then the single concrete next action.
 
-Verify silently with `rds program handoff-check <handoff.md> [--prev <prev.md>] [--root .]` (which automatically enforces `rds doc audit` sequential readability and zero AI smell). Outside the code block, list open user decisions in 2–3 plain sentences (no hashes, raw logs, or internal script codenames).
+Verify silently with `rds handoff verify [--root .] [--checkpoint-id <id>] [--branch <branch>]` and check prose hygiene with `rds doc audit <handoff.md>`. Outside the code block, list open user decisions in 2–3 plain sentences (no hashes, raw logs, or internal script codenames).

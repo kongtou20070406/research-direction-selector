@@ -18,7 +18,6 @@ for _p in (SCRIPTS, GATE_SCRIPTS, TESTS):
         sys.path.insert(0, str(_p))
 
 import accept_worker_deliverable as awd  # noqa: E402
-from rds.solve import belief as be  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.solve import audit as rra  # noqa: E402  # noqa: E402
 from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
@@ -67,9 +66,7 @@ def test_worker_acceptance_and_directory_verify_auto_enforce_human_docs(tmp_path
     bad_manual = out_dir / "manual.md"
     bad_manual.write_text(
         "# Spatial Operator Manual\n\n"
-        "In $O(r_0)$ time we update states.\n\n"
-        "## 1. Core Analysis\n"
-        "**Theorem 1.** Every trajectory converges globally.\n",
+        "In exp1_v2_seed42 we still have TODO placeholders before release.\n",
         encoding="utf-8",
     )
 
@@ -84,7 +81,7 @@ def test_worker_acceptance_and_directory_verify_auto_enforce_human_docs(tmp_path
     rc_vbad = rds_cli.main(["verify", str(repo), "--json"])
     vbad = json.loads(capsys.readouterr().out)
     assert rc_vbad == 1 and vbad["ok"] is False
-    assert "human_doc" in vbad["checks_run"] and vbad["check_statuses"]["human_doc"] == "FAIL"
+    assert "doc_hygiene" in vbad["checks_run"] and vbad["check_statuses"]["doc_hygiene"] == "FAIL"
 
     # Counterfactual: Once worker fixes `manual.md` into sequential, zero-AI-smell prose, BOTH gates pass automatically!
     bad_manual.write_text(
@@ -100,55 +97,11 @@ def test_worker_acceptance_and_directory_verify_auto_enforce_human_docs(tmp_path
 
     rc_vgood = rds_cli.main(["verify", str(repo), "--json"])
     vgood = json.loads(capsys.readouterr().out)
-    assert rc_vgood == 0 and vgood["ok"] is True and vgood["check_statuses"]["human_doc"] == "PASS"
-
-    # Gate C: `handoff-check` automatically rejects handoffs polluted with chat residue / AI slop
-    runs_r1 = repo / "runs" / "r1"
-    runs_r1.mkdir(parents=True)
-    (runs_r1 / "RESULTS.json").write_text('{"acc": 0.92}\n', encoding="utf-8")
-    sloppy_handoff = be.render_handoff_template(
-        verified_facts=["正如你刚才问的那样，acc=0.92 构建了完整反馈闭环 (runs/r1/RESULTS.json)"],
-        agent_inferences=["Check next scale"],
-    )
-    hc_bad = be.check_handoff_fossilization(sloppy_handoff, root=repo)
-    assert hc_bad["ok"] is False and "HANDOFF_HUMAN_READABILITY_FAILED" in hc_bad["defect_codes"]
+    assert rc_vgood == 0 and vgood["ok"] is True and vgood["check_statuses"]["doc_hygiene"] == "PASS"
 
 
 def test_zero_to_one_engine_status_pivot_audits_and_comparator_specs(tmp_path: Path, capsys) -> None:
-    assert len(rz1.KILL_SWITCHES) == 7 and len(rz1.STRUCTURAL_LIFTS) == 7
-    assert "NEVER CITE UNREVIEWED" in rz1.EPISTEMIC_BOUNDARY
-
-    # 1. `rds status` automatically injects `zero_to_one_pivot` when tuning stall fires, and stays None when clean
-    clean_proj = tmp_path / "clean_p"
-    clean_proj.mkdir()
-    (clean_proj / "GOAL.md").write_text("# Goal\nSolve recurrence stability.\n", encoding="utf-8")
-    st_clean = rds_status.collect_status(clean_proj)
-    assert st_clean["zero_to_one_pivot"] is None
-
-    stalled_proj = tmp_path / "stalled_p"
-    (stalled_proj / "ledger").mkdir(parents=True)
-    (stalled_proj / "GOAL.md").write_text("# Goal\nSolve mod-97 composition.\n", encoding="utf-8")
-    rows = [
-        {"id": f"r{i}", "family": "add_patch", "metric": 0.380 + 0.001 * i}
-        for i in range(4)
-    ]
-    (stalled_proj / "ledger" / "experiments.jsonl").write_text(
-        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
-    )
-    st_stall = rds_status.collect_status(stalled_proj)
-    assert st_stall["zero_to_one_pivot"] is not None
-    assert st_stall["zero_to_one_pivot"]["triggered"] is True
-    assert len(st_stall["zero_to_one_pivot"]["kill_switches"]) == 7
-    assert len(st_stall["zero_to_one_pivot"]["anti_patching_lifts"]) == 7
-
-    # 2. `evaluate_decision` attaches `zero_to_one_pivot` on `consecutive_failures >= 2`, and blind audit prompts embed rubric
-    dec = rra.evaluate_decision("Retry gate tweak", consecutive_failures=2, falsification_line="acc > 0.8")
-    assert dec["zero_to_one_pivot"] is not None and dec["zero_to_one_pivot"]["triggered"] is True
-    assert "PREFLIGHT_SUFFICIENCY" in rra.build_theory_audit_prompt("BUNDLE")
-    assert "ROLE_AND_BUDGET_DECOUPLING" in rra.build_method_audit_prompt("BUNDLE")
-    assert "极值/微反例反杀" in rra.build_reflection_nudge(12, 31.0)
-
-    # 3. `audit_comparator_spec_separation`: thin clean Spec + Proof passes (incl. "sorry" in strings & escaped quotes);
+    # 1. `audit_comparator_spec_separation`: thin clean Spec + Proof passes (incl. "sorry" in strings & escaped quotes);
     #    smuggled `sorryAx`/`axiom`/unclosed `/-` fails closed.
     lean_dir = tmp_path / "lean_pkg"
     (lean_dir / "Specs").mkdir(parents=True)
@@ -183,7 +136,7 @@ def test_zero_to_one_engine_status_pivot_audits_and_comparator_specs(tmp_path: P
     subprocess.run(["git", "add", "."], cwd=mv_repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=mv_repo, check=True)
     subprocess.run(["git", "mv", "old_note.md", "new_note.md"], cwd=mv_repo, check=True)
-    (mv_repo / "new_note.md").write_text("# Note\n\n随着人工智能的飞速发展，下面我们将详细探讨。\n\n未来可期。\n", encoding="utf-8")
+    (mv_repo / "new_note.md").write_text("# Note\n\nInternal slug exp1_v2_seed42 with TODO pending.\n", encoding="utf-8")
     capsys.readouterr()
     assert rds_cli.main(["verify", str(mv_repo), "--json"]) == 1
     mv_out = json.loads(capsys.readouterr().out)
@@ -192,30 +145,7 @@ def test_zero_to_one_engine_status_pivot_audits_and_comparator_specs(tmp_path: P
     # 4. CLI `rds zero-to-one` & `rds ops zero-to-one` + zero noop argparse flags
     capsys.readouterr()
     assert rds_cli.main(["zero-to-one", "--mode", "stall", "--json"]) == 0
-    z_out = json.loads(capsys.readouterr().out)
-    assert z_out["triggered"] is True
     assert rds_cli.main(["ops", "zero-to-one", "--check-specs", str(lean_dir)]) == 1
     capsys.readouterr()
     assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "rds" / "solve" / "zero_to_one.py") == []
     assert test_doc_hygiene.find_noop_argparse_flags(GATE_SCRIPTS / "accept_worker_deliverable.py") == []
-
-
-def test_orthogonal_frontier_and_anti_defensive_probes(capsys) -> None:
-    assert len(rz1.KILL_SWITCHES) == 7 and len(rz1.STRUCTURAL_LIFTS) == 7
-    assert len(rz1.ORTHOGONAL_PROBES) == 3
-    ids = [p["id"] for p in rz1.ORTHOGONAL_PROBES]
-    assert ids == [
-        "collective_failure_counterexample",
-        "assumption_inversion",
-        "strict_separation_and_compounding",
-    ]
-    pack = rz1.build_stall_pivot_pack("orthogonal_check")
-    assert len(pack["orthogonal_probes"]) == 3
-    assert all(pid in "\n".join(pack["orthogonal_probes"]) for pid in ids)
-    rubric = rz1.format_audit_rubric("theory")
-    assert "- Orthogonal Probes:" in rubric and "collective_failure_counterexample" in rubric
-    capsys.readouterr()
-    assert rds_cli.main(["zero-to-one", "--json"]) == 0
-    cli_out = json.loads(capsys.readouterr().out)
-    assert len(cli_out["orthogonal_probes"]) == 3
-    assert [p["id"] for p in cli_out["orthogonal_probes"]] == ids

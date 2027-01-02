@@ -1,46 +1,20 @@
-"""RDS v8 Human Artifact Compiler (`rds.doc`).
-
-Exposes lazy submodule lookup via `__getattr__` so importing `rds.doc` creates zero static
-circular AST edges while making all front-end, auditor, review, and publish submodules discoverable.
-"""
+"""Document verification, mechanical hygiene, typesetting, figure audit, and single-agent review (`rds.doc`)."""
 
 from __future__ import annotations
 
-import importlib
-import sys
-from typing import Any
-
-sys.dont_write_bytecode = True
-
 __all__ = [
-    "tex_parse",
-    "audit_prefix",
-    "audit_plain",
-    "audit_prose",
-    "audit_narrative",
     "audit_claims",
-    "cleanroom",
-    "paper_basis",
-    "gate",
-    "cli",
-    "ledger",
-    "review_rubrics",
-    "review_core",
-    "review_triage",
-    "review_prefix",
-    "review_readers",
-    "review_modes",
-    "review_panel",
-    "layout",
     "bib",
-    "fig_audit",
-    "pdf_visual",
-    "fig_render",
     "bilingual",
+    "cli",
+    "fig_audit",
+    "fig_render",
+    "gate",
+    "hygiene",
+    "layout",
+    "ledger",
+    "paper_basis",
+    "pdf_visual",
+    "review",
+    "tex_parse",
 ]
-
-
-def __getattr__(name: str) -> Any:
-    if name in __all__:
-        return importlib.import_module(f"rds.doc.{name}")
-    raise AttributeError(f"module 'rds.doc' has no attribute {name!r}")

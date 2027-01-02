@@ -12,7 +12,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from rds.doc import ledger as rds_issue_ledger  # noqa: E402
-from rds.doc import review_readers as section_brief  # noqa: E402
 
 
 def _make_paper(tmp_path: Path, *, title: str = "Anisotropic Elliptical Window Attention", body_extra: str = "") -> Path:
@@ -65,8 +64,6 @@ def test_deterministic_ledger_locks_regressions_and_fail_closed(tmp_path: Path) 
 
     ledger_prompt = rds_issue_ledger.format_ledger_for_reader_prompt(ledger)
     assert "LOCK-001" in ledger_prompt and "ISS-001" in ledger_prompt
-    brief_md = section_brief.format_brief_markdown(section_brief.build_brief("method", venue="icme", paper_dir=pdir))
-    assert "One-Shot Drafting Brief (ICME)" in brief_md
 
     lpath.write_text("{corrupt json", encoding="utf-8")
     with pytest.raises(ValueError, match="Corrupt issue ledger"):
@@ -75,10 +72,9 @@ def test_deterministic_ledger_locks_regressions_and_fail_closed(tmp_path: Path) 
 
 
 def test_v950_charter_caps() -> None:
-    for rel, max_lines in (("rds/doc/ledger.py", 1_000), ("rds/doc/review_readers.py", 1_000)):
-        lines = (ROOT / rel).read_text(encoding="utf-8-sig").splitlines()
-        assert len(lines) <= max_lines, f"{rel} has {len(lines)} lines (> {max_lines})"
-        assert [i + 1 for i, ln in enumerate(lines) if len(ln) > 180] == [], f"{rel} has >180-char line"
+    lines = (ROOT / "rds/doc/ledger.py").read_text(encoding="utf-8-sig").splitlines()
+    assert len(lines) <= 1_000, f"rds/doc/ledger.py has {len(lines)} lines (> 1000)"
+    assert [i + 1 for i, ln in enumerate(lines) if len(ln) > 180] == [], "rds/doc/ledger.py has >180-char line"
 
     sk_raw = (ROOT / "skills" / "paper-write" / "SKILL.md").read_bytes()
     wc_raw = (ROOT / "skills" / "paper-write" / "references" / "writing-craft.md").read_bytes()

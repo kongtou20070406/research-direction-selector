@@ -101,61 +101,40 @@ def test_reference_prereq_dag_and_layer1_projection_contracts() -> None:
 
 def test_live_doc_cleanroom_projection_and_tex_parser() -> None:
     tex_parse = importlib.import_module("rds.doc.tex_parse")
-    cleanroom = importlib.import_module("rds.doc.cleanroom")
+    hygiene = importlib.import_module("rds.doc.hygiene")
     paper_basis = importlib.import_module("rds.doc.paper_basis")
-    audit_prose = importlib.import_module("rds.doc.audit_prose")
-    audit_prefix = importlib.import_module("rds.doc.audit_prefix")
     audit_claims = importlib.import_module("rds.doc.audit_claims")
 
-    # 1. All 6 declarative doc data JSON assets load cleanly
-    for name in (
-        "prose_rules.json",
-        "terminology.json",
-        "review_rubrics.json",
-        "format_profiles.json",
-        "figure_styles.json",
-        "reader_profiles.json",
-    ):
-        data = tex_parse.load_doc_data(name)
-        assert isinstance(data, dict) and data, f"rds/doc/data/{name} must be non-empty dict"
+    # 1. Surviving figure_styles.json declarative asset loads cleanly (retired heuristic JSONs dropped in PR #557)
+    data = tex_parse.load_doc_data("figure_styles.json")
+    assert isinstance(data, dict) and data, "rds/doc/data/figure_styles.json must be non-empty dict"
 
     # 2. Layer-1 deterministic projection converts raw machine_id/run_id -> human_name / delta phrase
     st = _sample_state()
     raw_doc = "Compared arch_wavefront_k4_fp32 against arch_fernr_std_k4 and run_20270101_1602 on T6."
-    proj_md = cleanroom.project_public_identities(raw_doc, state=st, for_tex=False)
+    proj_md = hygiene.project_public_identities(raw_doc, state=st, for_tex=False)
     assert "Causal-Prefix Wavefront" in proj_md
     assert "Standard Loop Baseline" in proj_md
     assert "lower core LR" in proj_md
     assert check_layer1_projection_leaks(proj_md, st) == []
 
-    proj_tex = cleanroom.project_public_identities(raw_doc, state=st, for_tex=True)
+    proj_tex = hygiene.project_public_identities(raw_doc, state=st, for_tex=True)
     assert "Causal-Prefix Wavefront" in proj_tex
     assert "★" not in proj_tex and "☆" not in proj_tex
     assert check_layer1_projection_leaks(proj_tex, st) == []
 
-    # 3. Unified clean-room DAG checker catches undefined forward prerequisites
-    bad_sheet = [
-        {"id": "s1", "claim": "Uses undefined symbol", "prereqs": ["later_sym"], "introduces": ["a"]},
-        {"id": "s2", "claim": "Defines later symbol", "prereqs": ["a"], "introduces": ["later_sym"]},
-    ]
-    dag_errs = cleanroom.validate_fact_sheet_dag(bad_sheet)
-    assert dag_errs, "cleanroom.validate_fact_sheet_dag must reject forward prerequisite edge"
-
-    # 4. Cross-mode review budget strictly capped at MAX_SELF_REVIEW_ROUNDS == 2
+    # 3. Cross-mode review budget strictly capped at MAX_SELF_REVIEW_ROUNDS == 2
     assert paper_basis.MAX_SELF_REVIEW_ROUNDS == MAX_CROSS_MODE_REVIEW_ROUNDS
-    assert hasattr(audit_prose, "audit_human_document")
-    assert hasattr(audit_prefix, "scan_causal_prefix_dag")
-    assert hasattr(audit_claims, "audit_claims_parity") or hasattr(audit_claims, "check_prose_table_parity")
+    assert hasattr(hygiene, "audit_human_document")
+    assert hasattr(hygiene, "check_prose_table_parity")
+    assert hasattr(audit_claims, "audit_claims_parity") or hasattr(audit_claims, "check_algebraic_claims")
 
-    # 5. Zero classic false positives on clean scientific prose control
+    # 4. Zero classic false positives on clean scientific prose control
     classic_prose = (
         "We consider a discrete-time Markov chain with finite state space and stationary distribution. "
         "Under standard mixing assumptions, the empirical average converges to the expectation at rate "
         "proportional to the inverse square root of the sample size."
     )
-    rep = audit_prose.audit_human_document(classic_prose, genre="paper")
-    if isinstance(rep, dict):
-        blocking = rep.get("blocking") or rep.get("blocking_issues") or []
-        assert len(blocking) == 0, f"Classic prose triggered false positive: {rep}"
-    else:
-        assert not rep, f"Classic prose triggered false positive: {rep}"
+    rep = hygiene.audit_human_document(classic_prose, genre="paper")
+    blocking = rep.get("blocking") or rep.get("blocking_issues") or []
+    assert len(blocking) == 0, f"Classic prose triggered false positive: {rep}"

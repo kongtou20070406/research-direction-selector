@@ -23,8 +23,6 @@ import doctor  # noqa: E402
 from rds.compute import hardware as rds_resources  # noqa: E402
 from rds.compute import proofline as _pl  # noqa: E402
 from rds.solve import formal as formal_check  # noqa: E402
-import knowledge  # noqa: E402
-import program  # noqa: E402
 from rds.kernel import status as rds_status  # noqa: E402
 from rds.kernel import state as sessions  # noqa: E402
 from rds.solve import symbolic as symbolic_checks  # noqa: E402
@@ -75,39 +73,10 @@ def test_torch_guard_causal_blindness_and_zero_residual():
     assert torch_guard.check_zero_residual_fixed_point(bad_step, c)["ok"] is False
 
 
-def test_program_dag_handoff_tamper_shortcut_stall_and_knowledge(tmp_path):
-    prog = tmp_path / "program.json"
-    prog.write_text(json.dumps({
-        "north_star": "Minimize rollout error",
-        "propositions": [
-            {"id": "P1", "title": "Base", "status": "proved", "evidence": ["card/001"]},
-            {"id": "P2", "title": "Next", "status": "active", "depends_on": ["P1"]},
-        ],
-    }), encoding="utf-8")
-    assert program.check_program(prog)["ok"] is True
-
-    # Cycle mutation must fail
-    prog.write_text(json.dumps({
-        "north_star": "Cycle",
-        "propositions": [
-            {"id": "A", "status": "active", "depends_on": ["B"]},
-            {"id": "B", "status": "active", "depends_on": ["A"]},
-        ],
-    }), encoding="utf-8")
-    assert any("cycle" in e for e in program.check_program(prog)["errors"])
-
-    # Handoff v2 covered by tests/contracts/v8/test_i4_i5_handoff_harness_plugin.py (`freeze_handoff` retired)
-
+def test_shortcut_stall(tmp_path):
     # Tuning stall detection
     rows = [{"id": f"r{i}", "family": "ours", "metric": 0.800 + i * 0.0005} for i in range(4)]
     assert data_shortcut_probe.check_stall_history(rows)["flagged"] is True
-
-    # Knowledge registry check/add/search
-    kfile = tmp_path / "kb.jsonl"
-    e1 = knowledge.add_entry(kfile, kind="dead_end", statement="Linear kernel fails on nonlinear rollout", scope="wm", evidence=["card/001"])
-    assert e1["id"] == "K-001"
-    assert knowledge.check(knowledge.load(kfile)) == []
-    assert len(knowledge.search([kfile], "nonlinear rollout")) == 1
 
 
 def test_sessions_and_status_surface_pulse(tmp_path):
@@ -122,68 +91,6 @@ def test_sessions_and_status_surface_pulse(tmp_path):
     (tmp_path / "BELIEFS.md").write_text("- 当前主攻：检验零残差对消\n", encoding="utf-8")
     st = rds_status.collect_status(tmp_path)
     assert "零残差对消" in st["surface"]["beliefs"]
-
-
-def test_four_state_calibration_run_spec_and_live_goal_split(tmp_path):
-    # 1. Four-state calibration separates unproven from falsified (no Type II false rejection)
-    pending = program.calibrate_result(met_pass_line=True, causal_probe_ran=False, baseline_compared=True)
-    assert pending["status"] == "unproven" and pending["positive_signal"] is True
-    assert pending["control_action"] == "run_minimal_diagnostic_probe"
-    assert "causal_attribution_probe" in pending["missing_diagnostics"]
-
-    underpow = program.calibrate_result(met_pass_line=False, hit_falsify_line=True, ci_crosses_zero=True)
-    assert underpow["status"] == "unproven" and underpow["unproven_reason"] == "underpowered"
-
-    confirmed = program.calibrate_result(met_pass_line=True, causal_probe_ran=True, baseline_compared=True)
-    assert confirmed["status"] == "confirmed" and confirmed["claim_ceiling"] == "full_causal_claim"
-
-    falsified = program.calibrate_result(met_pass_line=False, hit_falsify_line=True, ci_crosses_zero=False)
-    assert falsified["status"] == "falsified" and falsified["control_action"] == "prune_and_split_alternative"
-
-    ood = program.calibrate_result(met_pass_line=False, in_target_domain=False)
-    assert ood["status"] == "out_of_domain" and ood["control_action"] == "switch_benchmark_or_boundary"
-
-    # 2. Versioned dict north_star + legacy partial compatibility + clean board render
-    prog_p = tmp_path / "program.json"
-    prog_p.write_text(json.dumps({
-        "north_star": {"current": "S@2", "versions": [{"id": "S@2", "statement": "Unified recurrent reasoning"}]},
-        "propositions": [
-            {"id": "W1", "statement": "Extrapolate", "status": "proved", "evidence": ["run/1"]},
-            {"id": "W2", "statement": "Pending probe", "status": "partial"},
-            {"id": "W3", "statement": "Next leaf", "status": "open", "depends_on": ["W1"]},
-        ],
-    }), encoding="utf-8")
-    chk = program.check_program(prog_p)
-    assert chk["ok"] is True and len(chk["warnings"]) == 2
-    roll = program.rollup_propositions(program.load(prog_p))
-    assert roll["counts"]["confirmed"] == 1 and roll["counts"]["unproven"] == 1 and "W3" in roll["ready_leaves"]
-
-    # 3. Atomic run_spec sealing & tamper rejection (replaces manual markdown cards)
-    run_dir = tmp_path / "run1"
-    sealed = program.seal_run_spec(
-        run_dir, run_id="r1", proposition="W3", pass_line="r2>=0.90", falsify_line="r2<0.75", repo_root=tmp_path
-    )
-    assert sealed["ok"] is True and program.verify_run_spec(run_dir)["ok"] is True
-    spec_f = run_dir / "run_spec.sealed.json"
-    spec_f.write_text(spec_f.read_text(encoding="utf-8").replace("0.90", "0.50"), encoding="utf-8")
-    assert program.verify_run_spec(run_dir)["ok"] is False
-
-    # 4. Live GOAL.md split via rds_harness.spawn (mock runner returns structured leaves)
-    goal_md = tmp_path / "GOAL.md"
-    goal_md.write_text("# North Star\nBuild a time-homogeneous recurrent reasoning kernel.\n", encoding="utf-8")
-
-    def fake_split_runner(cmd, **kw):
-        text = json.dumps({
-            "parent": None,
-            "leaves": [{"id": "L1", "statement": "Zero-residual check", "depends_on": [], "status": "open", "error_regime": "depth_limited", "minimal_falsifier": "5-min CPU probe"}],
-        })
-        ev = json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
-        return subprocess.CompletedProcess(cmd, 0, stdout=ev + "\n", stderr="")
-
-    sp = program.split_goal_or_proposition(goal_md, out_dir=tmp_path / "split_out", execute_pi=True, runner=fake_split_runner)
-    assert sp["ok"] is True and sp["mode"] == "harness"
-    assert sp["proposal"]["leaves"][0]["id"] == "L1"
-    assert (tmp_path / "split_out" / "split_proposal.json").is_file()
 
 
 def test_proofline_3x_efficiency_gate_and_formal_check_integration():
@@ -254,8 +161,7 @@ def test_doctor_retro_status_stall_and_legacy_project_migration(tmp_path):
     # 1. rds status detects stall, legacy statuses, and GOAL gate advisory (`doctor.run_project_retro` retired in PR #551)
     st = rds_status.collect_status(tmp_path)
     assert st["stall"] and st["stall"]["flagged"] is True
-    assert "rds program split" in st["next_cmd"]
-    assert any("legacy status" in a for a in st["advisories"])
+    assert "rds memory graph pack" in st["next_cmd"]
     assert any("GOAL.md" in a for a in st["advisories"])
 
 

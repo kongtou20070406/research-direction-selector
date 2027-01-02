@@ -1,41 +1,19 @@
-"""Formal manuscript verifier, algebraic CI/ratio checker, provenance & Lean cone audit (`rds.doc.audit_claims`).
-
-Zero LLM tokens. Re-exports narrative & table-parity checks from `rds.doc.audit_narrative`.
-"""
-
+"""Formal manuscript verifier, algebraic CI/ratio checker, provenance & Lean cone audit (`rds.doc.audit_claims`)."""
 from __future__ import annotations
-
-import ast
-import json
-import math
-import re
-import sys
+import ast, json, math, re, sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
-
 sys.dont_write_bytecode = True
-
-import rds.doc.audit_narrative as audit_narrative
-import rds.doc.tex_parse as tex_parse
-import rds.solve.symbolic as solve_symbolic
-from rds.doc.audit_narrative import (
-    CANONICAL_DOMAINS,
-    SURFACE_OWNERS,
-    _check_prose_numeric_hygiene,
-    _check_tables_and_parity,
-    _collect_appendix_state,
-    _norm_rel_tex,
-    check_narrative_texts,
-    check_paper_dir,
-    check_prose_table_parity,
-)
-
-_TERM = tex_parse.load_doc_data("terminology")
-_STD_LAYOUT_MACROS: frozenset[str] = frozenset(_TERM["std_layout_macros"])
-
-# ── Formal & Provenance Regexes ──────────────────────────────────────────────
-
+import rds.doc.hygiene as doc_hygiene, rds.doc.tex_parse as tex_parse, rds.solve.symbolic as solve_symbolic
+check_prose_table_parity = doc_hygiene.check_prose_table_parity
+_STD_LAYOUT_MACROS: frozenset[str] = frozenset({
+    r"\toprule", r"\midrule", r"\bottomrule", r"\cmidrule", r"\textbf", r"\emph", r"\textit",
+    r"\mathrm", r"\mathbf", r"\mathcal", r"\mathbb", r"\citet", r"\citep", r"\cite", r"\ref",
+    r"\eqref", r"\cref", r"\Cref", r"\label", r"\footnote", r"\section", r"\subsection",
+    r"\arraystretch", r"\baselinestretch", r"\tabcolsep", r"\figurename", r"\tablename",
+    r"\abstractname", r"\proofname",
+})
 _RATIO_RE = re.compile(r"(?<![A-Za-z0-9_.x×])(\d+(?:\.\d+)?)\s*(?:(?:x|×)(?!(?:\s*\d)|[A-Za-z0-9_])|times\b|倍)", re.I)
 _EQ_ENV_RE = re.compile(r"\\begin\{(equation|align|gather|multline)\*?\}(.*?)\\end\{\1\*?\}", re.S)
 _TABLE_ENV_RE = re.compile(r"\\begin\{(?:tabular\*?|tabularx|tabulary|longtable)\}.*?\\end\{(?:tabular\*?|tabularx|tabulary|longtable)\}", re.S)
@@ -43,47 +21,45 @@ _SYM_DEF_RE = re.compile(r"\\(?:newcommand|renewcommand|DeclareMathOperator)\*?\
 _PENDING_RE = re.compile(r"\b(?:TODO|TBD|FIXME)\b|\?\?\?|待补|待填")
 _STRONG_WIN_RE = re.compile(r"\b(?:significantly\s+(?:outperforms?|improves?|beats?|reduces?)|strictly\s+better|consistently\s+beats?)\b|显著(?:优于|提升|降低)", re.I)
 _NULL_RE = re.compile(r"\b(?:within\s+noise|no\s+significant|indistinguishable|ties?|null\s+effect|overlaps?\s+zero)\b|分不出|无显著|噪声", re.I)
-_LEN_DEF_RE = re.compile(r"\b(?:length|context(?:\s+length)?|sequence\s+length|horizon|window(?:\s+size)?|depth|layers?|steps?|count|dimension|channels?|size)\s+\$([A-Z])\s*(?:\$|\{|\\in|=|[,;.)])", re.I)
+_LEN_DEF_RE = re.compile(
+    r"\b(?:length|context(?:\s+length)?|sequence\s+length|horizon|window(?:\s+size)?|depth|"
+    r"layers?|steps?|count|dimension|channels?|size)\s+\$([A-Z])\s*(?:\$|\{|\\in|=|[,;.)])",
+    re.I,
+)
 _LEN_SUB_QUAL_RE = re.compile(r"^(?:\\(?:text|mathrm|mathit)\{)?(?:train|test|eval|max|min|eff|in|out|ctx|seq|win|pad|buf|syn|ext|pre|loc)\}?", re.I)
 _APPENDIX_RE = re.compile(r"\\appendix\b|\\begin\{appendices\}")
 _TABLE_FLOAT_RE = re.compile(r"\\begin\{table\*?\}(.*?)\\end\{table\*?\}", re.S)
-_TABLE_SPAN_RE = re.compile(r"\\begin\{(table\*?|sidewaystable\*?|longtable)\}.*?\\end\{\1\}", re.S)
 _PROV_SKIP_DIRS = frozenset({"node_modules", "venv", ".venv", "env", "site-packages", "__pycache__", ".gate_cache", ".git"})
 _FMT_WRAP_RE = re.compile(r"\\(?:textbf|mathbf|mathrm|mathit|underline|emph|text)\s*\{([^{}]*)\}")
 _FMT_PM_RE = re.compile(r"\s*(?:\\pm|±|\+/-)\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*(?:%|pp)?\s*$")
 _FMT_NUM_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|pp|×|x|\\times)?$")
-
-# ── Part 1: Formal Manuscript, Provenance & Lean/AST Verification ────────────
-
+def _clip(text: Any, limit: int) -> str:
+    return " ".join(str(text or "").split())[0:limit]
 def _tex_escape(s: str) -> str:
     return str(s).replace("_", r"\_").replace("%", r"\%").replace("&", r"\&")
-
-
 def render_results_latex(
     results_path: Path, out_tex: Path, *, metrics: list[str] | None = None, lower_better: set[str] | None = None,
     digits: int = 4, bindings_out: Path | None = None, envelope_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Render RESULTS.json rows into a deterministic booktabs `.tex` table + Claim Envelope."""
     data = json.loads(results_path.read_text(encoding="utf-8-sig"))
     rows_raw = data.get("rows") if isinstance(data, dict) else (data if isinstance(data, list) else None)
     if rows_raw is None and isinstance(data, dict):
         rows_raw = [{"method": k, **(v if isinstance(v, dict) else {"value": v})} for k, v in data.items() if not k.startswith("_")]
-    rows = [r for r in (rows_raw or []) if isinstance(r, dict)]
-    if not rows:
+    if not (rows := [r for r in (rows_raw or []) if isinstance(r, dict)]):
         return {"ok": False, "rows": 0, "claim_envelope": ""}
     lower = lower_better or set()
-    if not metrics:
-        skip = {"method", "name", "model", "label", "seed", "seeds", "n", "notes"}
-        metrics = [k for k in rows[0] if k not in skip and not k.endswith(("_ci", "_ci95", "_std", "_lo", "_hi"))]
+    skip = {"method", "name", "model", "label", "seed", "seeds", "n", "notes"}
+    metrics = metrics or [k for k in rows[0] if k not in skip and not k.endswith(("_ci", "_ci95", "_std", "_lo", "_hi"))]
     def _val(row: dict[str, Any], m: str) -> float | None:
-        v = row.get(m)
-        v = v.get("mean", v.get("value")) if isinstance(v, dict) else v
-        try: return float(v)
-        except (TypeError, ValueError): return None
-    best = {m: (min(vals) if m in lower else max(vals)) for m in metrics if (vals := [x for x in (_val(r, m) for r in rows) if x is not None and math.isfinite(x)])}
-    _arrow_dn, _arrow_up = r"$\downarrow$", r"$\uparrow$"
-    hdr = "Method & " + " & ".join(f"{_tex_escape(m)} ({_arrow_dn if m in lower else _arrow_up})" for m in metrics) + r" \\"
-    body, bindings, envelope_lines = [], [], ["# Claim Envelope (auto-computed from RESULTS.json)"]
+        v = v.get("mean", v.get("value")) if isinstance(v := row.get(m), dict) else v
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    best = {m: (min(vs) if m in lower else max(vs)) for m in metrics if (vs := [x for x in (_val(r, m) for r in rows) if x is not None and math.isfinite(x)])}
+    dn, up = r"$\downarrow$", r"$\uparrow$"
+    hdr = "Method & " + " & ".join(f"{_tex_escape(m)} ({dn if m in lower else up})" for m in metrics) + r" \\"
+    body, bindings, env_lines = [], [], ["# Claim Envelope (auto-computed from RESULTS.json)"]
     for r in rows:
         name = str(r.get("method") or r.get("name") or r.get("model") or "—")
         cells = [_tex_escape(name)]
@@ -99,41 +75,49 @@ def render_results_latex(
                     lo, hi = float(ci[0]), float(ci[1])
                     fmt_cell = f"{fmt} [{lo:.{digits}f}, {hi:.{digits}f}]"
                     if lo <= 0.0 <= hi:
-                        envelope_lines.append(f"- NULL/CROSS-ZERO: {name} · {m}={fmt} CI95=[{lo:.{digits}f}, {hi:.{digits}f}] (do not claim significant gain)")
+                        env_lines.append(f"- NULL/CROSS-ZERO: {name} · {m}={fmt} CI95=[{lo:.{digits}f}, {hi:.{digits}f}]")
                 except (TypeError, ValueError):
                     pass
-            if m in best and abs(v - best[m]) <= 1e-12:
-                fmt_cell = f"\\textbf{{{fmt_cell}}}"
-            cells.append(fmt_cell)
+            cells.append(f"\\textbf{{{fmt_cell}}}" if (m in best and abs(v - best[m]) <= 1e-12) else fmt_cell)
             bindings.append({"method": name, "metric": m, "value": v, "formatted": fmt, "ci95": ci})
         body.append(" & ".join(cells) + r" \\")
-    tex = "\n".join(["% Auto-generated by rds.doc.audit_claims — do not hand-edit numbers", f"\\begin{{tabular}}{{l{'r' * len(metrics)}}}", "\\toprule", hdr, "\\midrule", *body, "\\bottomrule", "\\end{tabular}", ""])
+    tex = "\n".join([
+        "% Auto-generated by rds.doc.audit_claims", f"\\begin{{tabular}}{{l{'r' * len(metrics)}}}",
+        "\\toprule", hdr, "\\midrule", *body, "\\bottomrule", "\\end{tabular}", "",
+    ])
     out_tex.parent.mkdir(parents=True, exist_ok=True)
     out_tex.write_text(tex, encoding="utf-8", newline="\n")
     if bindings_out:
         bindings_out.parent.mkdir(parents=True, exist_ok=True)
         bindings_out.write_text(json.dumps(bindings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    env_txt = "\n".join(envelope_lines) + "\n"
+    env_txt = "\n".join(env_lines) + "\n"
     if envelope_out:
         envelope_out.parent.mkdir(parents=True, exist_ok=True)
         envelope_out.write_text(env_txt, encoding="utf-8")
     return {"ok": True, "rows": len(rows), "metrics": metrics, "claim_envelope": env_txt}
-
-
 def check_algebraic_claims(text: str, bindings: list[dict[str, Any]]) -> list[str]:
     """Catch prose overclaims that contradict cross-zero 95% CIs, numeric values, or ratios."""
     errors, clean_txt = [], tex_parse.latex_to_text(tex_parse.strip_tex_comments(text))
     sents = [s for s in re.split(r"(?<=[.!?。！？])\s+|\n+", clean_txt) if s.strip()]
-    clauses = [c for c in re.split(r"(?:(?<!\bvs)\.(?!\d)|[;!?\n。！？；,]|\\\\|\b(?:and|while|whereas)\b|(?<![A-Za-z0-9_])(?=[A-Za-z][A-Za-z0-9_]{1,20}\s*(?:=|:|\bis\b\s*[-+]?\d)))", clean_txt, flags=re.I) if c.strip()]
+    clauses = [
+        c for c in re.split(
+            r"(?:(?<!\bvs)\.(?!\d)|[;!?\n。！？；,]|\\\\|\b(?:and|while|whereas)\b|(?<![A-Za-z0-9_])(?=[A-Za-z][A-Za-z0-9_]{1,20}\s*(?:=|:|\bis\b\s*[-+]?\d)))",
+            clean_txt, flags=re.I,
+        )
+        if c.strip()
+    ]
     for b in bindings:
         if not isinstance(b, dict):
             continue
-        ci, val, method, metric = b.get("ci95"), b.get("value"), str(b.get("method") or b.get("model") or "").strip(), str(b.get("metric") or "").strip()
+        ci, val = b.get("ci95"), b.get("value")
+        method = str(b.get("method") or b.get("model") or "").strip()
+        metric = str(b.get("metric") or "").strip()
         if ci is not None:
             if not isinstance(ci, list) or len(ci) != 2 or any(isinstance(x, bool) for x in ci):
                 errors.append(f"Invalid bindings schema: {method or '?'}/{metric or '?'} ci95 must be a 2-element numeric list")
                 continue
-            try: lo, hi = float(ci[0]), float(ci[1])
+            try:
+                lo, hi = float(ci[0]), float(ci[1])
             except (TypeError, ValueError):
                 errors.append(f"Invalid bindings schema: {method or '?'}/{metric or '?'} ci95 non-numeric")
                 continue
@@ -143,13 +127,17 @@ def check_algebraic_claims(text: str, bindings: list[dict[str, Any]]) -> list[st
             if lo <= 0.0 <= hi and method:
                 for s in sents:
                     if method.lower() in s.lower() and (not metric or metric.lower() in s.lower()) and _STRONG_WIN_RE.search(s) and not _NULL_RE.search(s):
-                        errors.append(f"Algebraic CI contradiction: {method}/{metric} has cross-zero CI [{lo}, {hi}] but prose claims significance: {s[:110]}")
+                        errors.append(f"Algebraic CI contradiction: {method}/{metric} has cross-zero CI [{lo}, {hi}] but prose claims significance: {_clip(s, 110)}")
         if val is not None and not isinstance(val, bool) and str(val).strip() != "" and (method or metric):
             val_s = str(val).strip()
-            matched = [c for c in clauses if (not method or re.search(rf"(?<![a-z0-9_]){re.escape(method.lower())}(?![a-z0-9_])", c.lower())) and (not metric or re.search(rf"(?<![a-z0-9_]){re.escape(metric.lower())}(?![a-z0-9_])", c.lower()))]
+            matched = [
+                c for c in clauses
+                if (not method or re.search(rf"(?<![a-z0-9_]){re.escape(method.lower())}(?![a-z0-9_])", c.lower()))
+                and (not metric or re.search(rf"(?<![a-z0-9_]){re.escape(metric.lower())}(?![a-z0-9_])", c.lower()))
+            ]
             num_cl = [c for c in matched if tex_parse.extract_numeric_tokens(re.sub(r"\b(?:Table|Fig\.?|Figure|Section|Sec\.?|Eq\.?|Equation)\s+\d+|\b95%", "", c, flags=re.I))]
             if num_cl and not any(tex_parse.match_numeric_token_in_text(val_s, c) for c in num_cl):
-                errors.append(f"Binding value mismatch: {method or '?'}/{metric or '?'} expects {val_s} but prose states: {num_cl[0][:110]}")
+                errors.append(f"Binding value mismatch: {method or '?'}/{metric or '?'} expects {val_s} but prose states: {_clip(num_cl[0], 110)}")
         if isinstance(raw_ratio := b.get("ratio"), (int, float)) and not isinstance(raw_ratio, bool) and method:
             if not math.isfinite(expected := float(raw_ratio)):
                 errors.append(f"Invalid bindings schema: {method}/{metric or '?'} ratio is non-finite")
@@ -160,8 +148,6 @@ def check_algebraic_claims(text: str, bindings: list[dict[str, Any]]) -> list[st
                         if expected > 0 and abs((claimed := float(m.group(1))) - expected) / expected > 0.15:
                             errors.append(f"Ratio mismatch for {method}: prose claims {claimed}x vs binding {expected:.2f}x")
     return errors
-
-
 def _norm_sources(paper_dir: Path, sources: Any = None, cfg: dict[str, Any] | None = None) -> list[tuple[Path, Path, str]]:
     if sources is None:
         conf = tex_parse.read_paper_gate_cfg(paper_dir) if cfg is None else cfg
@@ -176,27 +162,23 @@ def _norm_sources(paper_dir: Path, sources: Any = None, cfg: dict[str, Any] | No
         else:
             out.append((Path(it.rel), Path(it.path), str(it.text)))
     return out
-
-
 def _symbol_allowset(cfg: dict[str, Any]) -> set[str]:
     return {t for x in (cfg.get("symbol_collision_allow") or []) if (s := str(x).strip()) for t in (s, s.lstrip("\\"))}
-
-
 def check_index_and_symbol_roles(active_srcs: list[tuple[Path, Path, str]], cfg: dict[str, Any] | None = None) -> list[str]:
     """Advisory checks for 1-vs-0 index-origin drift and length/count symbol reuse as metric column headers."""
     allow, warnings, main_chunks, ta_chunks, tab_blocks = _symbol_allowset(cfg or {}), [], [], [], []
-    body_map, app_rels, main_cuts = _collect_appendix_state([(r.as_posix(), raw) for r, _, raw in active_srcs])
-    has_in, seq_app = any(re.search(r"\\(?:input|include)\s*\{", tex_parse.strip_tex_comments(raw)) for _, _, raw in active_srcs), False
-    for rel_p, _, raw in active_srcs:
-        txt, rk = tex_parse.strip_tex_comments(raw), _norm_rel_tex(rel_p.as_posix())
+    seq_app = False
+    for _, _, raw in active_srcs:
+        txt = tex_parse.strip_tex_comments(raw)
         tabs = _TABLE_FLOAT_RE.findall(txt)
         tab_blocks.extend(m.group(0) for m in _TABLE_FLOAT_RE.finditer(txt))
-        if rk in app_rels or (not has_in and seq_app):
+        if seq_app:
             ta_chunks.append(txt)
             continue
-        if m_app := _APPENDIX_RE.search(txt): main_part, app_part, seq_app = txt[: m_app.start()], txt[m_app.start() :], True
-        elif rk in main_cuts: bm = body_map.get(rk, txt); main_part, app_part, seq_app = bm[: main_cuts[rk]], bm[main_cuts[rk] :], True
-        else: main_part, app_part = txt, ""
+        if m_app := _APPENDIX_RE.search(txt):
+            main_part, app_part, seq_app = txt[: m_app.start()], txt[m_app.start() :], True
+        else:
+            main_part, app_part = txt, ""
         main_chunks.append(_TABLE_FLOAT_RE.sub(" ", main_part))
         ta_chunks.extend([*tabs, app_part])
     main_prose, tabs_app = "\n".join(main_chunks), "\n".join(ta_chunks)
@@ -204,8 +186,11 @@ def check_index_and_symbol_roles(active_srcs: list[tuple[Path, Path, str]], cfg:
         if var in allow or var.lstrip("\\") in allow:
             continue
         ev = re.escape(var)
-        if re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*1\s*(?:,\s*(?:\\dots|\\ldots|\.\.\.|2)|\\dots|\\ldots|\.\.)", main_prose) and not re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*0(?![.\d])", main_prose) and re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*0(?![.\d])", tabs_app):
-            warnings.append(f"INDEX-ORIGIN-DRIFT: index '{var}' uses 1-based ({var}=1..) in main prose but switches to {var}=0 in tables/appendix")
+        has_one = re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*1\s*(?:,\s*(?:\\dots|\\ldots|\.\.\.|2)|\\dots|\\ldots|\.\.)", main_prose)
+        has_zero_main = re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*0(?![.\d])", main_prose)
+        has_zero_tab = re.search(rf"(?<![A-Za-z_]){ev}\s*\{{?=\}}?\s*0(?![.\d])", tabs_app)
+        if has_one and not has_zero_main and has_zero_tab:
+            warnings.append(f"INDEX-ORIGIN-DRIFT: index '{var}' uses 1-based in main prose but switches to {var}=0 in tables/appendix")
     len_syms = {m.group(1) for m in _LEN_DEF_RE.finditer(main_prose)} - allow
     if len_syms and tab_blocks:
         hits: dict[str, set[str]] = defaultdict(set)
@@ -217,11 +202,10 @@ def check_index_and_symbol_roles(active_srcs: list[tuple[Path, Path, str]], cfg:
                         sub = sm.group(1).strip()
                         if not _LEN_SUB_QUAL_RE.match(sub) and (re.search(r"\\(?:up|down)arrow|[↑↓]", cell) or re.fullmatch(r"\d{2,}", sub)):
                             hits[sym].add(f"${sym}_{{{sub}}}$")
+        n4 = 4
         for sym, cols in sorted(hits.items()):
-            warnings.append(f"SYMBOL-ROLE-COLLISION: length/count symbol '{sym}' reused as metric column header {', '.join(sorted(cols)[:4])}")
+            warnings.append(f"SYMBOL-ROLE-COLLISION: length/count symbol '{sym}' reused as metric column header {', '.join(sorted(cols)[0:n4])}")
     return warnings
-
-
 def _ast_has_symbol(tree: ast.AST, dotted: str) -> bool:
     parts = [p.strip() for p in dotted.split(".") if p.strip()]
     if not parts:
@@ -237,12 +221,10 @@ def _ast_has_symbol(tree: ast.AST, dotted: str) -> bool:
             return True
         scope_nodes = [child for node in matches for child in getattr(node, "body", ())]
     return False
-
-
 def check_theory_and_symbols(
-    paper_dir: Path, *, lean_paths: list[Path] | None = None, code_refs: list[str] | None = None, no_sorry: bool = False, sources: Any = None,
+    paper_dir: Path, *, lean_paths: list[Path] | None = None, code_refs: list[str] | None = None, no_sorry: bool = False, sources: Any = None
 ) -> list[str]:
-    """Check cross-file macro collisions, proof stubs, Lean cone sorry/axioms (`rds.solve.symbolic`), and AST code_ref bindings."""
+    """Check cross-file macro collisions, proof stubs, Lean cone sorry/axioms, and AST code_ref bindings."""
     errors, cfg, defs = [], tex_parse.read_paper_gate_cfg(paper_dir), defaultdict(list)
     allow_syms = _symbol_allowset(cfg)
     for rel_p, _, raw in _norm_sources(paper_dir, sources, cfg):
@@ -268,15 +250,14 @@ def check_theory_and_symbols(
         if not p.is_file():
             errors.append(f"Missing code_ref file: {ref}")
             continue
-        try: tree = ast.parse(p.read_text(encoding="utf-8-sig"))
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8-sig"))
         except SyntaxError as exc:
             errors.append(f"SyntaxError in code_ref {ref}: {exc}")
             continue
         if not _ast_has_symbol(tree, sym):
             errors.append(f"Missing symbol in code_ref: {ref}")
     return errors
-
-
 def _check_json_cis(node: Any, file_label: str, trail: str, errors: list[str], warnings: list[str]) -> int:
     checked = 0
     if isinstance(node, dict):
@@ -311,8 +292,6 @@ def _check_json_cis(node: Any, file_label: str, trail: str, errors: list[str], w
         for i, v in enumerate(node):
             checked += _check_json_cis(v, file_label, f"{trail}[{i}]", errors, warnings)
     return checked
-
-
 def _resolve_json_path(obj: Any, dotted: str) -> tuple[bool, Any]:
     cur: Any = obj
     for part in (p for p in re.split(r"\.|\[(\d+)\]", dotted) if p is not None and p != ""):
@@ -323,29 +302,25 @@ def _resolve_json_path(obj: Any, dotted: str) -> tuple[bool, Any]:
         else:
             return False, None
     return True, cur
-
-
 def _strip_fmt_tex(s: str) -> str:
     out = re.sub(r"\\(?:thinspace\b|[,;!])", "", (s or "").replace("$", "").replace(r"\%", "%").replace("\u2212", "-").replace("\u2013", "-")).replace("~", " ")
     prev = None
     while prev != out:
         prev, out = out, _FMT_WRAP_RE.sub(r"\1", out)
     return out
-
-
 def _parse_formatted_number(tok: str) -> tuple[float, float, bool] | None:
     if not (s := _strip_fmt_tex(tok).strip()):
         return None
     s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", _FMT_PM_RE.sub("", s).strip())
     if not (m := _FMT_NUM_RE.match(s)):
         return None
-    try: val = float(m.group(1))
-    except ValueError: return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
     mant, _, exp_part = m.group(1).lower().partition("e")
     half_ulp = 0.5 * (10.0 ** ((int(exp_part) if exp_part else 0) - (len(mant.split(".", 1)[1]) if "." in mant else 0)))
     return val, half_ulp, ((m.group(2) or "") == "%")
-
-
 def _match_formatted_provenance_token(tok: str, corpus: str) -> bool:
     if tex_parse.match_numeric_token_in_text(tok, corpus):
         return True
@@ -353,27 +328,32 @@ def _match_formatted_provenance_token(tok: str, corpus: str) -> bool:
     if tex_parse.match_numeric_token_in_text(norm_tok, norm_corpus):
         return True
     if pm_m := re.search(r"\s*(?:\\pm|±|\+/-)\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|pp)?\s*$", norm_tok):
-        primary, sd_tok, canon = norm_tok[: pm_m.start()].strip(), pm_m.group(1) + (pm_m.group(2) or ""), re.sub(r"\\pm|\+/-", "±", norm_corpus)
-        return bool(re.search(rf"{re.escape(primary)}\s*±\s*{re.escape(sd_tok)}", re.sub(r"\s+", " ", canon))) or (tex_parse.match_numeric_token_in_text(primary, canon) and tex_parse.match_numeric_token_in_text(sd_tok, canon))
+        primary, sd_tok = norm_tok[: pm_m.start()].strip(), pm_m.group(1) + (pm_m.group(2) or "")
+        canon = re.sub(r"\\pm|\+/-", "±", norm_corpus)
+        return bool(re.search(rf"{re.escape(primary)}\s*±\s*{re.escape(sd_tok)}", re.sub(r"\s+", " ", canon))) or (
+            tex_parse.match_numeric_token_in_text(primary, canon) and tex_parse.match_numeric_token_in_text(sd_tok, canon)
+        )
     if unit_m := _FMT_NUM_RE.match(re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", norm_tok)):
         num_s, unit = unit_m.group(1), (unit_m.group(2) or "")
-        return tex_parse.match_numeric_token_in_text(num_s + unit, norm_corpus) if unit in ("", "%") else bool(re.search(rf"(?<![A-Za-z0-9_.]){re.escape(num_s)}\s*{re.escape(unit)}", re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", norm_corpus)))
+        if unit in ("", "%"):
+            return tex_parse.match_numeric_token_in_text(num_s + unit, norm_corpus)
+        return bool(re.search(rf"(?<![A-Za-z0-9_.]){re.escape(num_s)}\s*{re.escape(unit)}", re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", norm_corpus)))
     return False
-
-
 def check_number_provenance(paper_dir: Path, *, sources: Any = None) -> tuple[list[str], list[str], int]:
     """Verify `results/number_provenance.json` bindings against source result JSONs and manuscript `.tex`."""
     errors, warnings = [], []
     prov_path = next((p for p in (paper_dir / "results" / "number_provenance.json", paper_dir / "number_provenance.json") if p.is_file()), None)
     if prov_path is None:
         return errors, warnings, 0
-    try: raw = json.loads(prov_path.read_text(encoding="utf-8-sig"))
-    except Exception as exc: return [f"PROV-BAD-JSON {prov_path.name}: {exc}"], warnings, 0
+    try:
+        raw = json.loads(prov_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return [f"PROV-BAD-JSON {prov_path.name}: {exc}"], warnings, 0
     entries = raw if isinstance(raw, list) else (raw.get("entries") or raw.get("numbers") or [])
     if not isinstance(entries, list):
         return [f"PROV-BAD-JSON {prov_path.name}: expected list or {{entries: [...]}}"], warnings, 0
     cleaned_by_rel = {Path(rel).as_posix(): tex_parse.strip_tex_comments(raw_txt) for rel, _, raw_txt in _norm_sources(paper_dir, sources)}
-    tex_corpus, cache, bound_vals, checked = "\n".join(cleaned_by_rel.values()), {}, set(), 0
+    tex_corpus, loaded_json, bound_vals, checked = "\n".join(cleaned_by_rel.values()), {}, set(), 0
     for idx, ent in enumerate(entries):
         if not isinstance(ent, dict):
             continue
@@ -385,14 +365,20 @@ def check_number_provenance(paper_dir: Path, *, sources: Any = None) -> tuple[li
         decl_num = float(decl) if (isinstance(decl, (int, float)) and not isinstance(decl, bool)) else None
         if src_rel:
             sp = Path(src_rel) if Path(src_rel).is_absolute() else (paper_dir / src_rel)
-            if not sp.is_file(): errors.append(f"PROV-SOURCE-MISSING {key}: source file {src_rel!r} not found"); continue
-            if sp not in cache:
-                try: cache[sp] = json.loads(sp.read_text(encoding="utf-8-sig"))
-                except Exception as exc: errors.append(f"PROV-BAD-JSON {src_rel}: {exc}"); continue
+            if not sp.is_file():
+                errors.append(f"PROV-SOURCE-MISSING {key}: source file {src_rel!r} not found")
+                continue
+            if sp not in loaded_json:
+                try:
+                    loaded_json[sp] = json.loads(sp.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError) as exc:
+                    errors.append(f"PROV-BAD-JSON {src_rel}: {exc}")
+                    continue
             if jpath:
-                ok, src_val = _resolve_json_path(cache[sp], jpath)
+                ok, src_val = _resolve_json_path(loaded_json[sp], jpath)
                 if not ok or not isinstance(src_val, (int, float)) or isinstance(src_val, bool):
-                    errors.append(f"PROV-SOURCE-MISSING {key}: json_path {jpath!r} missing/non-numeric in {src_rel}"); continue
+                    errors.append(f"PROV-SOURCE-MISSING {key}: json_path {jpath!r} missing/non-numeric in {src_rel}")
+                    continue
                 expected = float(src_val) * scale
                 bound_vals.update((f"{expected:.4f}", f"{expected:.3f}", f"{expected:.2f}"))
                 if decl_num is not None and abs(decl_num - expected) > tol:
@@ -402,32 +388,36 @@ def check_number_provenance(paper_dir: Path, *, sources: Any = None) -> tuple[li
             tok, fmt_ok, ref_val = str(tex_str).strip(), True, (expected if expected is not None else decl_num)
             if ref_val is not None:
                 if (parsed := _parse_formatted_number(tok)) is None:
-                    fmt_ok = False; errors.append(f"PROV-FORMAT-MISMATCH {key}: formatted {tex_str!r} is unparseable for source {ref_val:.6g}")
+                    fmt_ok = False
+                    errors.append(f"PROV-FORMAT-MISMATCH {key}: formatted {tex_str!r} is unparseable for source {ref_val:.6g}")
                 else:
                     fmt_val, half_ulp, is_pct = parsed
                     eff_tol = max(half_ulp + 1e-9, tol) if has_tol else (half_ulp + 1e-9)
                     cands = [ref_val, *([ref_val * 100.0] if (is_pct and "scale" not in ent and abs(ref_val) <= 1.5) else [])]
                     if not any(abs(fmt_val - c) <= eff_tol for c in cands):
-                        fmt_ok = False; errors.append(f"PROV-FORMAT-MISMATCH {key}: formatted {tex_str!r} (={fmt_val:g}) disagrees with source {ref_val:.6g}")
+                        fmt_ok = False
+                        errors.append(f"PROV-FORMAT-MISMATCH {key}: formatted {tex_str!r} (={fmt_val:g}) disagrees with source {ref_val:.6g}")
             if fmt_ok:
                 bound_vals.add(tok)
             target_corpus = tex_corpus
             if tex_file := str(ent.get("tex_file") or "").strip().replace("\\", "/"):
-                if (mt := cleaned_by_rel.get(tex_file) or next((txt for rel, txt in cleaned_by_rel.items() if rel.endswith("/" + tex_file) or rel == tex_file), None)) is None:
-                    errors.append(f"PROV-DRIFT {key}: target tex_file {tex_file!r} not found"); continue
+                mt = cleaned_by_rel.get(tex_file) or next((txt for rel, txt in cleaned_by_rel.items() if rel.endswith("/" + tex_file) or rel == tex_file), None)
+                if mt is None:
+                    errors.append(f"PROV-DRIFT {key}: target tex_file {tex_file!r} not found")
+                    continue
                 target_corpus = mt
             if (ctx := str(ent.get("context") or "").strip()) and target_corpus:
                 lines = target_corpus.splitlines()
                 if not (hits := [i for i, ln in enumerate(lines) if ctx in ln]):
-                    errors.append(f"PROV-DRIFT {key}: context anchor {ctx!r} not found"); continue
+                    errors.append(f"PROV-DRIFT {key}: context anchor {ctx!r} not found")
+                    continue
                 target_corpus = "\n".join("\n".join(lines[max(0, i - 2) : min(len(lines), i + 3)]) for i in hits)
             if target_corpus and not _match_formatted_provenance_token(tok, target_corpus):
                 errors.append(f"PROV-DRIFT {key}: bound manuscript value {tex_str!r} not found in .tex sources")
+    n6 = 6
     if checked > 0 and tex_corpus and (unbound := sorted({m.group(0) for m in re.finditer(r"\b\d+\.\d{3,}\b", tex_parse.strip_cites(tex_corpus)) if m.group(0) not in bound_vals})):
-        warnings.append(f"PROV-UNBOUND-NUMBER: {len(unbound)} high-precision decimal(s) not bound in {prov_path.name}: {', '.join(unbound[:6])}")
+        warnings.append(f"PROV-UNBOUND-NUMBER: {len(unbound)} high-precision decimal(s) not bound in {prov_path.name}: {', '.join(unbound[0:n6])}")
     return errors, warnings, checked
-
-
 def check_results_provenance(paper_dir: Path, *, sources: Any = None) -> tuple[list[str], list[str], dict[str, Any]]:
     errors, warnings, res_dir = [], [], paper_dir / "results"
     json_files = sorted(res_dir.rglob("*.json")) if res_dir.is_dir() else []
@@ -438,42 +428,53 @@ def check_results_provenance(paper_dir: Path, *, sources: Any = None) -> tuple[l
         if jf.name == "number_provenance.json":
             continue
         rel = jf.relative_to(paper_dir).as_posix()
-        try: ci_checked += _check_json_cis(json.loads(jf.read_text(encoding="utf-8-sig")), rel, "", errors, warnings)
-        except Exception as exc: errors.append(f"PROV-BAD-JSON {rel}: {exc}")
+        try:
+            ci_checked += _check_json_cis(json.loads(jf.read_text(encoding="utf-8-sig")), rel, "", errors, warnings)
+        except (OSError, ValueError) as exc:
+            errors.append(f"PROV-BAD-JSON {rel}: {exc}")
     p_errs, p_warns, p_bound = check_number_provenance(paper_dir, sources=sources)
-    errors.extend(p_errs); warnings.extend(p_warns)
+    errors.extend(p_errs)
+    warnings.extend(p_warns)
     if res_only := [jf for jf in json_files if res_dir.is_dir() and res_dir in jf.parents and jf.name != "number_provenance.json"]:
-        haystack = "\n".join(p.read_text(encoding="utf-8-sig", errors="ignore") for p in paper_dir.rglob("*") if p.is_file() and not any(part in _PROV_SKIP_DIRS or part.startswith(".") for part in p.relative_to(paper_dir).parts[:-1]) and (p.suffix.lower() in {".tex", ".py"} or p.name == "number_provenance.json"))
+        haystack = "\n".join(
+            p.read_text(encoding="utf-8-sig", errors="ignore")
+            for p in paper_dir.rglob("*")
+            if p.is_file()
+            and not any(part in _PROV_SKIP_DIRS or part.startswith(".") for part in p.relative_to(paper_dir).parts[:-1])
+            and (p.suffix.lower() in {".tex", ".py"} or p.name == "number_provenance.json")
+        )
         for jf in res_only:
             if not re.search(rf"(?<![\w.-]){re.escape(jf.stem)}(?![\w-])", haystack):
-                warnings.append(f"PROV-UNREFERENCED-RESULT {jf.relative_to(paper_dir).as_posix()}: not referenced by any .tex, .py, or number_provenance.json")
+                warnings.append(f"PROV-UNREFERENCED-RESULT {jf.relative_to(paper_dir).as_posix()}: unreferenced result file")
     return errors, warnings, {"result_jsons": len(json_files), "ci_intervals_checked": ci_checked, "provenance_bound": p_bound}
-
-
 def discover_bindings_path(draft_dir: Path, *, cfg: dict[str, Any] | None = None) -> tuple[Path | None, str | None]:
     conf = tex_parse.read_paper_gate_cfg(draft_dir) if cfg is None else cfg
     if isinstance(raw_decl := conf.get("bindings_path") or conf.get("ledger_bindings"), str) and raw_decl.strip():
         cand = Path(raw_decl.strip()) if Path(raw_decl.strip()).is_absolute() else (draft_dir / raw_decl.strip())
         return (cand, None) if cand.is_file() else (None, f"configured bindings_path not found: {raw_decl}")
-    return next(((draft_dir / r, None) for r in ("results/bindings.json", "bindings.json", "results_bindings.json", "ledger_bindings.json") if (draft_dir / r).is_file()), (None, None))
-
-
+    cands = ("results/bindings.json", "bindings.json", "results_bindings.json", "ledger_bindings.json")
+    return next(((draft_dir / r, None) for r in cands if (draft_dir / r).is_file()), (None, None))
 def _load_validated_bindings(eff_bindings: Path) -> tuple[list[dict[str, Any]], list[str]]:
     errs: list[str] = []
-    try: raw = json.loads(eff_bindings.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc: return [], [f"bindings JSON unreadable ({eff_bindings.name}): {exc}"]
+    try:
+        raw = json.loads(eff_bindings.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return [], [f"bindings JSON unreadable ({eff_bindings.name}): {exc}"]
     items = raw if isinstance(raw, list) else (raw["bindings"] if isinstance(raw, dict) and isinstance(raw.get("bindings"), list) else None)
     if items is None:
-        return [], [f"malformed bindings schema in {eff_bindings.name}: expected JSON list or object with `bindings` list"]
+        return [], [f"malformed bindings schema in {eff_bindings.name}: expected list or {{bindings: [...]}}"]
     out: list[dict[str, Any]] = []
     for idx, it in enumerate(items):
-        if not isinstance(it, dict): errs.append(f"malformed bindings entry #{idx}: expected object"); continue
-        if not str(it.get("method") or it.get("model") or it.get("metric") or it.get("run_id") or "").strip() or not any(it.get(k) is not None and str(it.get(k)).strip() != "" for k in ("value", "ci95", "ratio", "expected", "mean")):
-            errs.append(f"malformed bindings entry #{idx}: requires non-empty method/metric and value/ci95/ratio"); continue
+        if not isinstance(it, dict):
+            errs.append(f"malformed bindings entry #{idx}: expected object")
+            continue
+        has_id = bool(str(it.get("method") or it.get("model") or it.get("metric") or it.get("run_id") or "").strip())
+        has_val = any(it.get(k) is not None and str(it.get(k)).strip() != "" for k in ("value", "ci95", "ratio", "expected", "mean"))
+        if not has_id or not has_val:
+            errs.append(f"malformed bindings entry #{idx}: requires method/metric and value/ci95/ratio")
+            continue
         out.append(it)
     return out, errs
-
-
 def check_experiment_table_coverage(draft_dir: Path, bindings: list[dict[str, Any]], full_text: str, *, strict: bool = False) -> tuple[list[str], list[str], int]:
     errors, warnings, entries = [], [], []
     if (cov_path := next((p for p in (draft_dir / "results" / "experiment_coverage.json", draft_dir / "experiment_coverage.json") if p.is_file()), None)) is not None:
@@ -499,27 +500,30 @@ def check_experiment_table_coverage(draft_dir: Path, bindings: list[dict[str, An
         model, dataset, protocol = str(ent.get("model") or ent.get("method") or "").strip(), str(ent.get("dataset") or "").strip(), str(ent.get("protocol") or "").strip()
         if disp in ("excluded", "superseded"):
             if not str(ent.get("reason") or ent.get("superseded_by") or "").strip():
-                (errors if strict else warnings).append(f"COVERAGE-MISSING-REASON: {rid or model} marked `{disp}` without reason/superseded_by")
+                (errors if strict else warnings).append(f"COVERAGE-MISSING-REASON: {rid or model} marked `{disp}` without reason")
             continue
         matched_b = False
         for b in bindings:
-            b_rid, b_mod, b_ds, b_pr = str(b.get("run_id") or "").strip().lower(), str(b.get("method") or b.get("model") or "").strip().lower(), str(b.get("dataset") or "").strip().lower(), str(b.get("protocol") or "").strip().lower()
+            b_rid, b_mod = str(b.get("run_id") or "").strip().lower(), str(b.get("method") or b.get("model") or "").strip().lower()
+            b_ds, b_pr = str(b.get("dataset") or "").strip().lower(), str(b.get("protocol") or "").strip().lower()
             if (dataset and b_ds and b_ds != dataset.lower()) or (protocol and b_pr and b_pr != protocol.lower()):
                 continue
             if rid and b_rid:
-                if b_rid == rid.lower(): matched_b = True; break
+                if b_rid == rid.lower():
+                    matched_b = True
+                    break
                 continue
             if model and b_mod == model.lower() and (not rid or not b_rid):
                 miss = [t for t, bv in ((dataset, b_ds), (protocol, b_pr)) if t and not bv]
-                if not miss or _co(model, *miss): matched_b = True; break
+                if not miss or _co(model, *miss):
+                    matched_b = True
+                    break
         covered = matched_b or (bool(model and _co(model, dataset, protocol)) and not (rid and any(str(b.get("run_id") or "").strip() for b in bindings)))
         if disp == "included" and not covered:
-            (errors if strict else warnings).append(f"COVERAGE-NOT-FOUND: {rid or model} marked `included` but absent from bindings and manuscript text")
+            (errors if strict else warnings).append(f"COVERAGE-NOT-FOUND: {rid or model} marked `included` but absent from bindings/manuscript")
         elif not covered:
-            (errors if strict else warnings).append(f"UNCOVERED-COMPLETED-RUN: completed run {rid or model} ({dataset or '?'}/{protocol or '?'}) is neither in tables/bindings nor marked excluded/superseded")
+            (errors if strict else warnings).append(f"UNCOVERED-COMPLETED-RUN: completed run {rid or model} absent from tables/bindings")
     return errors, warnings, checked
-
-
 def verify_manuscript(
     draft_dir: Path, bindings_path: Path | None = None, *, allow_placeholders: bool = False,
     no_sorry: bool = False, lean_paths: list[Path] | None = None, code_refs: list[str] | None = None, sources: Any = None,
@@ -528,40 +532,43 @@ def verify_manuscript(
     active_srcs = _norm_sources(draft_dir, sources, cfg)
     errors.extend(check_theory_and_symbols(draft_dir, lean_paths=lean_paths, code_refs=code_refs, no_sorry=no_sorry, sources=active_srcs))
     prov_errs, prov_warns, prov_stats = check_results_provenance(draft_dir, sources=active_srcs)
-    errors.extend(prov_errs); warnings.extend(prov_warns); warnings.extend(check_index_and_symbol_roles(active_srcs, cfg))
+    errors.extend(prov_errs)
+    warnings.extend([*prov_warns, *check_index_and_symbol_roles(active_srcs, cfg)])
     raw_texts = [raw for _, _, raw in active_srcs]
     clean_texts = [tex_parse.strip_tex_comments(t) for t in raw_texts]
     sec_rels = [rel for rel, _, _ in active_srcs if any(part.lower().startswith("sections") for part in rel.parts[:-1])]
-    stats: dict[str, Any] = {"sections": len(sec_rels) if sec_rels else len(active_srcs), "source_files": len(active_srcs), "display_eqs": sum(len(_EQ_ENV_RE.findall(t)) for t in clean_texts), "tables": sum(len(_TABLE_ENV_RE.findall(t)) for t in clean_texts)}
+    stats: dict[str, Any] = {
+        "sections": len(sec_rels) if sec_rels else len(active_srcs), "source_files": len(active_srcs),
+        "display_eqs": sum(len(_EQ_ENV_RE.findall(t)) for t in clean_texts), "tables": sum(len(_TABLE_ENV_RE.findall(t)) for t in clean_texts),
+    }
     full_text = "\n\n".join(raw_texts)
     if (pending := len(_PENDING_RE.findall(tex_parse.strip_tex_comments(full_text)))) and not allow_placeholders:
         errors.append(f"Found {pending} unresolved placeholder(s) (TODO/TBD/???/待补)")
     eff_bindings = bindings_path
-    if eff_bindings is not None and not eff_bindings.is_file(): errors.append(f"explicit bindings file not found: {eff_bindings}"); eff_bindings = None
+    if eff_bindings is not None and not eff_bindings.is_file():
+        errors.append(f"explicit bindings file not found: {eff_bindings}")
+        eff_bindings = None
     elif eff_bindings is None:
         eff_bindings, bind_err = discover_bindings_path(draft_dir, cfg=cfg)
-        if bind_err: errors.append(bind_err)
+        if bind_err:
+            errors.append(bind_err)
     bindings: list[dict[str, Any]] = []
     if eff_bindings and eff_bindings.is_file():
         bindings, b_errs = _load_validated_bindings(eff_bindings)
-        errors.extend(b_errs); errors.extend(check_algebraic_claims(full_text, bindings))
+        errors.extend([*b_errs, *check_algebraic_claims(full_text, bindings)])
     cov_errs, cov_warns, cov_checked = check_experiment_table_coverage(draft_dir, bindings, full_text, strict=no_sorry)
-    errors.extend(cov_errs); warnings.extend(cov_warns)
+    errors.extend(cov_errs)
+    warnings.extend(cov_warns)
     stats.update({"bindings": len(bindings), "coverage_checked": cov_checked, "pending_markers": pending, "errors": len(errors), "warnings": warnings, **prov_stats})
     return errors, stats
-
-
-def audit_claims_parity(
-    text_or_dir: Path | str, *, bindings: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+def audit_claims_parity(text_or_dir: Path | str, *, bindings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Unified claims-vs-evidence parity check across prose-table consistency, algebraic bindings, and provenance."""
     if isinstance(text_or_dir, Path) and text_or_dir.is_dir():
         errs, stats = verify_manuscript(text_or_dir)
-        narr = check_paper_dir(text_or_dir)
-        return {"ok": not errs and not narr["errors"], "errors": errs + narr["errors"], "warnings": list(stats.get("warnings") or []) + narr["warnings"], "stats": stats}
+        active = _norm_sources(text_or_dir)
+        tp_errs, tp_warns = check_prose_table_parity([(r.as_posix(), raw) for r, _, raw in active])
+        return {"ok": not errs and not tp_errs, "errors": errs + tp_errs, "warnings": list(stats.get("warnings") or []) + tp_warns, "stats": stats}
     raw = text_or_dir.read_text(encoding="utf-8-sig", errors="replace") if isinstance(text_or_dir, Path) else str(text_or_dir or "")
     alg_errs = check_algebraic_claims(raw, bindings or [])
-    tp = check_prose_table_parity(raw)
-    return {"ok": not alg_errs, "errors": alg_errs, "warnings": tp["findings"], "table_parity": tp}
-
-
+    tp_errs, tp_warns = check_prose_table_parity([("manuscript.tex", raw)])
+    return {"ok": not alg_errs and not tp_errs, "errors": alg_errs + tp_errs, "warnings": tp_warns}
