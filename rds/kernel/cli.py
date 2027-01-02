@@ -388,7 +388,7 @@ def _cmd_handoff(rest: list[str]) -> int:
 
 def _cmd_solve(rest: list[str]) -> int:
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds solve <consolidate|program|handoff> [args...]")
+        print("Usage: rds solve <consolidate|program|handoff|pain-gauge|strike|adversary|falsify> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
     if sub == "consolidate":
@@ -397,7 +397,9 @@ def _cmd_solve(rest: list[str]) -> int:
         return _cmd_handoff(tail)
     if sub == "program":
         return _cmd_program(tail)
-    print(f"rds solve: unknown subcommand {sub!r} (expected consolidate, program, or handoff)", file=sys.stderr)
+    if sub in ("pain-gauge", "strike", "adversary", "falsify"):
+        return int(_load_domain("rds.solve.discipline").main([sub, *tail]) or 0)
+    print(f"rds solve: unknown subcommand {sub!r} (expected consolidate, program, handoff, pain-gauge, strike, adversary, or falsify)", file=sys.stderr)
     return 2
 
 

@@ -15,32 +15,13 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-import rds.doc.audit_claims as audit_claims
-import rds.doc.audit_narrative as audit_narrative
-import rds.doc.audit_plain as audit_plain
-import rds.doc.audit_prefix as audit_prefix
-import rds.doc.audit_prose as audit_prose
-import rds.doc.bib as doc_bib
-import rds.doc.bilingual as doc_bilingual
-import rds.doc.cleanroom as cleanroom
-import rds.doc.fig_audit as fig_audit
-import rds.doc.fig_render as fig_render
-import rds.doc.gate as doc_gate
-import rds.doc.layout as doc_layout
-import rds.doc.ledger as doc_ledger
-import rds.doc.paper_basis as paper_basis
-import rds.doc.pdf_visual as pdf_visual
-import rds.doc.review_core as review_core
-import rds.doc.review_modes as review_modes
-import rds.doc.review_panel as review_panel
-import rds.doc.review_prefix as review_prefix
-import rds.doc.review_readers as review_readers
-import rds.doc.review_rubrics as review_rubrics
-import rds.doc.review_triage as review_triage
-import rds.doc.tex_parse as tex_parse
-import rds.kernel.fs as kfs
-import rds.kernel.state as kstate
-import rds.kernel.workspace as kws
+from rds.doc import (
+    audit_claims, audit_narrative, audit_plain, audit_prefix, audit_prose, bib as doc_bib,
+    bilingual as doc_bilingual, cleanroom, fig_audit, fig_render, gate as doc_gate,
+    layout as doc_layout, ledger as doc_ledger, paper_basis, pdf_visual, review_core,
+    review_modes, review_panel, review_prefix, review_readers, review_rubrics, review_triage, tex_parse,
+)
+from rds.kernel import fs as kfs, state as kstate, workspace as kws
 
 _DOC_MODULES = (
     tex_parse, audit_prefix, audit_plain, audit_prose, audit_narrative, audit_claims,
@@ -49,7 +30,6 @@ _DOC_MODULES = (
     review_prefix, review_readers, review_rubrics, review_triage,
 )
 
-
 def main_doc(argv: list[str] | None = None) -> int:
     """`rds doc <audit|plan|write|rewrite>` — Route-B Clean-Room Human Document Pipeline."""
     ap = argparse.ArgumentParser(prog="rds doc", description="Clean-room human document compiler & sequential readability gate.")
@@ -57,40 +37,24 @@ def main_doc(argv: list[str] | None = None) -> int:
 
     p_aud = sub.add_parser("audit", help="Audit `.md` / `.tex` file or directory")
     p_aud.add_argument("target", nargs="?", type=Path, default=Path("."))
-    p_aud.add_argument("--genre", choices=audit_prose.VALID_GENRES, default="auto")
     p_aud.add_argument("--include-state-docs", action="store_true")
-    p_aud.add_argument("--blind-cloze", action="store_true")
-    p_aud.add_argument("--model", default="")
-    p_aud.add_argument("--json", action="store_true")
-
     p_pln = sub.add_parser("plan", help="Compile or validate/toposort a TopologicalFactSheet JSON")
-    p_pln.add_argument("target", nargs="?", type=Path, default=None)
-    p_pln.add_argument("--genre", choices=audit_prose.VALID_GENRES, default="auto")
-    p_pln.add_argument("--title", default="")
-    p_pln.add_argument("--toposort", action="store_true")
-    p_pln.add_argument("--out", type=Path, default=None)
-    p_pln.add_argument("--json", action="store_true")
-
+    p_pln.add_argument("target", nargs="?", type=Path, default=None); p_pln.add_argument("--title", default="")
+    p_pln.add_argument("--toposort", action="store_true"); p_pln.add_argument("--out", type=Path, default=None)
     p_wrt = sub.add_parser("write", help="Clean-room document generation from TopologicalFactSheet")
-    p_wrt.add_argument("--facts", type=Path, required=True)
-    p_wrt.add_argument("--out", type=Path, default=None)
-    p_wrt.add_argument("--tier", choices=("auto", "worker", "frontier"), default="auto")
-    p_wrt.add_argument("--model", default="")
-    p_wrt.add_argument("--blind-cloze", action="store_true")
-    p_wrt.add_argument("--dry-run", action="store_true")
-    p_wrt.add_argument("--json", action="store_true")
-
+    p_wrt.add_argument("--facts", type=Path, required=True); p_wrt.add_argument("--out", type=Path, default=None)
     p_rew = sub.add_parser("rewrite", help="Two-pass clean-room rewrite with fact-parity lock")
-    p_rew.add_argument("target", type=Path)
-    p_rew.add_argument("--out", type=Path, default=None)
-    p_rew.add_argument("--in-place", action="store_true")
-    p_rew.add_argument("--genre", choices=audit_prose.VALID_GENRES, default="auto")
-    p_rew.add_argument("--tier", choices=("auto", "worker", "frontier"), default="auto")
-    p_rew.add_argument("--model", default="")
-    p_rew.add_argument("--blind-cloze", action="store_true")
-    p_rew.add_argument("--allow-delete", action="store_true")
-    p_rew.add_argument("--dry-run", action="store_true")
-    p_rew.add_argument("--json", action="store_true")
+    p_rew.add_argument("target", type=Path); p_rew.add_argument("--out", type=Path, default=None)
+    p_rew.add_argument("--in-place", action="store_true"); p_rew.add_argument("--allow-delete", action="store_true")
+    for p in (p_aud, p_pln, p_rew):
+        p.add_argument("--genre", choices=audit_prose.VALID_GENRES, default="auto")
+    for p in (p_wrt, p_rew):
+        p.add_argument("--tier", choices=("auto", "worker", "frontier"), default="auto")
+        p.add_argument("--dry-run", action="store_true")
+    for p in (p_aud, p_wrt, p_rew):
+        p.add_argument("--model", default=""); p.add_argument("--blind-cloze", action="store_true")
+    for p in (p_aud, p_pln, p_wrt, p_rew):
+        p.add_argument("--json", action="store_true")
 
     args = ap.parse_args(argv)
     if not args.subcmd:
@@ -124,21 +88,17 @@ def main_doc(argv: list[str] | None = None) -> int:
     print(json.dumps(res, ensure_ascii=False, indent=2, default=str) if args.json else (res.get("text") or str(res.get("errors"))))
     return 0 if res["ok"] else 1
 
-
 def main_paper(argv: list[str] | None = None) -> int:
     """`rds paper <curate|grant|question|stage|promote|elevate|decide|pack|status>`."""
     ap = argparse.ArgumentParser(prog="rds paper", description="Human-AI co-creation PaperBasis & candidate cockpit.")
     sub = ap.add_subparsers(dest="subcmd")
-    p_cur = sub.add_parser("curate")
-    p_cur.add_argument("target", nargs="?", type=Path, default=None)
+    p_cur = sub.add_parser("curate"); p_cur.add_argument("target", nargs="?", type=Path, default=None)
     for flg in ("--thesis", "--foil", "--example", "--main", "--appendix", "--reserve"):
         p_cur.add_argument(flg, default="")
     p_cur.add_argument("--json", action="store_true")
-    p_gr = sub.add_parser("grant")
-    p_gr.add_argument("target", nargs="?", type=Path, default=None)
+    p_gr = sub.add_parser("grant"); p_gr.add_argument("target", nargs="?", type=Path, default=None)
     p_gr.add_argument("--scope", required=True, choices=sorted(paper_basis.VALID_GRANT_SCOPES))
-    p_gr.add_argument("--decision", required=True)
-    p_gr.add_argument("--candidate", default="")
+    p_gr.add_argument("--decision", required=True); p_gr.add_argument("--candidate", default="")
     p_q = sub.add_parser("question")
     p_q.add_argument("text"); p_q.add_argument("--target", type=Path, default=None); p_q.add_argument("--resolve", default="")
     p_st = sub.add_parser("stage"); p_st.add_argument("target", nargs="?", type=Path, default=None); p_st.add_argument("--id", default="wave1")
@@ -203,7 +163,6 @@ def main_paper(argv: list[str] | None = None) -> int:
     print(json.dumps({"next_md": nxt, **chk}, ensure_ascii=False) if args.json else f"{nxt or f'Paper dir: {pdir}'}\nCoverage : PASS={chk['coverage']['PASS']} FAIL={chk['coverage']['FAIL']} UNKNOWN={chk['coverage']['UNKNOWN']}")
     return 0 if chk["ok"] else 1
 
-
 def main_plain(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rds plain", description="Four-view plain-language, prose honesty, archive readability & ACL ARR checker.")
     ap.add_argument("file", nargs="?", type=Path, default=None)
@@ -227,20 +186,17 @@ def main_plain(argv: list[str] | None = None) -> int:
     print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"PLAIN_CHECK [{res['mode']}] findings={res['finding_count']}")
     return 0
 
-
 def main_typeset(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rds typeset", description="Deterministic LaTeX/PDF layout audit.")
     ap.add_argument("target", nargs="?", type=Path, default=None)
     ap.add_argument("--tex", action="append", type=Path, default=None)
-    ap.add_argument("--log", type=Path, default=None); ap.add_argument("--pdf", type=Path, default=None)
+    for flg in ("--log", "--pdf", "--out-dir"): ap.add_argument(flg, type=Path, default=None)
     ap.add_argument("--venue", default="auto"); ap.add_argument("--page-limit", type=int, default=None)
     ap.add_argument("--overfull-pt", type=float, default=6.0)
     ap.add_argument("--render-annotated", "--render", dest="render_annotated", action="store_true")
-    ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--snapshot-prose", "--snapshot", dest="snapshot_prose", nargs="?", const="__AUTO__", default=None)
     ap.add_argument("--verify-prose", "--verify", dest="verify_prose", nargs="?", const="__AUTO__", default=None)
-    ap.add_argument("--allow-cjk", action="store_true"); ap.add_argument("--no-anonymity", action="store_true")
-    ap.add_argument("--json", action="store_true")
+    for flg in ("--allow-cjk", "--no-anonymity", "--json"): ap.add_argument(flg, action="store_true")
     args = ap.parse_args(argv)
     if args.overfull_pt < 0:
         print(f"rds typeset: --overfull-pt must be >= 0 (got {args.overfull_pt})", file=sys.stderr); return 2
@@ -264,7 +220,6 @@ def main_typeset(argv: list[str] | None = None) -> int:
     print(json.dumps(res, ensure_ascii=False, indent=2, default=str) if args.json else doc_layout.format_layout_summary(res))
     return 0 if res.get("ok", True) else 1
 
-
 def main_bib(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rds bib", description="Verify & normalize BibTeX entries.")
     ap.add_argument("source", type=Path); ap.add_argument("--manuscript", type=Path, default=None)
@@ -276,7 +231,6 @@ def main_bib(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     res = doc_bib.run_cli(args.source, manuscript=args.manuscript, cited_from=args.cited_from, cache=args.cache, offline=args.offline, output=args.output, format_dblp=args.format_dblp, out=args.out, no_verify=args.no_verify, expand_arxiv_authors=args.expand_arxiv_authors)
     return int(res[0] if isinstance(res, tuple) else (res or 0))
-
 
 def main_bilingual(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rds bilingual", description="Build bilingual / Chinese easy-read PDF.")
@@ -298,13 +252,11 @@ def main_bilingual(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
     return int(rc)
 
-
 def _same_or_hardlink(a: Path, b: Path) -> bool:
     try:
         return a.expanduser().resolve() == b.expanduser().resolve() or (os.path.lexists(str(a)) and os.path.lexists(str(b)) and os.path.samefile(a, b))
     except OSError:
         return False
-
 
 def _collect_protected_fig_paths(inputs: list[Path], explicit_src: Path | None = None, explicit_manifest: Path | None = None) -> list[Path]:
     prot = [p for p in (explicit_src, explicit_manifest) if p is not None]
@@ -315,7 +267,6 @@ def _collect_protected_fig_paths(inputs: list[Path], explicit_src: Path | None =
         if dm := fig_audit._discover_manifest(inp): prot.append(dm)
     return prot
 
-
 def _guard_fig_output(out_p: Path | None, protected: list[Path], *, allow_standalone_cs: bool = False) -> None:
     if out_p is None: return
     if os.path.lexists(str(out_p)) and kfs.is_reparse_or_link(out_p):
@@ -323,7 +274,6 @@ def _guard_fig_output(out_p: Path | None, protected: list[Path], *, allow_standa
     for p in protected:
         if _same_or_hardlink(out_p, p) and not (allow_standalone_cs and out_p.name.lower() == "contact_sheet.png" and p.name.lower() == "contact_sheet.png"):
             print(f"rds fig: refusing to overwrite protected input/sibling {out_p}", file=sys.stderr); raise SystemExit(2)
-
 
 def main_fig(argv: list[str] | None = None) -> int:
     rest = list(argv or [])
@@ -422,7 +372,6 @@ def main_fig(argv: list[str] | None = None) -> int:
     print(json.dumps(results if len(results) != 1 else results[0], ensure_ascii=False, indent=2, default=str))
     return 0 if all(isinstance(r, dict) and r.get("status", "PASS") != "FAIL" and r.get("ok", True) for r in results) else 1
 
-
 def main_causal(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rds review --mode causal", description="Physically causally-masked prefix audit.")
     ap.add_argument("target", nargs="?", type=Path, default=None); ap.add_argument("--out-dir", type=Path, default=None)
@@ -447,7 +396,6 @@ def main_causal(argv: list[str] | None = None) -> int:
     print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
     return 0 if (args.dry_run or res.get("ok")) else 1
 
-
 def main_review(argv: list[str] | None = None) -> int:
     rest = list(argv or [])
     if "--mode" in rest:
@@ -456,7 +404,6 @@ def main_review(argv: list[str] | None = None) -> int:
         if mv == "causal":
             return main_causal(rest[:idx] + rest[idx + 2 :])
     return review_panel.main(rest)
-
 
 def register_doc_domain(registrar: kstate.DomainRegistrar = kstate.DEFAULT_REGISTRAR) -> tuple[str, ...]:
     """Register surviving `rds.doc` CLI verbs, `audit_human_document` hook, and `doc` DomainStatus."""
@@ -471,7 +418,6 @@ def register_doc_domain(registrar: kstate.DomainRegistrar = kstate.DEFAULT_REGIS
     if hasattr(registrar, "register_hook"):
         registrar.register_hook("audit_human_document", audit_prose.audit_human_document)
     return tuple(sorted(handlers))
-
 
 def integrate_verify_doc(
     target: Path | None, root: Path, checks_run: list[str], check_statuses: dict[str, str], errors: list[str], warnings: list[str],

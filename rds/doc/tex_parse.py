@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import functools
 from importlib import resources as _imp_res
@@ -12,7 +11,6 @@ import re
 from typing import Any, Sequence
 
 _DATA_DIR = Path(__file__).resolve().parent / "data"
-
 
 @functools.lru_cache(maxsize=16)
 def load_doc_data(name: str) -> dict[str, Any]:
@@ -26,7 +24,6 @@ def load_doc_data(name: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"rds.doc data asset {fname} must be a JSON object")
     return data
-
 
 _TOKEN = re.compile(r"\\([A-Za-z@]+\*?|[\s\S])|\$\$?|[{}&]")
 TEX_COMMENT_RE = re.compile(r"(?<!\\)(?:\\\\)*(?P<cmt>%[^\n]*)")
@@ -59,12 +56,7 @@ _SPLIT_MASK_ENV_RE = re.compile(r"\\begin\{(verbatim\*?|Verbatim|lstlisting\*?|m
 _APP_MARK_RE = re.compile(r"(?<!\\)(?:\\appendix\b|\\begin\{appendices\}|\\section\*?(?:\[[^\]]*\])?\{Appendix\b)", re.I)
 _SEC_CMD_RE = re.compile(r"\\section\*?(?:\s*\[[^\]]*\])?")
 _SUBSEC_CMD_RE = re.compile(r"\\subsection\*?(?:\s*\[[^\]]*\])?")
-_ABSTRACT_RE = re.compile(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", re.S | re.I)
-_TABLE_BLOCK_RE = re.compile(r"\\begin\{(table\*?|sidewaystable\*?|longtable|tabular\*?|tabularx|tabulary)\}[\s\S]*?\\end\{\1\}")
-_LATEX_HINT_RE = re.compile(r"\\(?:documentclass|begin\{document\}|begin\{abstract\}|section\*?\{|usepackage|cite[a-z]*\{)")
 _ABBR_DOT_RE = re.compile(r"\b(?:et\s+al|e\.g|i\.e|vs|figs?|tabs?|eqs?|secs?|app|refs?|pp|cf|approx|prop|thm|lem|cor|alg|def)\.", re.I)
-_MD_FENCE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
-_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
 _SOURCE_TOKEN = re.compile(
     r"\\begin\{(?P<literal>verbatim\*?|Verbatim|lstlisting|minted)\}.*?\\end\{(?P=literal)\}|(?P<comment>%[^\r\n]*)|\\(?P<command>[A-Za-z@]+\*?|[\s\S])", re.S
 )
@@ -86,7 +78,6 @@ _LITERALS = {
 _NUM_VAL_RE = re.compile(r"^([+\-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)(%?)$")
 _TEXT_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])([+\-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)(%?)(?![0-9]|\.\d|[eE][+\-]?\d)")
 EXCLUDED_TEX_DIRS = frozenset({".gate_cache", ".gate_backup", "reviews", "review_out", "archive", ".git"})
-STANDARD_TEX_PATTERNS = ("*.tex", "sections*/*.tex", "latex/*.tex", "latex/sections*/*.tex")
 _ZH_INPUT_RE = re.compile(r"\\(?:input|include)\s*\{[^}]*(?:sections_zh/|_zh(?:\.tex)?\b)", re.I)
 _EN_INPUT_RE = re.compile(r"\\(?:input|include)\s*\{[^}]*(?:sections_en/|_en(?:\.tex)?\b)", re.I)
 _CTEX_CLASS_RE = re.compile(r"\\documentclass(?:\[[^\]]*\])?\{[^}]*ctex[^}]*\}", re.I)
@@ -101,16 +92,6 @@ _DECL_LINE_RE = re.compile(
 )
 _BODY_MARK_RE = re.compile(r"\\(?:begin\{abstract\}|(?:sub)*section\*?|chapter\*?|paragraph\*?)\b")
 
-
-@dataclass(frozen=True)
-class DocumentView:
-    raw: str; stripped: str; prose: str; stat: str; link: str
-    sections: tuple[dict[str, Any], ...]; abstract: str; main_body: str; appendix_cut: int
-    captions: tuple[tuple[int, int, str, bool], ...]; tables: tuple[str, ...]
-    labels: tuple[str, ...]; refs: tuple[str, ...]; cites: tuple[str, ...]
-    is_tex: bool; is_zh: bool; doc_scope: str
-
-
 def _mask_url_percents(text: str) -> tuple[str, bool]:
     spans = [(m.start(), m.end()) for m in _URL_CMD_RE.finditer(text)]
     if not spans:
@@ -122,26 +103,22 @@ def _mask_url_percents(text: str) -> tuple[str, bool]:
                 buf[i] = "\x00"
     return "".join(buf), True
 
-
 def strip_tex_comments(text: str) -> str:
     """Strip unescaped LaTeX `%` comments preserving `\\\\`, `\\%`, URL `%`, and line count."""
     masked, has_url = _mask_url_percents(text)
     out = TEX_COMMENT_RE.sub(lambda m: m.group(0)[: m.start("cmt") - m.start()], masked)
     return out.replace("\x00", "%") if has_url else out
 
-
 def mask_tex_comments(text: str, fill: str = " ") -> str:
     masked, has_url = _mask_url_percents(text)
     out = TEX_COMMENT_RE.sub(lambda m: m.group(0)[: m.start("cmt") - m.start()] + fill * len(m.group("cmt")), masked)
     return out.replace("\x00", "%") if has_url else out
-
 
 def strip_comment_and_verbatim_envs(text: str, *, include_comment: bool = True, include_verbatim: bool = True, preserve_newlines: bool = True) -> str:
     if not text or (not include_comment and not include_verbatim):
         return text
     rx = _COMMENT_AND_VERB_RE if (include_comment and include_verbatim) else (_COMMENT_ENV_ONLY_RE if include_comment else _VERB_ONLY_RE)
     return rx.sub(lambda m: ("\n" * m.group(0).count("\n")) if preserve_newlines else " ", text)
-
 
 def cite_keys(text: str) -> list[str]:
     clean = strip_tex_comments(text)
@@ -155,13 +132,10 @@ def cite_keys(text: str) -> list[str]:
     events.sort(key=lambda it: it[0])
     return [k for _, ks in events for k in ks]
 
-
-extract_cites = cite_keys
 extract_labels = lambda text: [m.group(1).strip() for m in _LABEL_RE.finditer(strip_tex_comments(text)) if m.group(1).strip()]
 extract_refs = lambda text: [k.strip() for m in _REF_RE.finditer(strip_tex_comments(text)) for k in m.group(1).split(",") if k.strip()]
 strip_cites = lambda text, repl="": _CITE_CMD_RE.sub(repl, _MULTICITE_CMD_RE.sub(repl, text))
 has_cite = lambda text: bool(cite_keys(text))
-
 
 def mask_inline_math(text: str, repl: str = " MATH ") -> str:
     """Mask inline and display math spans while preserving escaped `\\$` and preceding `\\\\`."""
@@ -170,7 +144,6 @@ def mask_inline_math(text: str, repl: str = " MATH ") -> str:
     out = _DISPLAY_BRACKET_MATH_RE.sub(sub, out)
     out = _INLINE_PAREN_MATH_RE.sub(sub, out)
     return _INLINE_DOLLAR_MATH_RE.sub(sub, out)
-
 
 def _group(text: str, pos: int, opener: str, *, skip_ws: bool = True, closer: str | None = None) -> tuple[str, int] | None:
     if skip_ws:
@@ -194,18 +167,15 @@ def _group(text: str, pos: int, opener: str, *, skip_ws: bool = True, closer: st
         i += 1
     return None
 
-
 def brace_span(text: str, pos: int) -> tuple[int, int, int] | None:
     while pos < len(text) and text[pos].isspace():
         pos += 1
     grp = _group(text, pos, "{", skip_ws=False)
     return None if grp is None else (pos + 1, grp[1] - 1, grp[1])
 
-
 def skip_balanced_group(text: str, pos: int, opener: str = "{", closer: str = "}", *, skip_ws: bool = True) -> int | None:
     grp = _group(text, pos, opener, skip_ws=skip_ws, closer=closer)
     return None if grp is None else grp[1]
-
 
 def extract_captions(tex: str) -> list[tuple[int, int, str, bool]]:
     return [
@@ -214,12 +184,10 @@ def extract_captions(tex: str) -> list[tuple[int, int, str, bool]]:
         for m in _CAPTION_START_RE.finditer(tex or "")
     ]
 
-
 def _skip_options(text: str, pos: int) -> int:
     while (arg := _group(text, pos, "[")) is not None:
         pos = arg[1]
     return pos
-
 
 def _skip_args(text: str, pos: int, count: int) -> int:
     for _ in range(count):
@@ -227,7 +195,6 @@ def _skip_args(text: str, pos: int, count: int) -> int:
             break
         pos = arg[1]
     return pos
-
 
 def _without_references(source: str) -> tuple[str, set[str]]:
     masked_src, has_url = _mask_url_percents(source)
@@ -258,15 +225,12 @@ def _without_references(source: str) -> tuple[str, set[str]]:
     chunks.append(text[start:])
     return "".join(chunks), labels
 
-
 _end_pattern = lambda delimiter: re.compile(r"(?<!\\)(?:\\\\)*(" + re.escape(delimiter) + ")")
-
 
 def _math(text: str, token: str, end: int) -> tuple[str, int, bool] | None:
     if token in ("$", "$$", r"\(", r"\[") and (stop := _end_pattern({r"\(": r"\)", r"\[": r"\]"}.get(token, token)).search(text, end)):
         return text[end : stop.start(1)], stop.end(), token in ("$$", r"\[")
     return None
-
 
 def _table(body: str, for_checks: bool) -> str:
     rows, cells, start, pos = [], [], 0, 0
@@ -286,7 +250,6 @@ def _table(body: str, for_checks: bool) -> str:
         rows.append([*cells, _render(body[start:], False)])
     lines = [" | ".join(" ".join(c.split()) for c in r) for r in rows]
     return "\n\n" + "\n".join([f"| {l} |" for l in lines] if for_checks else lines) + "\n\n"
-
 
 def _render(text: str, for_checks: bool) -> str:
     out, lists, pos = [], [], 0
@@ -343,12 +306,10 @@ def _render(text: str, for_checks: bool) -> str:
     out.append(text[pos:].replace("~", " "))
     return "".join(out)
 
-
 def latex_to_text(source: str, *, for_checks: bool = False) -> str:
     """Convert LaTeX source to readable text, optionally adding structural check markers."""
     text, _ = _without_references(source.replace("\r\n", "\n").replace("\r", "\n"))
     return _render(text, for_checks).strip()
-
 
 def extract_numeric_tokens(text: str) -> list[tuple[Decimal, bool]]:
     """Extract complete signed Decimal numeric tokens + percent flags from prose/LaTeX (SSOT)."""
@@ -360,7 +321,6 @@ def extract_numeric_tokens(text: str) -> list[tuple[Decimal, bool]]:
         except InvalidOperation:
             continue
     return out
-
 
 def match_numeric_token_in_text(token: str, text: str) -> bool:
     """Match a numeric token by exact Decimal value and sign (rejecting -2.5 vs 2.5 or 41.9 vs 41)."""
@@ -375,7 +335,6 @@ def match_numeric_token_in_text(token: str, text: str) -> bool:
     except InvalidOperation:
         return False
     return any(bool(m.group(2)) == cp and cd == target_dec for cd, cp in extract_numeric_tokens(text))
-
 
 def mask_macro_defs(
     tex: str, *, parameterized_only: bool = False, preserve_newlines: bool = True, stash: list[str] | None = None, tag: str = "\x00M"
@@ -410,10 +369,8 @@ def mask_macro_defs(
     out.append(tex[pos:])
     return "".join(out)
 
-
 def is_zh_tex(rel_path: Path) -> bool:
     return rel_path.name.lower().endswith("_zh.tex") or any(p.lower() == "sections_zh" for p in rel_path.parts)
-
 
 def classify_tex_role(rel_path: Path, raw_text: str) -> str:
     """Classify a .tex file as 'zh', 'en', or 'neutral' (shared macros/preamble/wrapper)."""
@@ -437,7 +394,6 @@ def classify_tex_role(rel_path: Path, raw_text: str) -> str:
         return "zh"
     return "neutral"
 
-
 def discover_tex_candidates(paper_dir: Path, patterns: Sequence[str]) -> list[tuple[Path, Path, str, str]]:
     seen, out = set(), []
     for pat in patterns:
@@ -453,19 +409,13 @@ def discover_tex_candidates(paper_dir: Path, patterns: Sequence[str]) -> list[tu
             out.append((rel, p, raw, classify_tex_role(rel, raw)))
     return out
 
-
 def _is_doc_root(raw: str) -> bool:
     t = strip_tex_comments(raw)
     return "\\begin{document}" in t and not ("\\begin{tikzpicture}" in t and "\\section" not in t and "\\begin{abstract}" not in t)
 
-
 def rank_tex(rel: Path | str) -> tuple[int, int, str]:
     p, st = Path(rel), Path(rel).stem.lower()
     return (len(p.parts) - 1, 0 if st in ("main", "paper", "manuscript") else (1 if st.startswith(("main", "paper", "manuscript")) else 2), p.as_posix().lower())
-
-
-_root_rank = rank_tex
-
 
 def read_paper_gate_cfg(paper_dir: Path, config_path: Path | None = None) -> dict[str, Any]:
     p = config_path or (paper_dir / "paper_gate.json")
@@ -474,7 +424,6 @@ def read_paper_gate_cfg(paper_dir: Path, config_path: Path | None = None) -> dic
     except (OSError, ValueError):
         return {}
     return loaded if isinstance(loaded, dict) else {}
-
 
 def _resolve_cfg_file(paper_dir: Path, cfg: dict[str, Any] | None, keys: tuple[str, ...], suffix: str) -> tuple[bool, Path | None]:
     conf = read_paper_gate_cfg(paper_dir) if cfg is None else cfg
@@ -491,14 +440,11 @@ def _resolve_cfg_file(paper_dir: Path, cfg: dict[str, Any] | None, keys: tuple[s
         return True, None
     return True, (cand if ok else None)
 
-
 def resolve_cfg_main_tex(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> Path | None:
     return _resolve_cfg_file(paper_dir, cfg, ("main_tex", "main"), ".tex")[1]
 
-
 def resolve_cfg_pdf(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> tuple[bool, Path | None]:
     return _resolve_cfg_file(paper_dir, cfg, ("pdf",), ".pdf")
-
 
 def resolve_main_tex(
     paper_dir: Path, *, cfg: dict[str, Any] | None = None, include_latex_subdir: bool = True, require_doc_root: bool = False
@@ -514,7 +460,6 @@ def resolve_main_tex(
     pool = [p for p in base_pool if not p.stem.lower().endswith(("_zh", "-zh"))] or base_pool
     return min(pool, key=lambda p: rank_tex(p.name)).resolve()
 
-
 def default_main_tex(paper_dir: Path) -> str:
     texs = [(p.name, raw := p.read_text(encoding="utf-8-sig", errors="replace"), classify_tex_role(Path(p.name), raw)) for p in sorted(paper_dir.glob("*.tex")) if p.is_file()]
     docs = [(n, role) for n, raw, role in texs if _is_doc_root(raw)]
@@ -525,7 +470,6 @@ def default_main_tex(paper_dir: Path) -> str:
         or [n for n, _, _ in texs]
     )
     return min(pool, key=rank_tex) if pool else "main.tex"
-
 
 def _resolve_child_tex(
     ref: str, bases: Sequence[Path], allowed_roots: Sequence[Path],
@@ -543,7 +487,6 @@ def _resolve_child_tex(
             if rc.is_file() and rc.suffix.lower() == ".tex" and any(rc.is_relative_to(r) and not (exclude_dirs & set(rc.relative_to(r).parts[:-1])) for r in allowed_roots):
                 return rc
     return None
-
 
 def select_active_tex_files(
     paper_dir: Path, *, patterns: Sequence[str] | None = None, main_tex: str = ""
@@ -595,7 +538,6 @@ def select_active_tex_files(
     _dfs(m_item)
     return (order if len(order) >= 2 else picked) if has_doc else (picked + [it for it in order if it[0] not in {x[0] for x in picked}])
 
-
 def _expand_walk(
     text: str, cur_dir: Path | None, roots: list[Path], allowed: list[Path], visited: set[Path],
     loaded: set[Path] | None, *, strip_comments: bool, mask_macros: bool, strip_comment_envs: bool,
@@ -637,7 +579,6 @@ def _expand_walk(
     out = re.sub(r"\x00M(\d+)\x00", lambda mm: st_m[int(mm.group(1))], out) if st_m else out
     return re.sub(r"\x00V(\d+)\x00", lambda mv: st_v[int(mv.group(1))], out) if st_v else out
 
-
 def expand_tex_inputs(
     text_or_path: str | Path, *, base_dirs: Sequence[Path] | None = None, root_dir: Path | None = None,
     seen: set[Path] | None = None, loaded: set[Path] | None = None, strip_comments: bool = True,
@@ -669,7 +610,6 @@ def expand_tex_inputs(
         roots = [d.resolve() for d in (base_dirs or ([root_dir] if root_dir else []))]
         out = _expand_walk(text_or_path, roots[0] if roots else None, roots, [root_dir.resolve()] if root_dir is not None else roots, visited, loaded, **kw)
     return (re.sub(r"\n{3,}", "\n\n", out).strip() + "\n") if collapse_blank_lines else out
-
 
 def collect_tex_input_files(
     tex_files: Sequence[Path], *, root: Path | None = None, main_dir: Path | None = None,
@@ -710,7 +650,6 @@ def collect_tex_input_files(
         _visit(rp, root_res if root_res is not None else rp.parent, main_dir.resolve() if main_dir is not None else rp.parent)
     return ordered
 
-
 def _chunk_section(title: str, is_app: bool, seg: str, max_chunk_chars: int) -> list[dict[str, Any]]:
     sec_lim = max_chunk_chars - 2 * len(title) - 40
     if sec_lim < 64:
@@ -738,7 +677,6 @@ def _chunk_section(title: str, is_app: bool, seg: str, max_chunk_chars: int) -> 
             parts.append(cur)
         out.extend({"index": 0, "title": f"{pt} (part {k}/{len(parts)})", "is_appendix": is_app, "char_count": len(sp), "text": sp} for k, sp in enumerate(parts, 1))
     return out
-
 
 def split_tex_sections(text: str, *, max_chunk_chars: int = 40_000) -> list[dict[str, Any]]:
     """Split expanded .tex or .md into zero-truncation section/appendix chunks."""
@@ -778,7 +716,6 @@ def split_tex_sections(text: str, *, max_chunk_chars: int = 40_000) -> list[dict
     for idx, chunk in enumerate(out, 1):
         chunk["index"] = idx
     return out
-
 
 def build_cross_section_manifest(text: str, *, max_chars: int = 4_000) -> str:
     """Build a compact <=4k-char 0-token Cross-Section Symbol & Exhibit Manifest for isolated section close-reads."""
@@ -838,7 +775,6 @@ def build_cross_section_manifest(text: str, *, max_chars: int = 4_000) -> str:
     b_at = _pack("APPENDIX TABLES (label [headers] :: caption):", app_tabs, max(200, rem - len(b_mt) - 1), app_lbls)
     return "\n".join(b for b in (b_sec, b_eq, b_mt, b_at, b_fig) if b)[:max_chars]
 
-
 def split_sentences(text: str, *, base_line: int = 1) -> list[tuple[int, str]]:
     """Split prose into `(1-based line, sentence)` pairs while protecting decimals and abbreviations."""
     if not text:
@@ -852,45 +788,3 @@ def split_sentences(text: str, *, base_line: int = 1) -> list[tuple[int, str]]:
     if tail := safe[pos:].replace("\x01", ".").strip():
         out.append((base_line + text[:pos].count("\n"), tail))
     return out
-
-
-def parse_document(text: str, *, is_tex: bool | None = None, name: str = "") -> DocumentView:
-    """Compile a LaTeX or Markdown document into a single-pass `DocumentView`."""
-    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    tex_flag = (name.lower().endswith(".tex") or bool(_LATEX_HINT_RE.search(raw))) if is_tex is None else bool(is_tex)
-    if tex_flag:
-        stripped = strip_tex_comments(strip_comment_and_verbatim_envs(raw))
-        app_cut = m.start() if (m := _APP_MARK_RE.search(stripped)) else len(stripped)
-        main_body = stripped[:app_cut]
-        abstract = am.group(1).strip() if (am := _ABSTRACT_RE.search(main_body)) else ""
-        prose, stat = latex_to_text(mask_inline_math(main_body, " MATH ")), latex_to_text(main_body)
-        caps, tabs = tuple(extract_captions(stripped)), tuple(m.group(0) for m in _TABLE_BLOCK_RE.finditer(stripped))
-        lbls, refs, cites = tuple(extract_labels(stripped)), tuple(extract_refs(stripped)), tuple(cite_keys(stripped))
-        is_zh, scope = classify_tex_role(Path(name or "main.tex"), raw) == "zh", ("full_paper" if "\\begin{document}" in stripped else "tex_fragment")
-    else:
-        stripped = _MD_FENCE_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw)
-        app_cut = m.start() if (m := re.search(r"(?m)^#{1,3}[ \t]*(?:Appendix\b|附录)", stripped, re.I)) else len(stripped)
-        main_body, abstract = stripped[:app_cut], ""
-        prose, stat = _MD_LINK_RE.sub(r"\1", mask_inline_math(main_body, " MATH ")), _MD_LINK_RE.sub(r"\1", main_body)
-        caps, tabs, lbls, refs, cites = (), (), (), (), tuple(cite_keys(raw))
-        is_zh, scope = len(re.findall(r"[\u4e00-\u9fff]", prose)) > len(re.findall(r"\b[A-Za-z]{3,}\b", prose)), "markdown"
-    return DocumentView(
-        raw=raw, stripped=stripped, prose=prose, stat=stat, link=stripped, sections=tuple(split_tex_sections(stripped)),
-        abstract=abstract, main_body=main_body, appendix_cut=app_cut, captions=caps, tables=tabs,
-        labels=lbls, refs=refs, cites=cites, is_tex=tex_flag, is_zh=is_zh, doc_scope=scope,
-    )
-
-
-def measure_manuscript_abstract(paper_dir: Path) -> dict[str, Any]:
-    """Measure active manuscript abstract gauge (words, sentences, max sentence words, arXiv chars, band)."""
-    pdir = Path(paper_dir).expanduser().resolve()
-    main_p = resolve_main_tex(pdir) if pdir.is_dir() else (pdir if pdir.is_file() else None)
-    if main_p is None or not main_p.is_file() or not (abs_m := _ABSTRACT_RE.search(expand_tex_inputs(main_p, root_dir=main_p.parent))):
-        return {"present": False, "words": 0, "sentences": 0, "max_sent_words": 0, "arxiv_chars": 0, "band": "missing", "gauge": "absent"}
-    plain = " ".join(latex_to_text(abs_m.group(1)).split())
-    words = len(re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", plain))
-    sents = [s for _, s in split_sentences(plain)]
-    max_sw = max((len(re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", s)) for s in sents), default=0)
-    cal = load_doc_data("reader_profiles")["causal_caliper"]
-    band = "overlong" if (words > cal["abstract_words_fail"] or len(plain) > cal["abstract_arxiv_chars_cap"]) else ("warn" if (words > cal["abstract_words_warn"] or max_sw > cal["abstract_max_sent_words"]) else "ok")
-    return {"present": True, "words": words, "sentences": len(sents), "max_sent_words": max_sw, "arxiv_chars": len(plain), "band": band, "gauge": f"{words}w/{len(sents)}s (max {max_sw}w, {len(plain)}c) [{band}]"}

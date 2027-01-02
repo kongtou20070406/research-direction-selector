@@ -126,8 +126,13 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
         "--idle-timeout": "idle_timeout",
         "--max-context-file-chars": "max_context_file_chars",
         "--max-context-chars": "max_context_chars",
+        "--measured-ms": "measured_ms", "--floor-ms": "floor_ms",
+        "--floor-spec": "floor_spec", "--failure-log": "failure_log", "--diff-file": "diff_file",
     }
-    bool_flags = {"--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context", "--enforce-tier-guardrails", "--fast", "--no-fast"}
+    bool_flags = {
+        "--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context",
+        "--enforce-tier-guardrails", "--fast", "--no-fast", "--adversary", "--dry-run",
+    }
     retired_flags = {"--thread", "--async", "--purpose", "--handoff", "--max-turns"}
     list_flags = {"--write", "--protect", "--context"}
     all_flags = set(val_flags) | bool_flags | retired_flags | list_flags | {"--"}
@@ -181,10 +186,39 @@ def cmd_ask(cli: Any, rest: list[str]) -> int:
     if pure_mode and writes:
         print("rds ask: --pure cannot be combined with --write", file=sys.stderr)
         return 2
-    prompt_text = " ".join(prompt_parts).strip()
-    if not prompt_text:
-        print("rds ask: missing prompt text", file=sys.stderr)
-        return 2
+    if "--adversary" in bflags:
+        if writes:
+            print("rds ask: --adversary is strictly read-only and cannot be combined with --write", file=sys.stderr)
+            return 2
+        if contexts:
+            print("rds ask: --adversary is zero-history and cannot be combined with --context", file=sys.stderr)
+            return 2
+        repo_root = Path(_ws.discover_workspace(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
+        disc = cli._load_domain("rds.solve.discipline")
+        try:
+            diff_txt = disc.collect_repo_diff(repo_root, diff_file=(Path(opts["diff_file"]) if "diff_file" in opts else None))
+            if ("measured_ms" in opts) != ("floor_ms" in opts):
+                raise ValueError("ADVERSARY_REQUIRES_BOTH_MEASURED_AND_FLOOR_MS")
+            ratio = (
+                disc._req_finite(float(opts["measured_ms"]), "measured_ms", positive=True)
+                / disc._req_finite(float(opts["floor_ms"]), "floor_ms", positive=True)
+                if "measured_ms" in opts
+                else None
+            )
+            flog = Path(opts["failure_log"]).expanduser().read_text(encoding="utf-8-sig", errors="replace") if "failure_log" in opts else ""
+            pkt = disc.build_adversary_packet(diff_text=diff_txt, measured_ratio=ratio, floor_spec=opts.get("floor_spec", ""), failure_log=flog)
+        except (ValueError, OSError) as exc:
+            print(f"rds ask --adversary: {exc}", file=sys.stderr)
+            return 2
+        if "--dry-run" in bflags:
+            print(json.dumps(pkt, ensure_ascii=False, indent=2) if "--json" in bflags else pkt["prompt"])
+            return 0
+        prompt_text, pure_mode = pkt["prompt"], True
+    else:
+        prompt_text = " ".join(prompt_parts).strip()
+        if not prompt_text:
+            print("rds ask: missing prompt text", file=sys.stderr)
+            return 2
 
     repo_root = Path(_ws.discover_workspace(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
     disp = cli._load_domain("rds.compute.dispatch")

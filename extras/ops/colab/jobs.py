@@ -2,15 +2,9 @@
 
 from __future__ import annotations
 
+import json, os, shlex, signal, subprocess, sys, time
 from collections import Counter
-import json
-import os
 from pathlib import Path
-import shlex
-import signal
-import subprocess
-import sys
-import time
 
 sys.dont_write_bytecode = True
 
@@ -20,15 +14,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from rds.compute import hardware as _hw  # noqa: E402
-from rds.kernel import fs as _kfs  # noqa: E402
-from rds.kernel import profile as rds_profile  # noqa: E402
-from . import plan as _plan  # noqa: E402
-from . import state as _state  # noqa: E402
-
-_WIN_KW = _hw.WIN_NO_WINDOW
-RETIRING_LEASE = _state.RETIRING_LEASE
-CANCEL_REQUESTED = _state.CANCEL_REQUESTED
-HUB_ERRORS = _state.HUB_ERRORS
+from rds.kernel import fs as _kfs, profile as rds_profile  # noqa: E402
+from . import plan as _plan, state as _state  # noqa: E402
+_WIN_KW, RETIRING_LEASE, CANCEL_REQUESTED, HUB_ERRORS = _hw.WIN_NO_WINDOW, _state.RETIRING_LEASE, _state.CANCEL_REQUESTED, _state.HUB_ERRORS
 
 _LOCAL_GUARD_BOOTSTRAP = (
     "import os, runpy, sys; from pathlib import Path; "
@@ -50,35 +38,27 @@ _LOCAL_GUARD_BOOTSTRAP = (
     "runpy.run_path(script, run_name='__main__')"
 )
 
-
 # Dynamic thin forwarders preserving bare-name AST guard obligations and _state monkeypatch seams.
 def _stop_session(session):
     return _state._stop_session(session)
 
-
 def guard_session_stop_or_retire(*, other_running, force=False, ops=_state._PyBoolOps):
     return _state.guard_session_stop_or_retire(other_running=other_running, force=force, ops=ops)
-
 
 def decide_run_job_session_action(**kwargs):
     return _state.decide_run_job_session_action(**kwargs)
 
-
 def decide_cancel_session_action(**kwargs):
     return _state.decide_cancel_session_action(**kwargs)
-
 
 def guard_watcher_cas(**kwargs):
     return _state.guard_watcher_cas(**kwargs)
 
-
 def is_unacked_detach_rc(rc, *, ops=_state._PyBoolOps):
     return _state.is_unacked_detach_rc(rc, ops=ops)
 
-
 def _kill_remote_job_pg(session, remote_dir):
     return _state._kill_remote_job_pg(session, remote_dir)
-
 
 def _check_repeat_crash_breaker(hub_dir: Path, repo: Path, script: str, script_args: str, script_sha256: str):
     if not script_sha256 or not (hub_dir / "hub.db").is_file():
@@ -93,7 +73,6 @@ def _check_repeat_crash_breaker(hub_dir: Path, repo: Path, script: str, script_a
         return False, "", 0
     sigs = [_plan._root_error_signature(r["last_note"]) for r in rows]
     return (True, sigs[0], len(rows)) if (sigs[0] and sigs[0] == sigs[1]) else (False, "", 0)
-
 
 def _reap_vanished_hub_sessions(db, pool, *, now_ts=None, skip_sessions=None):
     """Deregister vanished hub_* / hub-owned zombie sessions still occupying colab-pool slots."""
@@ -155,7 +134,6 @@ def _reap_vanished_hub_sessions(db, pool, *, now_ts=None, skip_sessions=None):
                 skip.add(name)
     return reaped
 
-
 def _record_copack_overlap(db, session, new_job_id):
     if not session:
         return
@@ -176,7 +154,6 @@ def _record_copack_overlap(db, session, new_job_id):
             db.execute("UPDATE jobs SET copacked_siblings=? WHERE id=?", (json.dumps(sorted(their_sibs)), sid))
     db.execute("UPDATE jobs SET copacked_siblings=? WHERE id=?", (json.dumps(sorted(own_sibs)), new_job_id))
 
-
 def _dependency_state(db, job):
     deps = _plan.parse_depends_on(job["depends_on"] if "depends_on" in job.keys() else "")
     if not deps:
@@ -191,7 +168,6 @@ def _dependency_state(db, job):
         if mode == "ok" and st != "done":
             return "blocked", f"dependency {dep_id} {st}"
     return "ready", ""
-
 
 def _summary(db, pool, vault, *, running=None, total=0, render_dashboard=True):
     from . import cli as _cli  # noqa: PLC0415
@@ -218,7 +194,6 @@ def _summary(db, pool, vault, *, running=None, total=0, render_dashboard=True):
     if vault:
         _cli.render_board(vault, state, running, render_dashboard=render_dashboard)
     return state
-
 
 def _write_job_provenance(db, job_id: str) -> None:
     row = db.execute(
@@ -261,7 +236,6 @@ def _write_job_provenance(db, job_id: str) -> None:
         pass
     _maybe_ingest_colab_run_artifact(Path(row["repo_root"]), out_dir, job_id=row["id"])
 
-
 def _maybe_ingest_colab_run_artifact(repo_root: Path, out_dir: Path, *, job_id: str) -> bool:
     """Silently ingest finished Colab run_meta.json / RESULTS.json when `.rds/graph/nodes.jsonl` exists."""
     graph_dir = repo_root / ".rds" / "graph"
@@ -289,7 +263,6 @@ def _maybe_ingest_colab_run_artifact(repo_root: Path, out_dir: Path, *, job_id: 
     except Exception:
         return False
 
-
 def _split_script_args(raw: str) -> list[str]:
     """Windows-safe script_args tokenizer preserving backslashes without stripping paths."""
     if not raw or not raw.strip():
@@ -314,7 +287,6 @@ def _split_script_args(raw: str) -> list[str]:
     if quote:
         raise ValueError("unclosed quote in script_args")
     return [*toks, "".join(cur)] if has_tok else toks
-
 
 def _build_colab_runner_args(
     job, *, reattach: bool, leased: bool, remote_dir: str, handoff_dir: str,
@@ -367,7 +339,6 @@ def _build_colab_runner_args(
         if val:
             args.extend([flag, val])
     return args
-
 
 def _exec_local_process(job, log: Path, *, parent_dep=None) -> tuple[int, str]:
     repo_root, out_dir = Path(job["repo_root"]), Path(job["out_dir"])
@@ -441,12 +412,10 @@ def _exec_local_process(job, log: Path, *, parent_dep=None) -> tuple[int, str]:
             return 1, note
     return rc, _plan._extract_error_from_log(log, rc, prefix="local")
 
-
 def _notify_job_completion(job_dict, final_status, rc, note):
     from . import cli as _cli  # noqa: PLC0415
 
     return _cli._notify_completion(job_dict, final_status, rc, note)
-
 
 def _run_job(hub_dir, vault, job_id, *, reattach=False):
     my_pid = os.getpid()
@@ -575,7 +544,6 @@ def _run_job(hub_dir, vault, job_id, *, reattach=False):
     if not launch_err:
         note = _plan._extract_error_from_log(log, rc, prefix="runner")
     return _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, leased=leased)
-
 
 def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
     job_id = job["id"]
@@ -711,7 +679,6 @@ def _finalize_remote_watcher(hub_dir, vault, job, my_pid, rc, note, *, leased):
         print(f"Colab backfill failed: {exc}", file=sys.stderr)
     return rc
 
-
 def _run_local_job(hub_dir, vault, job, *, parent_dep=None):
     rc, note = _exec_local_process(job, hub_dir / "logs" / f"{job['id']}.log", parent_dep=parent_dep)
     with _state._db(hub_dir) as db:
@@ -729,13 +696,11 @@ def _run_local_job(hub_dir, vault, job, *, parent_dep=None):
         print(f"Local hub backfill failed: {exc}", file=sys.stderr)
     return rc
 
-
 def _status(hub_dir, vault, *, refresh=False, render_dashboard=True):
     """Strictly read-only status query: never calls _reconcile() or mutates DB rows."""
     with _state._db(hub_dir) as db:
         pool = _state.fetch_pool_state(hub_dir, force_live_usage=True) if refresh else _state.fetch_pool_state(hub_dir)
         return _summary(db, pool, vault, render_dashboard=render_dashboard)
-
 
 def _attach(args, hub_dir, vault):
     from . import cli as _cli  # noqa: PLC0415
@@ -743,7 +708,6 @@ def _attach(args, hub_dir, vault):
     return _cli._attach_impl(
         args, hub_dir, vault, valid_gpus=(_state.GPUS - {"LOCAL"}), spawn_fn=_state._spawn, now_fn=_state._now
     )
-
 
 def _daemon_alive(pid_file):
     try:
@@ -753,7 +717,6 @@ def _daemon_alive(pid_file):
     except ValueError as exc:
         print(f"Invalid daemon PID file: {exc}", file=sys.stderr)
         return False
-
 
 def _daemon(hub_dir, vault, tick_sec, idle_exit):
     from . import cli as _cli  # noqa: PLC0415
@@ -792,7 +755,6 @@ def _daemon(hub_dir, vault, tick_sec, idle_exit):
     if reload_needed:
         _state._spawn(hub_dir, vault, "daemon", "--tick-sec", str(tick_sec), "--idle-exit", str(idle_exit))
     return 0
-
 
 def _cancel(hub_dir, vault, job_id):
     kill_remote: tuple[str, str] | None = None
@@ -953,7 +915,6 @@ def _cancel(hub_dir, vault, job_id):
     if vault:
         _status(hub_dir, vault)
     return 0
-
 
 def _release(hub_dir, vault, session, *, force):
     with _state._db(hub_dir) as db, _state._lock(hub_dir / "dispatch.lock") as acquired:

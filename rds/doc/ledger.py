@@ -6,25 +6,18 @@ without circular imports. Uses `rds.kernel.fs`, `rds.kernel.workspace`, and `rds
 
 from __future__ import annotations
 
-import copy
+import copy, json, re
 from datetime import datetime, timezone
-import json
 from pathlib import Path
-import re
-import sys
 from typing import Any, Sequence
-
 from rds.doc import tex_parse
-from rds.kernel import fs as _fs
-from rds.kernel import workspace as _ws
+from rds.kernel import fs as _fs, workspace as _ws
 
 SCHEMA_VERSION = "rds-issue-ledger/v1"
 ISSUE_STATUSES = frozenset({"open", "fixed_unverified", "verified_closed", "regressed", "wontfix"})
 ISSUE_KINDS = frozenset({"setup", "bridge", "register", "framing", "coherence", "proportion", "patch_scar", "exhibit", "tone", "fact", "other"})
 ISSUE_SOURCES = frozenset({"human", "reader", "review", "advisor", "deterministic"})
 LOCK_TARGETS = frozenset({"title", "figure", "framing", "scope", "terminology", "other"})
-LEDGER_VERDICTS = frozenset({"still_open", "fixed", "regressed", "holds"})
-LOCK_VERDICTS = frozenset({"holds", "violated"})
 _ACTIVE_AUDIT_STATUSES = frozenset({"open", "fixed_unverified", "verified_closed", "regressed"})
 _CLOSED_STATUSES = frozenset({"verified_closed", "fixed_unverified"})
 _MAX_LEDGER_BYTES = 1024 * 1024
@@ -49,18 +42,11 @@ FORMATIVE_REVIEW_CLAUSE = (
     "(supported|qualifier_drifted|partial_evidence|unsupported), note}`.\n"
 )
 
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _norm_ws(text: str) -> str:
-    return " ".join((text or "").split())
-
+def _utc_now() -> str: return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _norm_ws(text: str) -> str: return " ".join((text or "").split())
 
 def _slug_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", (text or "").strip().lower()).strip("_")[:64]
-
 
 def _check_no_symlink(path: Path) -> None:
     if _fs.is_reparse_or_link(path):
@@ -68,11 +54,9 @@ def _check_no_symlink(path: Path) -> None:
     if path.parent.exists() and _fs.is_reparse_or_link(path.parent):
         raise ValueError(f"Refusing symlink ledger directory: {path.parent}")
 
-
 def _empty_ledger() -> dict[str, Any]:
     now = _utc_now()
     return {"schema": SCHEMA_VERSION, "created_at": now, "updated_at": now, "locks": [], "issues": [], "claims": [], "voice_anchors": []}
-
 
 def _validate_patterns(patterns: Sequence[str]) -> list[str]:
     clean: list[str] = []
@@ -88,27 +72,21 @@ def _validate_patterns(patterns: Sequence[str]) -> list[str]:
             clean.append(pat)
     return clean
 
-
 def _next_id(items: list[dict[str, Any]], prefix: str) -> str:
     pat = re.compile(rf"^{re.escape(prefix)}-(\d+)$")
     hi = max((int(m.group(1)) for it in items if (m := pat.match(str(it.get("id") or "").strip()))), default=0)
     return f"{prefix}-{hi + 1:03d}"
 
-
 def _norm_grounding(raw: Any, default: str = "G2") -> str:
     s = str(raw or "").strip().upper()
     return s if s in GROUNDING_RANK else default
 
-
 def _norm_qualifiers(raw: Any) -> dict[str, str]:
     d = raw if isinstance(raw, dict) else {}
     return {
-        "scope": str(d.get("scope") or "").strip(),
-        "quantity": str(d.get("quantity") or "").strip(),
-        "comparison_baseline": str(d.get("comparison_baseline") or d.get("baseline") or "").strip(),
-        "condition": str(d.get("condition") or "").strip(),
+        "scope": str(d.get("scope") or "").strip(), "quantity": str(d.get("quantity") or "").strip(),
+        "comparison_baseline": str(d.get("comparison_baseline") or d.get("baseline") or "").strip(), "condition": str(d.get("condition") or "").strip(),
     }
-
 
 def resolve_ledger_path(target: Path | None = None, *, for_write: bool = False) -> Path:
     if target is not None:
@@ -125,7 +103,6 @@ def resolve_ledger_path(target: Path | None = None, *, for_write: bool = False) 
     if proj_p.exists() or proj_p.is_symlink():
         return proj_p
     return local_p
-
 
 def load_ledger(target: Path | None = None) -> tuple[dict[str, Any], Path, bool]:
     """Load issue ledger fail-closed: empty scaffold if absent, ValueError if corrupt or symlink."""
@@ -146,7 +123,6 @@ def load_ledger(target: Path | None = None) -> tuple[dict[str, Any], Path, bool]
     obj.setdefault("voice_anchors", [])
     return obj, lpath, True
 
-
 def save_ledger_atomic(path: Path, ledger: dict[str, Any]) -> Path:
     _check_no_symlink(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +131,6 @@ def save_ledger_atomic(path: Path, ledger: dict[str, Any]) -> Path:
     ledger["updated_at"] = _utc_now()
     _fs.atomic_write_json(path, ledger)
     return path
-
 
 def _upsert_family_issue(
     ledger: dict[str, Any], *, family_key: str, kind: str, scope: str, summary: str,
@@ -194,7 +169,6 @@ def _upsert_family_issue(
     ledger["issues"].append(item)
     return item, True, False
 
-
 def _apply_claim_amendment(hit: dict[str, Any], updates: dict[str, Any], reason: str, now: str) -> None:
     diff: dict[str, dict[str, str]] = {}
     new_prop = updates.get("proposition") or updates.get("prop")
@@ -229,7 +203,6 @@ def _apply_claim_amendment(hit: dict[str, Any], updates: dict[str, Any], reason:
     hit["updated_at"] = now
     hit.setdefault("amendments", []).append({"at": now, "reason": reason[:200], "diff": diff})
 
-
 def _apply_issue_mark(hit: dict[str, Any], status: str, *, note: str, source: str, now: str, manuscript_sha: str = "") -> None:
     prev = str(hit.get("status") or "open")
     hit["status"], hit["updated_at"] = status, now
@@ -238,7 +211,6 @@ def _apply_issue_mark(hit: dict[str, Any], status: str, *, note: str, source: st
     if status == "regressed" and prev != "regressed":
         hit["recurrence_count"] = int(hit.get("recurrence_count") or 0) + 1
     hit.setdefault("history", []).append({"at": now, "from": prev, "status": status, "source": source, "note": str(note or "").strip()[:180]})
-
 
 def add_issue(
     target: Path | None, *, summary: str, kind: str = "other", scope: str = "global",
@@ -256,7 +228,6 @@ def add_issue(
     )
     save_ledger_atomic(lpath, ledger)
     return {"ok": True, "created": created, "path": str(lpath), "issue": item}
-
 
 def add_lock(
     target: Path | None, *, target_kind: str = "other", rule: str, exact: str = "",
@@ -278,7 +249,6 @@ def add_lock(
     save_ledger_atomic(lpath, ledger)
     return {"ok": True, "created": True, "path": str(lpath), "lock": lock}
 
-
 def mark_issue(target: Path | None, issue_id: str, status: str, *, note: str = "", source: str = "human", manuscript_sha: str = "") -> dict[str, Any]:
     eff_st = str(status or "").strip().lower()
     if eff_st not in ISSUE_STATUSES:
@@ -292,21 +262,6 @@ def mark_issue(target: Path | None, issue_id: str, status: str, *, note: str = "
     _apply_issue_mark(hit, eff_st, note=note, source=source, now=_utc_now(), manuscript_sha=manuscript_sha)
     save_ledger_atomic(lpath, ledger)
     return {"ok": True, "path": str(lpath), "issue": hit}
-
-
-def unlock_lock(target: Path | None, lock_id: str, *, reason: str = "") -> dict[str, Any]:
-    ledger, lpath, existed = load_ledger(target)
-    if not existed:
-        raise ValueError(f"No issue ledger found at {lpath}")
-    hit = next((lk for lk in ledger["locks"] if str(lk.get("id") or "").upper() == str(lock_id or "").strip().upper()), None)
-    if hit is None:
-        raise ValueError(f"Unknown lock ID {lock_id!r} in {lpath}")
-    now = _utc_now()
-    hit["active"], hit["updated_at"] = False, now
-    hit.setdefault("history", []).append({"at": now, "event": "unlocked", "note": str(reason or "").strip()[:180]})
-    save_ledger_atomic(lpath, ledger)
-    return {"ok": True, "path": str(lpath), "lock": hit}
-
 
 def add_claim(
     target: Path | None, *, proposition: str, scope: str = "", quantity: str = "",
@@ -331,7 +286,6 @@ def add_claim(
     save_ledger_atomic(lpath, ledger)
     return {"ok": True, "created": True, "path": str(lpath), "claim": item}
 
-
 def amend_claim(target: Path | None, claim_id: str, *, reason: str, **updates: Any) -> dict[str, Any]:
     why = str(reason or "").strip()
     if not why:
@@ -345,7 +299,6 @@ def amend_claim(target: Path | None, claim_id: str, *, reason: str, **updates: A
     _apply_claim_amendment(hit, updates, why, _utc_now())
     save_ledger_atomic(lpath, ledger)
     return {"ok": True, "path": str(lpath), "claim": hit}
-
 
 def add_voice_anchor(target: Path | None, *, before: str, after: str, note: str = "", scope: str = "global") -> dict[str, Any]:
     b_txt, a_txt = str(before or "").strip(), str(after or "").strip()
@@ -362,7 +315,6 @@ def add_voice_anchor(target: Path | None, *, before: str, after: str, note: str 
     ledger["voice_anchors"] = anchors[-MAX_VOICE_ANCHORS:]
     save_ledger_atomic(lpath, ledger)
     return {"ok": True, "created": True, "path": str(lpath), "voice_anchor": item}
-
 
 def ingest_batch(target: Path | None, payload: Any) -> dict[str, Any]:
     """Atomically ingest a single-shot AI turn batch (locks/issues/claims/amendments/voice_anchors/marks)."""
@@ -483,7 +435,6 @@ def ingest_batch(target: Path | None, payload: Any) -> dict[str, Any]:
     save_ledger_atomic(lpath, ledger)
     return {"ok": True, "path": str(lpath), "added": added, "updated": updated, "skipped_duplicates": skipped}
 
-
 def extract_main_manuscript_text(target: Path | None = None, *, include_appendix: bool = False) -> str:
     if target is not None:
         resolved = target.expanduser().resolve()
@@ -510,7 +461,6 @@ def extract_main_manuscript_text(target: Path | None = None, *, include_appendix
         text = text[: m.start()]
     return text.strip()
 
-
 def _check_patterns_on_text(text: str, norm_text: str, *, exact: str = "", forbidden_patterns: Sequence[str] = (), required_patterns: Sequence[str] = ()) -> list[dict[str, str]]:
     hits: list[dict[str, str]] = []
     if exact and _norm_ws(exact) not in norm_text:
@@ -518,7 +468,6 @@ def _check_patterns_on_text(text: str, norm_text: str, *, exact: str = "", forbi
     hits.extend({"check": "forbidden_hit", "pattern": p, "match": m.group(0)[:120]} for p in forbidden_patterns if (m := re.search(p, text, re.I | re.M)))
     hits.extend({"check": "required_missing", "pattern": p, "match": ""} for p in required_patterns if not re.search(p, text, re.I | re.M))
     return hits
-
 
 def check_claims_deterministic(ledger: dict[str, Any], text: str, norm_text: str) -> tuple[int, list[dict[str, Any]]]:
     checked, breaches = 0, []
@@ -529,7 +478,6 @@ def check_claims_deterministic(ledger: dict[str, Any], text: str, norm_text: str
         if hits := _check_patterns_on_text(text, norm_text, required_patterns=req):
             breaches.append({"id": str(clm.get("id") or "?"), "proposition": str(clm.get("proposition") or "")[:140], "hits": hits})
     return checked, breaches
-
 
 def check_ledger_deterministic(
     target: Path | None = None, *, main_text: str | None = None, include_appendix: bool = False,
@@ -583,7 +531,6 @@ def check_ledger_deterministic(
         "lock_breaches": lock_breaches, "regressions": regressions, "claim_breaches": claim_breaches, "open_guard_hits": open_hits,
     }
 
-
 def select_claims_for_prompt(ledger: dict[str, Any], *, max_claims: int = 30, max_chars: int = 5_000) -> tuple[str, list[str]]:
     claims = [c for c in (ledger.get("claims") or []) if isinstance(c, dict) and c.get("status") != "retracted"]
     if not claims:
@@ -607,10 +554,7 @@ def select_claims_for_prompt(ledger: dict[str, Any], *, max_claims: int = 30, ma
     lines.append(footer)
     return "\n".join(lines), included
 
-
-def format_claims_for_prompt(ledger: dict[str, Any]) -> str:
-    return select_claims_for_prompt(ledger)[0]
-
+def format_claims_for_prompt(ledger: dict[str, Any]) -> str: return select_claims_for_prompt(ledger)[0]
 
 def select_ledger_for_reader_prompt(ledger: dict[str, Any], *, max_locks: int = 30, max_issues: int = 50, max_chars: int = 8_000) -> tuple[str, list[str], list[str]]:
     active_locks = [lk for lk in (ledger.get("locks") or []) if isinstance(lk, dict) and lk.get("active", True)]
@@ -656,15 +600,11 @@ def select_ledger_for_reader_prompt(ledger: dict[str, Any], *, max_locks: int = 
     base_txt = "\n".join(lines)
     return (f"{base_txt}\n\n{claims_blk}" if claims_blk else base_txt), inc_issues, inc_locks
 
-
-def format_ledger_for_reader_prompt(ledger: dict[str, Any]) -> str:
-    return select_ledger_for_reader_prompt(ledger)[0]
-
+def format_ledger_for_reader_prompt(ledger: dict[str, Any]) -> str: return select_ledger_for_reader_prompt(ledger)[0]
 
 def load_ledger_prompt_context(target: Path) -> tuple[dict[str, Any] | None, str]:
     ledger, _, existed = load_ledger(target)
     return (ledger, format_ledger_for_reader_prompt(ledger)) if existed else (None, "")
-
 
 def reconcile_claims_with_ledger(
     target: Path, *, claim_rows: list[dict[str, Any]], main_text: str, audited_claim_ids: Sequence[str] | None = None,
@@ -708,11 +648,6 @@ def reconcile_claims_with_ledger(
         "drifted_claim_ids": drifted_ids, "grounding_downgrades": downgrades, "unsupported_claims": unsupported,
     }
 
-
-def _strip_tex_comments(text: str) -> str:
-    return tex_parse.strip_tex_comments(text)
-
-
 def run_outline_impl(panel_or_target: Any, target: Path | None = None, **kw: Any) -> dict[str, Any]:
     """Compatibility wrapper forwarding legacy `(review_panel, target, ...)` or `(target, ...)` calls."""
     import importlib
@@ -721,7 +656,6 @@ def run_outline_impl(panel_or_target: Any, target: Path | None = None, **kw: Any
     if "prompt_builder" not in kw and callable(globals().get("build_outline_prompt")):
         kw["prompt_builder"] = globals()["build_outline_prompt"]
     return rp_mod.run_outline_impl(Path(eff_target), **kw)
-
 
 def __getattr__(name: str) -> Any:
     if name in ("build_outline_prompt", "validate_outline_payload"):

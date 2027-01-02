@@ -688,12 +688,21 @@ def record_structured_item(
     assumptions: Sequence[str] = (), evidence_items: Sequence[tuple[str, str, Any]] = (),
     source_url: str = "", programme_ref: str = "", exact_id_only: bool = False,
     refutes_items: Sequence[tuple[str, str]] = (), depends_on_items: Sequence[tuple[str, str]] = (),
+    strict_edges: bool = False, root_observation: bool = False,
 ) -> dict[str, Any]:
     """Atomically record a structured research item with zero-trust external isolation and idempotent edges."""
     is_ext = bool(source_url)
     proj_slug = _slug(project)
     rec_lid = f"rec:{proj_slug}:{kind}:{_sha16(text)}"
     asm_clean = [str(a).strip() for a in assumptions if str(a).strip()]
+    if strict_edges:
+        if is_ext and refutes_items:
+            raise ValueError("STRICT_EDGES_EXTERNAL_REFUTES_FORBIDDEN")
+        if not root_observation:
+            if kind == "claim" and not (asm_clean and not is_ext) and not depends_on_items:
+                raise ValueError("DIARY_CLAIM_MISSING_CAUSAL_EDGE")
+            if kind == "dead_end" and (is_ext or not refutes_items):
+                raise ValueError("DIARY_DEAD_END_MISSING_REFUTES")
     asm_specs: list[tuple[str, str, str, tuple[str, ...]]] = []
     if not is_ext:
         for raw_a in asm_clean:
@@ -822,10 +831,25 @@ def record_structured_item(
                 prog_wired = f"{pnd.id}:{prole}"
             else:
                 skipped_refs.append(f"programme:{programme_ref}")
+        if strict_edges:
+            if skipped_refs:
+                raise ValueError(f"STRICT_EDGES_UNRESOLVED_REFS:{','.join(skipped_refs)}")
+            if not root_observation:
+                if kind == "claim" and not (asm_dedup or dep_ids):
+                    raise ValueError("DIARY_CLAIM_MISSING_CAUSAL_EDGE")
+                if kind == "dead_end" and not ref_ids:
+                    raise ValueError("DIARY_DEAD_END_MISSING_REFUTES")
+    ref_dedup = list(dict.fromkeys(ref_ids))
+    tainted_ids: list[str] = []
+    if ref_dedup:
+        ref_set, excl = set(ref_dedup), {rec_node.id, *assess_ids}
+        eff_map = graph.effective_state_map()
+        tainted_ids = sorted(nid for nid, (st, tr) in eff_map.items() if st == "TAINTED" and tr in ref_set and nid not in excl)
     return {
         "node": rec_node, "node_id": rec_node.id, "logical_id": rec_lid, "version": version,
         "reused": reused, "assumption_ids": asm_dedup, "evidence_ids": ev_dedup,
-        "refutes_ids": list(dict.fromkeys(ref_ids)), "depends_on_ids": list(dict.fromkeys(dep_ids)),
+        "refutes_ids": ref_dedup, "depends_on_ids": list(dict.fromkeys(dep_ids)),
         "assessment_ids": list(dict.fromkeys(assess_ids)), "programme_edge": prog_wired,
         "edges_wired": edges_wired, "skipped_refs": skipped_refs,
+        "tainted_downstream_ids": tainted_ids, "tainted_downstream_count": len(tainted_ids),
     }

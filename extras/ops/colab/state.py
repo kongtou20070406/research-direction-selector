@@ -77,7 +77,6 @@ _JOB_MIGRATIONS = (
     ("copacked_siblings", "TEXT NOT NULL DEFAULT '[]'"), ("prelaunch_failures", "INTEGER NOT NULL DEFAULT 0"),
 )
 
-
 class _PyBoolOps:
     """Boolean algebra carrier shared between live runtime guards and Z3 symbolic proofs."""
 
@@ -89,11 +88,9 @@ class _PyBoolOps:
     lt = staticmethod(lambda a, b: a < b)
     ge = staticmethod(lambda a, b: a >= b)
 
-
 def guard_session_stop_or_retire(*, other_running, force=False, ops=_PyBoolOps):
     """I1 guard: never stop a VM or retire a lease while a co-packed sibling job is running (unless --force)."""
     return ops.or_(ops.not_(other_running), force)
-
 
 def decide_run_job_session_action(
     *, leased, rc, has_session, is_ephemeral, in_retain_tiers, has_chain_dep, other_running,
@@ -113,7 +110,6 @@ def decide_run_job_session_action(
         "retire_fatal": retire_fatal, "retire_ephemeral": retire_ephemeral,
         "mark_idle": mark_idle, "stop_nonleased": stop_nonleased,
     }
-
 
 def decide_cancel_session_action(
     *, leased, job_was_running, is_local, alive, is_windows, had_watcher_or_reattach, other_running,
@@ -136,11 +132,9 @@ def decide_cancel_session_action(
         "mark_idle": mark_idle, "retire_lease": retire_lease, "stop_nonleased": stop_nonleased,
     }
 
-
 def is_unacked_detach_rc(rc, *, ops=_PyBoolOps):
     """I2 classifier: watcher exit codes whose remote worker/artifacts are still unacknowledged."""
     return ops.or_(*(ops.eq(rc, code) for code in UNACKED_DETACH_CODES))
-
 
 def guard_reconcile_preserves_remote(
     *, is_status_query, pid_alive, is_local, has_session, cancel_requested, probe_is_true, probe_is_none,
@@ -152,7 +146,6 @@ def guard_reconcile_preserves_remote(
         ops.and_(ops.not_(is_local), has_session, ops.not_(cancel_requested), ops.or_(probe_is_true, probe_is_none)),
     )
 
-
 def guard_watcher_cas(
     *, status_is_running, current_pid_is_null, current_pid_eq_actor, is_initial_claim=False, ops=_PyBoolOps
 ):
@@ -162,7 +155,6 @@ def guard_watcher_cas(
         else ops.and_(ops.not_(current_pid_is_null), current_pid_eq_actor)
     )
     return ops.and_(status_is_running, pid_ok)
-
 
 def make_bound_guards(hub_globals: dict) -> dict[str, object]:
     """Return per-instance decision wrappers bound to hub_globals (safe across repeated runpy loads)."""
@@ -178,19 +170,15 @@ def make_bound_guards(hub_globals: dict) -> dict[str, object]:
 
     return {"decide_run_job_session_action": _decide_run_job, "decide_cancel_session_action": _decide_cancel}
 
-
 def _now():
     return datetime.now().isoformat(sep=" ", timespec="seconds")
-
 
 def _write_atomic(path, content):
     _kfs.atomic_write_text(Path(path), content, encoding="utf-8", newline="\n")
 
-
 def _resolve_vault(vault):
     raw = vault or rds_profile.profile_str("vault", "")
     return Path(raw).expanduser().resolve() if raw else None
-
 
 @contextmanager
 def _lock(path: Path, *, wait: bool = False):
@@ -216,7 +204,6 @@ def _lock(path: Path, *, wait: bool = False):
                     return
                 time.sleep(0.2)
         yield True
-
 
 @contextmanager
 def _db(hub_dir):
@@ -246,7 +233,6 @@ def _db(hub_dir):
                         raise
             db.commit()
         yield db
-
 
 def read_hub_snapshot(hub_dir: Path | None = None, *, job_limit: int = 24) -> dict:
     """Strictly read-only snapshot of `hub.db` (never creates DB)."""
@@ -281,7 +267,6 @@ def read_hub_snapshot(hub_dir: Path | None = None, *, job_limit: int = 24) -> di
         return empty
     return {"exists": True, "hub_dir": str(resolved), "counts": counts, "jobs": jobs, "leases": leases, "local_running": local_running}
 
-
 def _bash(command):
     prefix = ['export PATH="$HOME/.local/bin:$PATH"'] + [
         f'export {v}="${{{v}:-$HOME/.local/bin/{e}}}"' for v, e in (("COLAB", "colab"), ("COLAB_POOL", "colab-pool"), ("COLAB_ACCOUNT_CLI", "colab-account"))
@@ -295,20 +280,17 @@ def _bash(command):
         return [*(["wsl", "-d", distro, "--"] if distro else ["wsl", "--"]), "bash", "-c", f"printf %s {encoded} | base64 -d | bash"]
     return [*(["bash"] if os.name != "nt" else [os.environ["COLAB_HUB_BASH"]]), "-c", script]
 
-
 def _pool_command(command):
     return subprocess.run(
         _bash(command), stdin=subprocess.DEVNULL, capture_output=True,
         encoding="utf-8", errors="replace", timeout=ALLOC_TIMEOUT_SEC, check=False, **_WIN_KW,
     )
 
-
 def _remote_python(session, source):
     return _pool_command(
         f"script=$(mktemp) || exit; trap 'rm -f -- \"$script\"' EXIT; "
         f"printf %s {shlex.quote(source)} > \"$script\" && {POOL} exec {shlex.quote(session)} --timeout 30 -f \"$script\""
     )
-
 
 def _keepalive_session(session):
     """Return False for a missing session and None for a retryable failure."""
@@ -326,7 +308,6 @@ def _keepalive_session(session):
     print(f"Colab keepalive {session} exited {result.returncode}: {result.stderr}", file=sys.stderr)
     return None
 
-
 def probe_remote_gpu(session):
     query = ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,memory.free", "--format=csv,noheader,nounits"]
     try:
@@ -340,7 +321,6 @@ def probe_remote_gpu(session):
                 return dict(zip(("gpu_util", "mem_util", "free_mib"), map(float, match.groups())))
     print(f"Colab GPU probe {session} returned no metrics (exit {result.returncode}): {result.stderr}", file=sys.stderr)
     return None
-
 
 def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
     if fixture := os.environ.get("COLAB_HUB_POOL_JSON_FILE"):
@@ -373,7 +353,6 @@ def fetch_pool_state(hub_dir: Path, *, force_live_usage: bool = False) -> dict:
     _write_atomic(cache, stdout_clean)
     return data
 
-
 def _kill_remote_job_pg(session, remote_dir):
     """Terminate only one co-packed job's remote worker process group; require explicit stop verification."""
     if not session or not remote_dir:
@@ -398,12 +377,10 @@ def _kill_remote_job_pg(session, remote_dir):
     except (OSError, subprocess.TimeoutExpired):
         return False
 
-
 def _has_running(db, session, *, exclude_job_id=None) -> bool:
     if exclude_job_id is not None:
         return bool(db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running' AND id!=?", (session, exclude_job_id)).fetchone())
     return bool(db.execute("SELECT 1 FROM jobs WHERE session=? AND status='running'", (session,)).fetchone())
-
 
 def _local_pool_owner(db, hub_dir=None):
     hd = Path(hub_dir) if hub_dir is not None else None
@@ -415,20 +392,17 @@ def _local_pool_owner(db, hub_dir=None):
             hd = None
     return "colab_hub:local_pool" if hd is None else f"colab_hub:local_pool:{hashlib.sha256(str(hd.resolve()).lower().encode('utf-8')).hexdigest()[:10]}"
 
-
 def _fleet_lease_ctx():
     try:
         return _hw, _hw._default_lease_path()
     except Exception:
         return None, None
 
-
 def _release_local_pool_if_idle(db, alloc_gpu, hub_dir=None):
     if alloc_gpu == "LOCAL" and not db.execute("SELECT 1 FROM jobs WHERE allocated_gpu='LOCAL' AND status='running' LIMIT 1").fetchone():
         fl, lpath = _fleet_lease_ctx()
         if fl:
             fl.release_slot(_local_pool_owner(db, hub_dir), lease_path=lpath)
-
 
 def _finish(db, job, rc, count, note, *, owner_pid=None):
     status = "done" if rc == 0 else "salvaged" if count else "failed"
@@ -462,7 +436,6 @@ def _finish(db, job, rc, count, note, *, owner_pid=None):
     _release_local_pool_if_idle(db, alloc_gpu)
     return eff_status
 
-
 def probe_session_alive(session, remote_dir=""):
     """Check whether a remote Colab session still exists (fast lock-free HTTPS ping first)."""
     if (direct := colab_runtime.ping_session(session)) is not None:
@@ -478,7 +451,6 @@ def probe_session_alive(session, remote_dir=""):
         return None
     out_clean = _plan._strip_ansi(res.stdout)
     return True if (res.returncode == 0 and ("ALIVE" in out_clean or "READY" in out_clean)) else (False if _plan._session_missing(res) else None)
-
 
 def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True, pool=None, now_ts=None, stopped_out=None):
     stop_nonleased: list[str] = []
@@ -572,7 +544,6 @@ def _reconcile(db, *, hub_dir=None, vault=None, spawn_workers=True, pool=None, n
             if _stop_session(sess) and stopped_out is not None:
                 stopped_out.add(sess)
 
-
 def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_alloc=None):
     colab_tiers = [t.strip() for t in str(job["gpus"] or "").split(",") if t.strip() and t.strip() != "LOCAL"]
     if not colab_tiers:
@@ -637,12 +608,10 @@ def _allocate(job, candidates, session, *, db=None, now_ts=None, account_last_al
     cd_hint = f" [cooldown: {', '.join(skipped_cd[:4])}]" if skipped_cd else ""
     return None, None, f"waiting for {','.join(colab_tiers)} across {len(candidates)} account(s){cd_hint}"
 
-
 def _spawn(hub_dir, vault, *args):
     from . import cli as _cli, jobs as _jobs  # noqa: PLC0415
 
     return _cli._spawn_detached(hub_dir, vault, args, script_path=OPS_DIR / "colab_hub.py", daemon_alive_fn=_jobs._daemon_alive)
-
 
 def _stop_session(session):
     try:
@@ -653,7 +622,6 @@ def _stop_session(session):
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"Colab stop {session} failed: {exc}", file=sys.stderr)
     return False
-
 
 def _retire_lease(db, session, *, exclude_job_id=None):
     """Remove a failed lease from admission only when no running sibling remains, retrying stop if needed."""
@@ -672,23 +640,19 @@ def _retire_lease(db, session, *, exclude_job_id=None):
             db.execute("UPDATE leases SET idle_since=? WHERE session=?", (RETIRING_LEASE, session))
     return stopped
 
-
 def _active_by_session(db):
     return dict(db.execute("SELECT session, count(*) FROM jobs WHERE status='running' GROUP BY session"))
-
 
 def _vm_counts(db):
     return Counter(account for _, account in db.execute(
         "SELECT COALESCE(session, id), account FROM jobs WHERE status='running' AND account != ? UNION SELECT session, account FROM leases", (LOCAL_ACCOUNT,),
     ))
 
-
 def _has_queued_dependent(db, job_id, *, exclude_job_id=None):
     return any(
         (not exclude_job_id or r["id"] != exclude_job_id) and any(d == job_id for _, d in _plan.parse_depends_on(r["depends_on"]))
         for r in db.execute("SELECT id, depends_on FROM jobs WHERE status='queued' AND depends_on != ''")
     )
-
 
 def _has_pending_chain_dependent(db, session):
     parents = {r[0] for r in db.execute("SELECT id FROM jobs WHERE session=? AND status IN ('running', 'done')", (session,))}
@@ -697,14 +661,12 @@ def _has_pending_chain_dependent(db, session):
         for (raw,) in db.execute("SELECT depends_on FROM jobs WHERE status='queued' AND depends_on != ''")
     )
 
-
 def _done_dependency(db, job):
     raw = str(job["depends_on"] if "depends_on" in job.keys() else "").strip()
     for mode, dep_id in _plan.parse_depends_on(raw):
         if mode == "ok" and (row := db.execute("SELECT * FROM jobs WHERE id=? AND status='done'", (dep_id,)).fetchone()) is not None:
             return row
     return None
-
 
 def _maintain_leases(db, *, now_ts=None, pool=None, handled_out=None):
     now_ts = time.time() if now_ts is None else now_ts
@@ -754,10 +716,8 @@ def _maintain_leases(db, *, now_ts=None, pool=None, handled_out=None):
         db.commit()
     return released
 
-
 def _workloads(rows):
     return [dict(json.loads(r["workload_json"]), exclusive=bool(r["exclusive"])) for r in rows]
-
 
 def _find_lease(db, job, accounts):
     if job["keep_session"] == 0:
@@ -790,7 +750,6 @@ def _find_lease(db, job, accounts):
             return lease, note
     return None, ""
 
-
 def _mark_lease_idle(db, session):
     now = time.time()
     db.execute(
@@ -798,10 +757,8 @@ def _mark_lease_idle(db, session):
         "WHERE session=? AND (idle_since IS NULL OR idle_since>=0)", (now, session, now, session),
     )
 
-
 def _keep_gpu(job, gpu):
     return False if gpu == "LOCAL" else (job["keep_session"] == 1 or (job["keep_session"] == -1 and gpu in (_plan.RETAIN_TIERS | _plan.CPU_TIERS)))
-
 
 def _try_local_allocation(db, job, live_local, hub_dir=None):
     fl, lpath = _fleet_lease_ctx()
@@ -812,7 +769,6 @@ def _try_local_allocation(db, job, live_local, hub_dir=None):
             return False, f"local GPU reserved by fleet lease ({ext[0].get('owner')})"
     existing = _workloads(db.execute("SELECT workload_json, exclusive FROM jobs WHERE allocated_gpu='LOCAL' AND status='running'"))
     return _plan.evaluate_local_admission(existing, dict(json.loads(job["workload_json"]), exclusive=bool(job["exclusive"])), live_local)
-
 
 def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_workers, *, reuse=False):
     from . import jobs as _jobs  # noqa: PLC0415
@@ -864,7 +820,6 @@ def _activate(db, hub_dir, vault, job, session, account, gpu, note, spawn_worker
     if stop_fresh:
         _stop_session(session)
     return bool(changed)
-
 
 def dispatch_tick(hub_dir, *, vault=None, spawn_workers=True, force_refresh=False):
     from . import jobs as _jobs  # noqa: PLC0415

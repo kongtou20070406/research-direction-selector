@@ -6,15 +6,8 @@ Static CSS, DOM/SVG probe JS, color cards, and venue width presets load from `rd
 
 from __future__ import annotations
 
-import html as _html
-import json
-import os
+import html as _html, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
 from typing import TYPE_CHECKING, Any, Callable
 
 from rds.doc import tex_parse
@@ -51,76 +44,36 @@ _SIMPLE_NS_ID_RE = re.compile(r"^[A-Za-z0-9]+$")
 
 _FIG_DATA_CACHE: dict[str, Any] | None = None
 
-
 def _fig_data() -> dict[str, Any]:
     global _FIG_DATA_CACHE
     if _FIG_DATA_CACHE is None:
         _FIG_DATA_CACHE = tex_parse.load_doc_data("figure_styles")
     return _FIG_DATA_CACHE
 
+VENUE_WIDTHS_CM: dict[str, dict[str, float]] = {
+    "icml": {"col": 8.25, "full": 17.15}, "neurips": {"col": 6.80, "full": 13.97},
+    "iclr": {"col": 6.80, "full": 13.97}, "acl": {"col": 7.70, "full": 16.00},
+}
 
 def _get_venue_widths() -> dict[str, dict[str, float]]:
     raw = _fig_data().get("width_presets_cm") or {}
-    return raw if isinstance(raw, dict) and raw else {
-        "icml": {"col": 8.25, "full": 17.15},
-        "neurips": {"col": 6.80, "full": 13.97},
-        "iclr": {"col": 6.80, "full": 13.97},
-        "acl": {"col": 7.70, "full": 16.00},
-    }
-
-
-VENUE_WIDTHS_CM: dict[str, dict[str, float]] = {
-    "icml": {"col": 8.25, "full": 17.15},
-    "neurips": {"col": 6.80, "full": 13.97},
-    "iclr": {"col": 6.80, "full": 13.97},
-    "acl": {"col": 7.70, "full": 16.00},
-}
-
-
-def get_color_cards() -> dict[str, dict[str, Any]]:
-    raw = _fig_data().get("color_cards") or {}
-    return raw if isinstance(raw, dict) else {}
-
-
-def _export_palettes() -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    try:
-        data = _fig_data()
-        cards = dict(data.get("color_cards") or {})
-        pal = dict(data.get("palette") or {})
-        return cards, pal
-    except Exception:
-        return {}, {}
-
+    return raw if isinstance(raw, dict) and raw else VENUE_WIDTHS_CM
 
 COLOR_CARDS: dict[str, dict[str, Any]] = {}
 PALETTE: dict[str, str] = {}
 
-
 def _ensure_palettes() -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    global COLOR_CARDS, PALETTE
     if not COLOR_CARDS:
-        cards, pal = _export_palettes()
-        COLOR_CARDS.update(cards)
-        if pal:
+        data = _fig_data()
+        COLOR_CARDS.update(data.get("color_cards") or {})
+        if pal := (data.get("palette") or {}):
             PALETTE.update(pal)
-        elif cards:
-            st = cards.get("science_steel") or {}
-            ng = cards.get("nature_npg") or {}
-            nm = cards.get("neurips_mechanism") or {}
-            PALETTE.update({
-                "ours_teal": st.get("ours_alt", "#3D8577"), "ours_teal_light": st.get("ours_alt_fill", "#E2F0EC"),
-                "ours_blue": st.get("ours", "#2E6B9E"), "ours_blue_light": st.get("ours_fill", "#E3EEF7"),
-                "npg_indigo": ng.get("ours", "#3C5488"), "npg_coral": ng.get("focal", "#E64B35"),
-                "focal_coral": st.get("focal", "#C85A3B"), "focal_coral_light": st.get("focal_fill", "#F9E8E2"),
-                "baseline_slate": st.get("baseline", "#7A828A"), "muted_gray": st.get("muted", "#A0A8B0"),
-                "ink": "#000000", "warm_sand_light": nm.get("buffer_fill", "#F5EFE6"),
-                "warm_sand_edge": nm.get("buffer_edge", "#8C7A65"),
-            })
+        elif COLOR_CARDS:
+            st, ng, nm = COLOR_CARDS.get("science_steel") or {}, COLOR_CARDS.get("nature_npg") or {}, COLOR_CARDS.get("neurips_mechanism") or {}
+            PALETTE.update({"ours_teal": st.get("ours_alt", "#3D8577"), "ours_teal_light": st.get("ours_alt_fill", "#E2F0EC"), "ours_blue": st.get("ours", "#2E6B9E"), "ours_blue_light": st.get("ours_fill", "#E3EEF7"), "npg_indigo": ng.get("ours", "#3C5488"), "npg_coral": ng.get("focal", "#E64B35"), "focal_coral": st.get("focal", "#C85A3B"), "focal_coral_light": st.get("focal_fill", "#F9E8E2"), "baseline_slate": st.get("baseline", "#7A828A"), "muted_gray": st.get("muted", "#A0A8B0"), "ink": "#000000", "warm_sand_light": nm.get("buffer_fill", "#F5EFE6"), "warm_sand_edge": nm.get("buffer_edge", "#8C7A65")})
     return COLOR_CARDS, PALETTE
 
-
 _ensure_palettes()
-
 
 def get_color_card(name: str = "science_steel") -> dict[str, Any]:
     """Return a copy of a named curated color card (raises KeyError if unknown)."""
@@ -128,7 +81,6 @@ def get_color_card(name: str = "science_steel") -> dict[str, Any]:
     if name not in cards:
         raise KeyError(f"Unknown color card {name!r}; available: {', '.join(cards)}")
     return dict(cards[name])
-
 
 def make_field_cmap(name: str = "iclr_glacier_field", *, diverging: bool = False) -> LinearSegmentedColormap:
     """Build a perceptually ordered Matplotlib colormap from `iclr_glacier_field` or `nature_crameri`."""
@@ -139,7 +91,6 @@ def make_field_cmap(name: str = "iclr_glacier_field", *, diverging: bool = False
     key = "diverging_stops" if diverging and "diverging_stops" in card else "cmap_stops"
     stops = card.get(key) or cards["iclr_glacier_field"]["cmap_stops"]
     return LinearSegmentedColormap.from_list(f"{name}_{key}", list(stops))
-
 
 def apply_nature_rcparams(base_fontsize: float = 7.6, *, for_svg_composite: bool = False) -> None:
     import matplotlib.pyplot as plt
@@ -158,7 +109,6 @@ def apply_nature_rcparams(base_fontsize: float = 7.6, *, for_svg_composite: bool
         "figure.facecolor": "#FFFFFF", "axes.facecolor": "#FFFFFF",
     })
 
-
 def assert_no_text_overlaps(fig, name: str = "figure", *, pad_px: float = -1.5, min_pt: float = 7.0) -> None:
     """Assert zero pairwise Text bbox collisions, zero canvas spills, and fontsize >= min_pt."""
     from matplotlib.text import Text
@@ -171,19 +121,12 @@ def assert_no_text_overlaps(fig, name: str = "figure", *, pad_px: float = -1.5, 
         if not ax.get_visible():
             skip_ids.update(id(t) for t in ax.findobj(Text))
             continue
-        xlo, xhi = sorted(ax.get_xlim())
-        ylo, yhi = sorted(ax.get_ylim())
-        xtol, ytol = max(1e-9, abs(xhi - xlo) * 1e-6), max(1e-9, abs(yhi - ylo) * 1e-6)
-        for tick in (*ax.xaxis.get_major_ticks(), *ax.xaxis.get_minor_ticks()):
-            loc = tick.get_loc()
-            if (not tick.get_visible()) or loc < xlo - xtol or loc > xhi + xtol:
-                skip_ids.add(id(tick.label1))
-                skip_ids.add(id(tick.label2))
-        for tick in (*ax.yaxis.get_major_ticks(), *ax.yaxis.get_minor_ticks()):
-            loc = tick.get_loc()
-            if (not tick.get_visible()) or loc < ylo - ytol or loc > yhi + ytol:
-                skip_ids.add(id(tick.label1))
-                skip_ids.add(id(tick.label2))
+        for axis, (lo, hi) in ((ax.xaxis, sorted(ax.get_xlim())), (ax.yaxis, sorted(ax.get_ylim()))):
+            tol = max(1e-9, abs(hi - lo) * 1e-6)
+            for tick in (*axis.get_major_ticks(), *axis.get_minor_ticks()):
+                loc = tick.get_loc()
+                if (not tick.get_visible()) or loc < lo - tol or loc > hi + tol:
+                    skip_ids.update((id(tick.label1), id(tick.label2)))
 
     boxes: list[tuple[str, Any]] = []
     for txt_obj in fig.findobj(Text):
@@ -218,7 +161,6 @@ def assert_no_text_overlaps(fig, name: str = "figure", *, pad_px: float = -1.5, 
             if ix > -pad_px and iy > -pad_px:
                 raise AssertionError(f"[{name}] Text overlap ({ix:.1f}x{iy:.1f}px) between {t1!r} and {t2!r}")
 
-
 def save_clean_pdf(
     fig, out_pdf: str | Path, *, check_overlaps: bool = True, pad_px: float = -1.5,
     min_pt: float = 7.0, png_dpi: int | None = None, close: bool = True, **savefig_kwargs: Any,
@@ -239,25 +181,20 @@ def save_clean_pdf(
         plt.close(fig)
     return out
 
-
 def plot_ci_ribbon(ax, x, mean, ci_lo, ci_hi, color: str, label: str, marker: str = "o", ls: str = "-", lw: float = 0.95):
     ax.fill_between(x, ci_lo, ci_hi, color=color, alpha=0.08, linewidth=0.25, edgecolor=color)
     return ax.plot(x, mean, linestyle=ls, marker=marker, color=color, linewidth=lw, markersize=2.6, markeredgewidth=0.0, label=label)[0]
 
-
 def add_direct_label(ax, x: float, y: float, text: str, color: str, ha: str = "left", va: str = "center", fontsize: float = 7.0, bold: bool = False):
     ax.text(x, y, text, color=color, ha=ha, va=va, fontsize=fontsize, fontweight=("bold" if bold else "normal"))
 
-
 def add_panel_letter(ax, letter: str, x: float = -0.14, y: float = 1.07, fontsize: float = 9.5) -> None:
     ax.text(x, y, letter, transform=ax.transAxes, fontsize=fontsize, fontweight="bold", color="#000000", va="top", ha="left")
-
 
 def shade_surface_3d(Z, cmap_name: str = "iclr_glacier_field", *, azdeg: float = 315.0, altdeg: float = 45.0, vert_exag: float = 0.6, blend_mode: str = "soft"):
     from matplotlib.colors import LightSource
 
     return LightSource(azdeg=azdeg, altdeg=altdeg).shade(Z, cmap=make_field_cmap(cmap_name), vert_exag=vert_exag, blend_mode=blend_mode)
-
 
 def style_3d_manifold_axes(ax, *, elev: float = 24.0, azim: float = -55.0, labelpad: float = 6.0) -> None:
     if hasattr(ax, "computed_zorder"):
@@ -265,13 +202,9 @@ def style_3d_manifold_axes(ax, *, elev: float = 24.0, azim: float = -55.0, label
     ax.view_init(elev=elev, azim=azim)
     ax.grid(False)
     for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
-        axis.pane.fill = False
-        axis.pane.set_edgecolor((1.0, 1.0, 1.0, 0.0))
-        axis.line.set_color("#333333")
-        axis.line.set_linewidth(0.40)
-        axis.labelpad = labelpad
+        axis.pane.fill = False; axis.pane.set_edgecolor((1.0, 1.0, 1.0, 0.0))
+        axis.line.set_color("#333333"); axis.line.set_linewidth(0.40); axis.labelpad = labelpad
     ax.tick_params(pad=1.5, labelsize=7.0, colors="#000000")
-
 
 def add_3d_direct_label(
     ax, x: float, y: float, z: float, text: str, color: str, *, offset: tuple[float, float] = (10.0, 8.0),
@@ -287,14 +220,12 @@ def add_3d_direct_label(
         bbox=dict(facecolor="#FFFFFF", alpha=0.88, edgecolor="none", pad=1.0),
     )
 
-
 def resolve_width_cm(*, width_cm: float | None = None, venue: str = "", span: str = "col") -> float:
     if width_cm is not None:
         return float(width_cm)
     widths = _get_venue_widths()
     v = (venue or "").strip().lower()
     return widths[v].get(span, widths[v]["col"]) if v in widths else 8.5
-
 
 def _playwright_chromium_candidates() -> list[Path]:
     if sys.platform == "win32":
@@ -308,7 +239,6 @@ def _playwright_chromium_candidates() -> list[Path]:
         roots = [Path.home() / ".cache" / "ms-playwright"]
         globs = ("chromium-*/chrome-linux/chrome", "chromium-*/chrome-linux64/chrome")
     return [p for r in roots if r.is_dir() for g in globs for p in sorted(r.glob(g), reverse=True)]
-
 
 def find_browser() -> str:
     for env_key in ("RDS_BROWSER_BIN", "CHROME_BIN"):
@@ -336,13 +266,11 @@ def find_browser() -> str:
         return edge
     raise FileNotFoundError("Chrome/Chromium/Edge not found; set RDS_BROWSER_BIN or CHROME_BIN.")
 
-
 def _find_local_katex() -> Path | None:
     for raw in (os.environ.get("KATEX_DIR", ""), "node_modules/katex/dist"):
         if raw and (p := Path(raw).expanduser()).is_dir() and (p / "katex.min.js").is_file():
             return p.resolve()
     return None
-
 
 def _inject_katex(html: str) -> str:
     kdir = _find_local_katex()
@@ -357,7 +285,6 @@ def _inject_katex(html: str) -> str:
         "});</script>"
     )
     return html.replace("</head>", head_snip + "</head>") if "</head>" in html else (head_snip + html)
-
 
 def _blank_pdf_info_bytes(raw: bytes) -> bytes:
     buf, n = bytearray(raw), len(raw)
@@ -382,7 +309,6 @@ def _blank_pdf_info_bytes(raw: bytes) -> bytes:
                 buf[m.start() : end_hex + 1] = b" " * (end_hex + 1 - m.start())
     return bytes(buf)
 
-
 def scrub_pdf_metadata(pdf_fp: Path) -> None:
     """Blank PDF document-info entries in place with equal-length spaces so xref offsets stay exact."""
     raw = pdf_fp.read_bytes()
@@ -393,7 +319,6 @@ def scrub_pdf_metadata(pdf_fp: Path) -> None:
         if bad in clean:
             raise AssertionError(f"PDF metadata scrub left {bad!r} in {pdf_fp.name}")
     pdf_fp.write_bytes(clean)
-
 
 def inspect_vector_pdf_bytes(
     data: bytes, name: str = "figure.pdf", *, allow_cjk: bool = False,
@@ -419,7 +344,6 @@ def inspect_vector_pdf_bytes(
         issues.append(f"locale_font_leak: {name} embeds OS CJK fallback font {cjk.group(0).decode('latin-1', errors='replace')!r} (pass --allow-cjk for Chinese figures)")
     return issues
 
-
 def parse_mpl_cells(dom: str) -> dict[str, list[float]]:
     m = re.search(r'data-mpl-cells="([^"]*)"', dom)
     if not m:
@@ -430,11 +354,9 @@ def parse_mpl_cells(dom: str) -> dict[str, list[float]]:
         return {}
     return {str(k): [float(v[0]), float(v[1])] for k, v in raw.items() if isinstance(v, list) and len(v) == 2} if isinstance(raw, dict) else {}
 
-
 def _probe_script(min_pt: float = DEFAULT_MIN_PT) -> str:
     js = str(_fig_data().get("probe_js") or "")
     return js.replace("__MIN_PX__", f"{min_pt * 96.0 / 72.0:.4f}")
-
 
 def _run_browser(args: list[str], tdp: Path, browser: str | None = None) -> subprocess.CompletedProcess[str]:
     cmd = [
@@ -454,7 +376,6 @@ def _run_browser(args: list[str], tdp: Path, browser: str | None = None) -> subp
     assert last_proc is not None
     raise subprocess.CalledProcessError(last_proc.returncode, cmd, last_proc.stdout, last_proc.stderr)
 
-
 def _dump_probe_dom(html: str, *, browser: str | None = None, min_pt: float = DEFAULT_MIN_PT, prefix: str = "rds_htmlfig_") -> str:
     with tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True) as td:
         tdp = Path(td)
@@ -463,10 +384,8 @@ def _dump_probe_dom(html: str, *, browser: str | None = None, min_pt: float = DE
         src.write_text(html.replace("</body>", script + "</body>") if "</body>" in html else (html + script), encoding="utf-8")
         return _run_browser(["--dump-dom", src.as_uri()], tdp, browser=browser).stdout
 
-
 def measure_mpl_cells_html(html: str, *, browser: str | None = None, min_pt: float = DEFAULT_MIN_PT) -> dict[str, list[float]]:
     return parse_mpl_cells(_dump_probe_dom(html, browser=browser, min_pt=min_pt, prefix="rds_mplcells_"))
-
 
 def parse_probe_dom(dom: str, label: str = "html_figure") -> float:
     if (mc := re.search(r'data-overflow-count="([0-9]+)"', dom)) and int(mc.group(1)) > 0:
@@ -476,10 +395,8 @@ def parse_probe_dom(dom: str, label: str = "html_figure") -> float:
         raise RuntimeError(f"[{label}] Could not measure HTML figure height (missing data-hpx)")
     return float(m.group(1)) * 2.54 / 96.0
 
-
 def measure_and_verify_html(html: str, label: str = "html_figure", *, browser: str | None = None, min_pt: float = DEFAULT_MIN_PT) -> float:
     return parse_probe_dom(_dump_probe_dom(html, browser=browser, min_pt=min_pt), label=label)
-
 
 def render_html_pdf(
     build_html: Callable[[float], str], out_pdf: str | Path, *, pad_cm: float = 0.06,
@@ -516,33 +433,23 @@ def render_html_pdf(
             doc[0].get_pixmap(dpi=png_dpi, alpha=False).save(out_png)
     return {"pdf": str(out_p), "png": str(out_png) if out_png else None, "height_cm": round(h_cm, 3)}
 
-
-_DEFAULT_BASE_CSS = """
-:root {{
-  --ours: {ours}; --ours-fill: {ours_fill}; --ours-alt: {ours_alt};
-  --focal: {focal}; --focal-fill: {focal_fill}; --baseline: {baseline}; --ink: #000000;
-}}
-@page {{ size: {width_cm:.2f}cm {height_cm:.2f}cm; margin: 0; }}
-* {{ box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
-html, body {{ margin: 0; padding: 0; background: #FFFFFF; }}
-body {{ width: {width_cm:.2f}cm; font-family: Arial, Helvetica, "Liberation Sans", sans-serif;
-        color: var(--ink); font-size: 7.8pt; line-height: 1.2; }}
-.rds-grid, .grid-2 {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6pt; }}
-.rds-panel {{ position: relative; background: #FFFFFF; }}
-.rds-title {{ font-size: 8.0pt; font-weight: 400; margin: 0 0 3pt 0; }}
-.rds-letter {{ font-weight: 700; margin-right: 2pt; }}
-.rds-math {{ font-family: "STIXGeneral", "Times New Roman", Georgia, serif; font-style: italic; }}
-.rds-halo {{ background: #FFFFFF; padding: 0 1.5pt; }}
-.rds-swatch-bar {{ display: flex; flex-wrap: wrap; gap: 10pt; font-size: 7.2pt; padding-top: 3pt; }}
-.card {{ border: 0.75pt solid #B0B0B0; border-radius: 3pt; padding: 4pt 5pt; background: #FFFFFF; }}
-.pill {{ display: inline-block; border-radius: 3pt; padding: 1pt 4pt; font-size: 7.0pt; font-weight: 700; white-space: nowrap; }}
-"""
-
+_DEFAULT_BASE_CSS = (
+    ":root {{ --ours: {ours}; --ours-fill: {ours_fill}; --ours-alt: {ours_alt}; --focal: {focal}; --focal-fill: {focal_fill}; --baseline: {baseline}; --ink: #000000; }}\n"
+    "@page {{ size: {width_cm:.2f}cm {height_cm:.2f}cm; margin: 0; }}\n"
+    "* {{ box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}\n"
+    "html, body {{ margin: 0; padding: 0; background: #FFFFFF; }}\n"
+    "body {{ width: {width_cm:.2f}cm; font-family: Arial, Helvetica, \"Liberation Sans\", sans-serif; color: var(--ink); font-size: 7.8pt; line-height: 1.2; }}\n"
+    ".rds-grid, .grid-2 {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6pt; }}\n"
+    ".rds-panel {{ position: relative; background: #FFFFFF; }} .rds-title {{ font-size: 8.0pt; font-weight: 400; margin: 0 0 3pt 0; }} .rds-letter {{ font-weight: 700; margin-right: 2pt; }}\n"
+    ".rds-math {{ font-family: \"STIXGeneral\", \"Times New Roman\", Georgia, serif; font-style: italic; }} .rds-halo {{ background: #FFFFFF; padding: 0 1.5pt; }}\n"
+    ".rds-swatch-bar {{ display: flex; flex-wrap: wrap; gap: 10pt; font-size: 7.2pt; padding-top: 3pt; }}\n"
+    ".card {{ border: 0.75pt solid #B0B0B0; border-radius: 3pt; padding: 4pt 5pt; background: #FFFFFF; }}\n"
+    ".pill {{ display: inline-block; border-radius: 3pt; padding: 1pt 4pt; font-size: 7.0pt; font-weight: 700; white-space: nowrap; }}\n"
+)
 
 def base_css(width_cm: float, height_cm: float, *, card_name: str = "science_steel") -> str:
     card = get_color_card(card_name)
-    tpl = str(_fig_data().get("base_css") or _DEFAULT_BASE_CSS)
-    return tpl.format(
+    return str(_fig_data().get("base_css") or _DEFAULT_BASE_CSS).format(
         ours=card.get("ours") or card.get("trainable_edge", "#2E6B9E"),
         ours_fill=card.get("ours_fill") or card.get("trainable_fill", "#E3EEF7"),
         ours_alt=card.get("ours_alt") or card.get("frozen_edge", "#3D8577"),
@@ -550,7 +457,6 @@ def base_css(width_cm: float, height_cm: float, *, card_name: str = "science_ste
         baseline=card.get("baseline") or card.get("frozen_edge", "#4A525A"),
         width_cm=width_cm, height_cm=height_cm,
     )
-
 
 def _namespace_svg_ids(body: str, prefix: str) -> str:
     raw = prefix.strip() or "panel"
@@ -568,7 +474,6 @@ def _namespace_svg_ids(body: str, prefix: str) -> str:
             body = body.replace(old_tok, new_tok)
     return body
 
-
 def figure_for_cell(cells_path: str | Path, cell_name: str, *, default_pt: tuple[float, float] = (160.0, 140.0)) -> tuple[float, float]:
     w_pt, h_pt = default_pt
     if (p := Path(cells_path)).is_file():
@@ -580,14 +485,12 @@ def figure_for_cell(cells_path: str | Path, cell_name: str, *, default_pt: tuple
             pass
     return (max(0.5, w_pt / 72.0), max(0.5, h_pt / 72.0))
 
-
 def _cells_converged(old: dict[str, list[float]], new: dict[str, list[float]], tol_pt: float = 1.0) -> bool:
     if not new:
         return True
     return set(old.keys()) == set(new.keys()) and all(
         abs(float(old[k][0]) - float(new[k][0])) <= tol_pt and abs(float(old[k][1]) - float(new[k][1])) <= tol_pt for k in new
     )
-
 
 def _find_matching_div_close(html: str, start_after_open: int) -> tuple[int, int] | None:
     depth = 1
@@ -600,7 +503,6 @@ def _find_matching_div_close(html: str, start_after_open: int) -> tuple[int, int
         elif not tok.rstrip().endswith("/>"):
             depth += 1
     return None
-
 
 def inline_data_mpl_divs(html: str, svg_dir: Path) -> tuple[str, int]:
     out: list[str] = []
@@ -626,7 +528,6 @@ def inline_data_mpl_divs(html: str, svg_dir: Path) -> tuple[str, int]:
     out.append(html[pos:])
     return "".join(out), count
 
-
 def load_manifest(path: str | Path) -> dict[str, Any]:
     p = Path(path).resolve()
     data = json.loads(p.read_text(encoding="utf-8-sig"))
@@ -636,14 +537,12 @@ def load_manifest(path: str | Path) -> dict[str, Any]:
         data.setdefault(key, default)
     return data
 
-
 def embed_svg_panel(svg_path: str | Path, *, x_pt: float, y_pt: float, width_pt: float, height_pt: float, prefix: str) -> str:
     if not (m := _SVG_ROOT_RE.search(Path(svg_path).read_text(encoding="utf-8-sig"))):
         raise ValueError(f"Not a valid SVG document: {svg_path}")
     attrs, inner = m.group(1), _namespace_svg_ids(m.group(2), prefix)
     viewbox = vb.group(1) if (vb := _VIEWBOX_RE.search(attrs)) else f"0 0 {width_pt:.2f} {height_pt:.2f}"
     return f'<svg x="{x_pt:.2f}" y="{y_pt:.2f}" width="{width_pt:.2f}" height="{height_pt:.2f}" viewBox="{viewbox}" preserveAspectRatio="xMidYMid meet">{inner}</svg>'
-
 
 def compose_hybrid_html(template_html: str, panels: dict[str, dict[str, Any]], manifest: dict[str, Any] | None = None) -> str:
     pal = (manifest or {}).get("palette") or {}
@@ -663,7 +562,6 @@ def compose_hybrid_html(template_html: str, panels: dict[str, dict[str, Any]], m
 
     return _TOKEN_PANEL_RE.sub(_sub_panel, _TOKEN_PALETTE_RE.sub(_sub_pal, template_html))
 
-
 def parse_panel_arg(raw: str) -> tuple[str, dict[str, Any]]:
     if "=" not in raw:
         raise ValueError(f"Invalid --panel spec {raw!r}; expected name=path.svg:x,y,w,h")
@@ -676,7 +574,6 @@ def parse_panel_arg(raw: str) -> tuple[str, dict[str, Any]]:
         raise ValueError(f"Expected 4 coordinates x,y,w,h in --panel {raw!r}")
     x, y, w, h = (float(v) for v in parts)
     return name.strip(), {"path": Path(path_s), "x": x, "y": y, "w": w, "h": h}
-
 
 def compose_and_render(
     template: Path, out: Path, *, manifest_path: Path | None = None, panel_args: list[str] = (),
@@ -723,7 +620,6 @@ def compose_and_render(
 
     res = render_html_pdf(_builder, out, png_dpi=(300 if png else None))
     return {"ok": True, "html": str(html_target), **res, "width_cm": eff_w}
-
 
 def compile_tikz(tex_path: str | Path, svg_out: str | Path, png_out: str | Path | None = None, dpi: int = 360) -> dict[str, str | None]:
     """Compile standalone TikZ/PGFPlots .tex files into vector .svg and HiDPI .png via TeX Live."""

@@ -5,15 +5,11 @@ Unifies `skills/latex-typeset/scripts/layout_audit.py` over `rds.doc.tex_parse` 
 
 from __future__ import annotations
 
-import difflib
-import html
 import json
-import math
 import os
 from pathlib import Path
 import re
 import statistics
-import tempfile
 from typing import Any
 
 from rds.doc import tex_parse
@@ -79,35 +75,6 @@ _TEXORPDF_RE = re.compile(r"\\texorpdfstring\{([^{}]*)\}\{[^{}]*\}")
 _ENV_HEADER_RE = re.compile(r"\\(begin|end)\{(aligned|split|multline|gather|align|alignat|alignedat|equation|table\*?|figure\*?|tabular[xy*]?|longtable|adjustbox)\*?\}")
 _ENV_BRACE_ARGS = {"tabular": 1, "longtable": 1, "adjustbox": 1, "alignat": 1, "alignedat": 1, "tabularx": 2, "tabulary": 2, "tabular*": 2}
 
-# Revision-Comparison PDF constants
-_MAX_SPEC_BYTES = 2 * 1024 * 1024
-_MAX_PDF_BYTES = 100 * 1024 * 1024
-_A4_W, _A4_H, _MARGIN_L, _MARGIN_R = 595.0, 842.0, 38.0, 38.0
-_TEAL, _TEAL_HEX, _BURNT, _BURNT_HEX = (0.0, 0.42, 0.36), "#006B5C", (0.706, 0.325, 0.035), "#B45309"
-_HAIRLINE, _UNCHANGED_BG, _MINT_BG, _ZERO_AXIS = (0.886, 0.910, 0.941), (0.941, 0.961, 0.980), (0.925, 0.992, 0.961), (0.580, 0.639, 0.722)
-HIGHLIGHT_CATEGORIES: dict[str, dict[str, Any]] = {
-    "added_evidence": {"label": "新增证据", "rgb": (0.416, 0.878, 0.733), "hex": "#6AE0BB", "opacity": 0.36},
-    "argument_shift": {"label": "论证调整", "rgb": (0.545, 0.769, 0.984), "hex": "#8BC4FB", "opacity": 0.36},
-    "needs_check": {"label": "建议复核", "rgb": (1.0, 0.765, 0.361), "hex": "#FFC35C", "opacity": 0.45},
-}
-_CAT_ALIASES = {
-    "added_evidence": "added_evidence", "新增证据": "added_evidence", "evidence": "added_evidence",
-    "argument_shift": "argument_shift", "论证调整": "argument_shift", "argument": "argument_shift",
-    "needs_check": "needs_check", "建议复核": "needs_check", "check": "needs_check",
-}
-_SAFE_URL_RE = re.compile(r"^https?://[^\s<>\"']+$", re.I)
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_FIG_NUM_RE, _TAB_NUM_RE = re.compile(r"\b(?:Figure|Fig\.)\s+(\d+)\s*[:.]"), re.compile(r"\bTable\s+(\d+)\s*[:.]")
-_LIGATURE_MAP = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\u00ad": "", "\u2010": "-", "\u2011": "-", "\u2013": "-", "\u2014": "-"})
-_BASE_CSS = (
-    "body { font-family: 'Microsoft YaHei', 'Noto Sans CJK SC', 'PingFang SC', sans-serif; color: #1F2937; margin: 0; padding: 0; line-height: 1.42; }"
-    "table { border-collapse: collapse; width: 100%; font-size: 8.2pt; }"
-    "th { background: #1F2937; color: #FFFFFF; font-weight: bold; text-align: left; padding: 4.5pt 6pt; }"
-    "td { padding: 4pt 6pt; border-bottom: 0.6pt solid #E2E8F0; color: #1F2937; }"
-    "tr.hi td { background: #ECFDF5; color: #006B5C; font-weight: bold; }"
-)
-
-
 def _import_fitz():
     try:
         import fitz  # type: ignore[import-not-found]
@@ -115,31 +82,8 @@ def _import_fitz():
     except ImportError as exc:
         raise RuntimeError("PyMuPDF is required (`pip install pymupdf`).") from exc
 
-
-def _has_reparse_ancestor(path: Path) -> bool:
-    cur = path.expanduser()
-    cur = (Path.cwd() / cur) if not cur.is_absolute() else cur
-    seen: set[Path] = set()
-    while cur not in seen:
-        seen.add(cur)
-        if not (os.name != "nt" and cur in (Path("/var"), Path("/tmp"), Path("/etc"))) and _fs.is_reparse_or_link(cur):
-            return True
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return False
-
-
-def _same_file(a: Path, b: Path) -> bool:
-    try:
-        return a.expanduser().resolve() == b.expanduser().resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
-    except OSError:
-        return False
-
-
 def _add(out: list[dict], sev: str, kind: str, fname: str, line: str, msg: str) -> None:
     out.append({"severity": sev, "kind": kind, "file": fname, "line": line, "message": msg})
-
 
 def _rel_posix(path: Path, root: Path | None) -> str:
     if root is not None:
@@ -149,7 +93,6 @@ def _rel_posix(path: Path, root: Path | None) -> str:
             pass
     return path.name
 
-
 def _line_tag(m: re.Match[str], start_group: int) -> str:
     g = m.groups()
     if len(g) >= start_group + 2 and g[start_group] and g[start_group + 1]:
@@ -157,7 +100,6 @@ def _line_tag(m: re.Match[str], start_group: int) -> str:
     if len(g) >= start_group + 3 and g[start_group + 2]:
         return f"L{g[start_group + 2]}"
     return ""
-
 
 def parse_tex_log(log_text: str, *, overfull_pt: float = 6.0, error_overfull_pt: float = 12.0) -> list[dict]:
     """Parse a LaTeX .log with file-stack tracking so every overflow names its .tex file and line."""
@@ -190,14 +132,11 @@ def parse_tex_log(log_text: str, *, overfull_pt: float = 6.0, error_overfull_pt:
             _add(findings, "error", "COMPILE_ABORTED", cur_file(), "", line.strip())
     return findings
 
-
 def _to_pt(value: float, unit: str) -> float:
     return value * {"pt": 1.0, "em": 10.0, "ex": 4.5, "cm": 28.35, "mm": 2.835, "in": 72.0}.get(unit, 1.0)
 
-
 def _expand_tex_inputs(tex_files: list[Path], root: Path | None = None) -> list[Path]:
     return tex_parse.collect_tex_input_files(tex_files, root=root, exclude_dirs=frozenset())
-
 
 def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path | None = None) -> list[dict]:
     """Scan .tex sources (expanding \\input/\\include children) for desk-reject hacks and anti-patterns."""
@@ -243,7 +182,6 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path 
                     _add(findings, "warning", "TABLE_CAPTION_BELOW", fname, f"L{joined[: m_tab.start()].count(chr(10)) + 1}", "Table \\caption sits below tabular; venue style expects captions above tables")
     return findings
 
-
 def _strip_env_headers(text: str) -> str:
     out, cursor = [], 0
     for m in _ENV_HEADER_RE.finditer(text):
@@ -279,23 +217,19 @@ def _strip_env_headers(text: str) -> str:
     out.append(text[cursor:])
     return "".join(out)
 
-
 def _normalize_prose(text: str) -> list[str]:
     cleaned = tex_parse.strip_tex_comments(tex_parse.strip_comment_and_verbatim_envs(text, preserve_newlines=True))
     cleaned = _STRIP_LAYOUT_CMDS.sub(" ", _TEXORPDF_RE.sub(r"\1", cleaned))
     cleaned = re.sub(r"\\scalebox\{[^}]*\}(?:\[[^\]]*\])?", " ", re.sub(r"\\resizebox\{[^}]*\}\{[^}]*\}", " ", re.sub(r"\\makecell(?:\[[^\]]*\])?", " ", _strip_env_headers(cleaned))))
     return re.findall(r"[A-Za-z0-9_.\-%]+|[<>=≠≤≥±+\-*/^]+|[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0370-\u03ff]+", cleaned.replace("\\\\", " ").replace("&", " "))
 
-
 def extract_prose_fingerprint(tex_files: list[Path], root: Path | None = None) -> dict[str, list[str]]:
     return {_rel_posix(p, root): _normalize_prose(p.read_text(encoding="utf-8-sig", errors="replace")) for p in sorted(_expand_tex_inputs(tex_files, root=root))}
-
 
 def snapshot_prose(tex_files: list[Path], out_path: Path, root: Path | None = None) -> dict[str, list[str]]:
     fp = extract_prose_fingerprint(tex_files, root=root)
     _fs.atomic_write_json(out_path, fp)
     return fp
-
 
 def verify_prose(tex_files: list[Path], snapshot_path: Path, root: Path | None = None) -> list[dict]:
     expected: dict[str, list[str]] = json.loads(snapshot_path.read_text(encoding="utf-8-sig"))
@@ -312,7 +246,6 @@ def verify_prose(tex_files: list[Path], snapshot_path: Path, root: Path | None =
             diffs.append({"file": key, "reason": f"prose/number drift at token {pos}: expected {exp_t[pos:pos+4]} != got {act_t[pos:pos+4]}"})
     return diffs
 
-
 def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
     if not intervals:
         return []
@@ -323,7 +256,6 @@ def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, 
         else:
             merged.append((lo, hi))
     return merged
-
 
 def _extract_page_blocks(page, w: float) -> tuple[list[dict], list[float], list[tuple[float, float, float, float]]]:
     blocks, font_sizes, img_rects = [], [], []
@@ -361,7 +293,6 @@ def _extract_page_blocks(page, w: float) -> tuple[list[dict], list[float], list[
             blocks.append({"bbox": (min(s[0] for s in spans), min(s[1] for s in spans), max(s[2] for s in spans), max(s[3] for s in spans)), "type": 0, "text": " ".join(lines_txt), "lines": lines_txt, "spans": spans, "max_size": max_size})
     return blocks, font_sizes, img_rects
 
-
 def _blocks_really_overlap(ba: dict, bb: dict, img_rects: list[tuple[float, float, float, float]]) -> bool:
     if ba["type"] == 1 and bb["type"] == 1:
         return False
@@ -390,7 +321,6 @@ def _blocks_really_overlap(ba: dict, bb: dict, img_rects: list[tuple[float, floa
             if siw > 3.0 and sih > 3.0 and (siw * sih) / min(sa, max(1.0, (tx1 - tx0) * (ty1 - ty0))) > 0.20:
                 return True
     return False
-
 
 def audit_pdf(
     pdf_path: Path, *, venue: str = "arxiv", page_limit: int | None = None,
@@ -514,7 +444,6 @@ def audit_pdf(
                 page.get_pixmap(dpi=dpi).save(render_dir / f"page_{p_idx + 1:02d}.png")
     return findings
 
-
 def audit_pdf_hygiene(
     pdf_path: Path, *, venue: str = "arxiv", check_anonymity: bool | None = None,
     allow_cjk: bool | None = None, expect_single_page: bool = False, root: Path | None = None,
@@ -568,7 +497,6 @@ def audit_pdf_hygiene(
                 _add(findings, "error", "PDF_LOCALE_FONT", pdf_label, "", f"English double-blind PDF embeds OS CJK fallback font {font_name!r} (replace Unicode glyphs or pass --allow-cjk)")
     return findings
 
-
 def _discover_inputs(target: Path, tex_args: list[Path] | None, log_arg: Path | None, pdf_arg: Path | None):
     if target.is_file():
         root, t_res = target.parent, target.resolve()
@@ -609,14 +537,12 @@ def _discover_inputs(target: Path, tex_args: list[Path] | None, log_arg: Path | 
         log_path = ([l for l in logs if l.name.lower() not in {"bib.log", "texput.log"}] or logs or [None])[0]
     return root, tex_files, log_path, pdf_path
 
-
 def _summarize_counts(items: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for it in items:
         k = str(it.get("kind") or "UNKNOWN")
         counts[k] = counts.get(k, 0) + 1
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
-
 
 def format_layout_summary(res: dict[str, Any], *, max_errors: int = 8, max_warnings: int = 4) -> str:
     """Render a compact, kind-grouped summary instead of dumping 100+ line overflow walls."""
@@ -658,7 +584,6 @@ def format_layout_summary(res: dict[str, Any], *, max_errors: int = 8, max_warni
             loc = f"{it.get('file', '')}:{it['line']}" if it.get("line") else str(it.get("file") or "")
             lines.append(f"  WARN  [{it.get('kind', '?')}] {loc} {it.get('message', '')}".rstrip())
     return "\n".join(lines)
-
 
 def run_layout_audit(
     target: Path, *, tex: list[Path] | None = None, log: Path | None = None, pdf: Path | None = None,

@@ -2,20 +2,10 @@
 
 from __future__ import annotations
 
-import argparse
-import base64
+import argparse, base64, hashlib, json, os, re, runpy, shlex, subprocess, sys, time
 from collections import deque
 from datetime import datetime
-import hashlib
-import json
-import os
 from pathlib import Path
-import re
-import runpy
-import shlex
-import subprocess
-import sys
-import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -27,34 +17,24 @@ GATE_SCRIPTS = REPO_ROOT / "skills" / "research-gate" / "scripts"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from rds.compute import hardware as _hw  # noqa: E402
-from rds.compute import proofline as _pl  # noqa: E402
+from rds.compute import hardware as _hw, proofline as _pl  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
-from . import jobs as _jobs  # noqa: E402
-from . import plan as _plan  # noqa: E402
-from . import state as _state  # noqa: E402
+from . import jobs as _jobs, plan as _plan, state as _state  # noqa: E402
 
-_WIN_KW = _hw.WIN_NO_WINDOW
-BOARD = "00-Colab任务调度台.md"
-_total_vms = _plan._total_vms
-_unmanaged_vms = _plan._unmanaged_vms
-
+_WIN_KW, BOARD, _total_vms, _unmanaged_vms = _hw.WIN_NO_WINDOW, "00-Colab任务调度台.md", _plan._total_vms, _plan._unmanaged_vms
 
 def _spawn_log_name(args) -> str:
     if not args:
         return "hub.log"
     return f"{args[1]}.log" if (args[0] == "_run-job" and len(args) >= 2) else f"{args[0]}.log"
 
-
 def _is_windows() -> bool:
     return os.name == "nt"
-
 
 def _hidden_python() -> str:
     if _is_windows() and (pyw := Path(sys.executable).with_name("pythonw.exe")).is_file():
         return str(pyw)
     return sys.executable
-
 
 def _redirect_log_file(hub_dir: Path, args) -> None:
     """Ensure pythonw.exe / WMI-launched hub workers always have valid UTF-8 line-buffered log streams."""
@@ -66,13 +46,11 @@ def _redirect_log_file(hub_dir: Path, args) -> None:
     stream = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
     sys.stdout = sys.stderr = stream
 
-
 def wake_daemon(hub_dir: Path) -> None:
     try:
         (Path(hub_dir) / "wake").write_text(str(time.time()), encoding="utf-8")
     except OSError:
         pass
-
 
 def sleep_or_wake(hub_dir: Path, tick_sec: float) -> bool:
     """Sleep up to tick_sec, waking within <=0.5s if a submit/warm touched hub_dir/wake."""
@@ -89,7 +67,6 @@ def sleep_or_wake(hub_dir: Path, tick_sec: float) -> bool:
         if rem <= 0:
             return False
         time.sleep(min(0.5, rem))
-
 
 def _spawn_via_wmi_hidden(argv: list[str]) -> int | None:
     """Launch a completely hidden Windows process outside any parent JobObject via WMI Win32_Process.Create."""
@@ -124,7 +101,6 @@ def _spawn_via_wmi_hidden(argv: list[str]) -> int | None:
             return int(data["ProcessId"])
     return None
 
-
 def _trigger_scheduled_daemon(
     hub_dir: Path, *, task_name: str = "RDS_ColabHub_Daemon", daemon_alive_fn=None
 ) -> int | None:
@@ -153,7 +129,6 @@ def _trigger_scheduled_daemon(
                 pass
         time.sleep(0.1)
     return None
-
 
 def _spawn_detached(hub_dir, vault, args, *, script_path: Path | None = None, daemon_alive_fn=None):
     """Spawn a detached, hidden hub daemon or worker that survives Windows JobObject teardown."""
@@ -188,7 +163,6 @@ def _spawn_detached(hub_dir, vault, args, *, script_path: Path | None = None, da
     with log.open("ab") as stream:
         return subprocess.Popen(full_cmd, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
 
-
 def _daemon_watch_mtimes(hub_script: Path | None = None) -> dict[str, int]:
     colab_dir = Path(__file__).resolve().parent
     files = (
@@ -203,7 +177,6 @@ def _daemon_watch_mtimes(hub_script: Path | None = None) -> dict[str, int]:
         except OSError:
             snap[str(p)] = 0
     return snap
-
 
 def _attach_impl(args, hub_dir, vault, *, valid_gpus, spawn_fn, now_fn):
     if args.gpu not in valid_gpus:
@@ -242,11 +215,6 @@ def _attach_impl(args, hub_dir, vault, *, valid_gpus, spawn_fn, now_fn):
     print(json.dumps(job, ensure_ascii=False) if args.json else f"ATTACHED {job_id} session={args.session} account={args.account} gpu={args.gpu}")
     return 0
 
-
-def _colab_proxy_tag() -> str:
-    return ""
-
-
 def print_status(state: dict, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(state, ensure_ascii=False))
@@ -264,14 +232,12 @@ def print_status(state: dict, *, as_json: bool) -> None:
     for job in state["jobs"]:
         print(f"{job['id']}  {job['project']}/{job['name']}  {job['status']}  {job['last_note']}")
 
-
 def _notify_completion(job, status, rc, note=""):
     """Best-effort non-blocking Windows Toast notification (opt-in via RDS_TOAST_NOTIFY=1)."""
     zh = {"done": "完成", "salvaged": "已抢救", "failed": "失败"}.get(status, status)
     title = f"GPU 任务{zh}：{job.get('project') or ''}/{job.get('name') or job.get('id')}"
     body = f"[{job.get('allocated_gpu') or job.get('gpus') or ''}] exit={rc}" + (f" · {note}" if note else "")
     return _hw.notify_windows(title, body, blocking=False, skip_in_pytest=True)
-
 
 def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, render_dashboard=True):
     pool, now = state["pool"], time.time()
@@ -365,7 +331,6 @@ def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, ren
         _state._write_atomic(data_dir / "colab_hub_state.json", json.dumps(state_json, ensure_ascii=False, indent=2) + "\n")
     _state._write_atomic(vault_path / BOARD, "\n".join(lines) + "\n")
 
-
 def _install_daemon(args, hub_dir, vault, *, script_path=None):
     py = _hidden_python() if os.name == "nt" else sys.executable
     inner = [
@@ -401,7 +366,6 @@ def _install_daemon(args, hub_dir, vault, *, script_path=None):
     print(f"INSTALLED {args.task_name}: {tr}")
     return 0
 
-
 def _resolve_repo_script(raw_script: Path, repo: Path, flag_name: str) -> tuple[str, Path]:
     if ".." in raw_script.parts:
         raise ValueError(f"{flag_name} must be relative to --repo-root")
@@ -414,7 +378,6 @@ def _resolve_repo_script(raw_script: Path, repo: Path, flag_name: str) -> tuple[
         rel = raw_script.as_posix()
     return rel, (repo / rel).resolve()
 
-
 def _check_stage2_table_plan(plan_path: Path | None, *, repo: Path) -> dict:
     try:
         from rds.solve import symbolic as _sym  # noqa: PLC0415
@@ -425,7 +388,6 @@ def _check_stage2_table_plan(plan_path: Path | None, *, repo: Path) -> dict:
         pass
     checker = runpy.run_path(str(GATE_SCRIPTS / "data_shortcut_probe.py"))["check_stage2_table_plan"]
     return checker(plan_path, stage="stage2", repo_root=repo)
-
 
 def _submit(args, hub_dir, vault):
     repo = args.repo_root.expanduser().resolve()
@@ -581,7 +543,6 @@ def _submit(args, hub_dir, vault):
     print(json.dumps(job, ensure_ascii=False) if args.json else msg)
     return 0
 
-
 def _warm(args, hub_dir, vault):
     if getattr(args, "cpu", False):
         tiers = ["CPU_HIGHMEM", "CPU"] if args.gpus is None else [t.strip().upper() for t in args.gpus.split(",") if t.strip()]
@@ -622,7 +583,6 @@ def _warm(args, hub_dir, vault):
         _jobs._status(hub_dir, vault)
     print(json.dumps(payload, ensure_ascii=False) if args.json else f"WARMED {session} account={account} gpu={gpu} idle_lease={args.idle_lease_sec}s")
     return 0
-
 
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -710,7 +670,6 @@ def _parser():
         sub[name].add_argument("job_id")
     return parser
 
-
 def main(argv=None):
     args = _parser().parse_args(argv)
     hub_dir = rds_profile.resolve_colab_hub_dir(getattr(args, "hub_dir", None))
@@ -751,7 +710,6 @@ def main(argv=None):
     except _state.HUB_ERRORS as exc:
         print(f"Colab hub: {exc}", file=sys.stderr)
         return 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
