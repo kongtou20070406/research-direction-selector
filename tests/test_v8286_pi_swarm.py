@@ -25,7 +25,6 @@ for _p in (SCRIPTS, OPS):
 
 from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
 from rds.compute import swarm_engine as rds_swarm  # noqa: E402  # noqa: E402
-import rds_swarm_mcp  # noqa: E402
 from rds.compute import swarm_runner as rds_swarm_runner  # noqa: E402  # noqa: E402
 from rds.compute import swarm_runner as rt  # noqa: E402  # noqa: E402
 from rds.compute import swarm_store as store  # noqa: E402  # noqa: E402
@@ -337,42 +336,6 @@ def test_caps_and_timeout(tmp_path: Path) -> None:
     assert not cap_max["ok"] and cap_max["error_code"] == "CAPACITY"
 
 
-def test_mcp_jsonrpc_roundtrip(tmp_path: Path) -> None:
-    db = tmp_path / "mcp_swarm.db"
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    assert rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
-    init_r = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    assert init_r["result"]["serverInfo"]["name"] == "rds-swarm"
-    tools_r = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert len(tools_r["result"]["tools"]) == 17
-    assert all(t["inputSchema"].get("additionalProperties") is False for t in tools_r["result"]["tools"])
-
-    # Content-Length framing and newline framing helpers
-    buf_cl = io.BytesIO()
-    rds_swarm_mcp._write_message(buf_cl, {"jsonrpc": "2.0", "id": 3, "method": "ping"}, framed=True)
-    buf_cl.seek(0)
-    msg_cl, is_cl = rds_swarm_mcp._read_message(buf_cl)
-    assert is_cl is True and msg_cl["method"] == "ping"
-
-    buf_nl = io.BytesIO()
-    rds_swarm_mcp._write_message(buf_nl, {"jsonrpc": "2.0", "id": 4, "method": "ping"}, framed=False)
-    buf_nl.seek(0)
-    msg_nl, is_nl = rds_swarm_mcp._read_message(buf_nl)
-    assert is_nl is False and msg_nl["id"] == 4
-
-    # Unknown tool & invalid argument
-    unk = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "swarm_nope", "arguments": {}}})
-    assert unk["result"]["isError"] is True and unk["result"]["structuredContent"]["error_code"] == "UNKNOWN_TOOL"
-    bad = rds_swarm_mcp.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "swarm_init", "arguments": {"title": "X", "extra": 1}}})
-    assert bad["result"]["isError"] is True and bad["result"]["structuredContent"]["error_code"] == "INVALID_ARGUMENT"
-
-    # Direct swarm_init -> swarm_status dispatch roundtrip
-    s_resp = rds_swarm_mcp.dispatch_tool("swarm_init", {"title": "Shared", "project_root": str(proj)}, db_path=db)
-    p_resp = rds_swarm_mcp.dispatch_tool("swarm_status", {"swarm_id": s_resp["swarm_id"]}, db_path=db)
-    assert p_resp["ok"] and p_resp["swarm_id"] == s_resp["swarm_id"] and p_resp["title"] == "Shared"
-
-
 def test_install_pi_copies_both_extensions(tmp_path: Path) -> None:
     res = __import__("rds.compute.swarm_iface", fromlist=["install_pi"]).install_pi(tmp_path)
     assert res["ok"]
@@ -394,8 +357,6 @@ def test_privacy_and_line_budget() -> None:
         "rds/compute/swarm_runner.py",
         "rds/compute/swarm_runner.py",
         "rds/compute/swarm_engine.py",
-        "rds/compute/swarm_engine.py",
-        "scripts/rds_swarm_mcp.py",
         "extras/pi/extensions/swarm/index.ts",
         "extras/pi/README.md",
     ):

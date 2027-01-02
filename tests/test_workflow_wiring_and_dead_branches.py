@@ -6,8 +6,8 @@ skill reference docs, and broken cross-module integrations:
 1. Exhaustive `--help` dispatch smoke across EVERY verb in `scripts/rds_cli.py` (AST-extracted)
    + `USAGE` <-> `main()` symmetry check + unknown-verb negative check.
 2. AST/static dead-module & orphan-skill-reference scanner (with positive & negative mutation tests).
-3. Direct unit tests for core glue modules (`obelisk_bridge`, `rds_workspace`, `ops_common`, `research_hub_view`).
-4. End-to-end project lifecycle CLI integration (`init -> status -> frontier -> timeline -> plain -> verify -> doctor`).
+3. Direct unit tests for core glue modules (`obelisk_bridge`, `rds_workspace`, `ops_common`).
+4. End-to-end project lifecycle CLI integration (`init -> status -> frontier -> plain -> verify -> doctor`).
 """
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ from rds.compute import hardware as ops_common  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
 from rds.kernel import workspace as rds_workspace  # noqa: E402  # noqa: E402
-from extras.ops.hub import collector as research_hub_view  # noqa: E402  # noqa: E402
 
 # Standalone CLI/daemon entrypoints invoked directly by OS/pip/scheduled tasks rather than imported.
 _STANDALONE_ENTRYPOINTS_ALLOWLIST = frozenset({
@@ -154,8 +153,8 @@ def test_zero_dead_production_modules_and_orphan_skill_refs(tmp_path: Path) -> N
     assert caught == ["rds/kernel/dead_rds_mod.py", "scripts/dead_orphan_mod.py"]
 
 
-def test_core_glue_modules_obelisk_workspace_ops_and_hub_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Direct positive + negative coverage for obelisk_bridge, rds_workspace, ops_common, and research_hub_view."""
+def test_core_glue_modules_obelisk_workspace_and_ops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct positive + negative coverage for obelisk_bridge, rds_workspace, and ops_common."""
     # 1. obelisk_bridge positive (mocked CLI JSON) + negative (missing binary)
     monkeypatch.setattr(obelisk_bridge, "resolve_obelisk_cmd", lambda: ["fake-obelisk"])
 
@@ -188,24 +187,8 @@ def test_core_glue_modules_obelisk_workspace_ops_and_hub_view(tmp_path: Path, mo
     ws_empty = rds_workspace.discover_workspace(empty)
     assert ws_empty["main_tex"] is None and ws_empty["paper_dir"] is None
 
-    # 3. rds.compute.hardware & extras.ops.hub.collector (incl. Frontier Timeline & Async Digest panel) sanity
+    # 3. rds.compute.hardware sanity (Research Hub retired in PR #551)
     assert isinstance(ops_common.WIN_NO_WINDOW, dict)
-    assert (REPO_ROOT / "extras" / "ops" / "research_hub.py").is_file()
-    html = research_hub_view.render_hub_html({
-        "generated_at": "2026-12-10",
-        "projects": [],
-        "colab": {},
-        "ai_quota": {},
-        "knowledge": [],
-        "programs": [],
-        "frontier": {
-            "frontier_freshness": {"total": 1, "stale": False, "age_days": 0},
-            "external_entries": [{"id": "arXiv:2612.13385", "title": "MiMiMo", "impact": "threat", "finding": "2-step MoE"}],
-            "digest": {"worker_model": "mock/worker", "generated_at": "2026-12-10 10:45", "digest": {"headline": "Deep recurrence pivot", "counter_intuitive": ["c1"], "collisions": ["k1"], "next_checks": ["n1"]}},
-            "events": [{"ts": "2026-12-10 10:00", "source": "timeline", "track": "demo", "summary": "Smoke passed"}],
-        },
-    })
-    assert "<!doctype html>" in html.lower() and "pane-frontier" in html and "pane-compute" in html and "arXiv:2612.13385" in html and "Deep recurrence pivot" in html
 
 
 def test_end_to_end_project_lifecycle_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -221,7 +204,7 @@ def test_end_to_end_project_lifecycle_cli(tmp_path: Path, monkeypatch: pytest.Mo
     st = json.loads(capsys.readouterr().out)
     assert Path(st["project_root"]).resolve() == proj.resolve()
 
-    # 2. frontier add -> frontier check -> timeline add -> timeline show --json
+    # 2. frontier add -> frontier check (`timeline` retired in PR #551)
     assert rds_cli.main([
         "frontier", "add", "--id", "arXiv:2612.90001", "--title", "E2E Loop Paper",
         "--finding", "Avoids collapse on long chains.", "--mechanism", "soft trust region",
@@ -231,12 +214,6 @@ def test_end_to_end_project_lifecycle_cli(tmp_path: Path, monkeypatch: pytest.Mo
     assert rds_cli.main(["frontier", "check", "--query", "soft trust region", "--root", str(proj), "--json"]) == 0
     chk = json.loads(capsys.readouterr().out)
     assert len(chk["external_matches"]) == 1
-
-    assert rds_cli.main(["timeline", "add", "E2E smoke passed", "--track", "e2e", "--scope", "project", "--root", str(proj)]) == 0
-    capsys.readouterr()
-    assert rds_cli.main(["timeline", "show", "--root", str(proj), "--json"]) == 0
-    tl = json.loads(capsys.readouterr().out)
-    assert any("E2E smoke passed" in e["summary"] for e in tl["events"])
 
     # 3. plain chat checker + verify --json (rejects empty project, passes once program.json exists) + doctor --json
     chat_f = tmp_path / "reply.md"

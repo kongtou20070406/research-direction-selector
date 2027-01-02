@@ -30,7 +30,7 @@ from typing import Any
 from rds.compute import swarm_store as _swarm_store
 from rds.kernel import state as _state
 from rds.kernel import workspace as _ws
-from rds.memory import telemetry as _tel
+from rds.memory import obelisk as _tel
 from rds.memory import tracekb as _kb
 from rds.solve import audit as _audit
 from rds.solve import formal as _formal
@@ -74,7 +74,7 @@ def load_runtime_adapters(overrides: dict[str, Any] | None = None) -> dict[str, 
         "paper_gate": _try_import("rds.doc.gate"),
         "narrative": _try_import("rds.doc.audit_narrative"),
         "plain_check": types.SimpleNamespace(main=dcli.main_plain) if (dcli and hasattr(dcli, "main_plain")) else _try_import("rds.doc.audit_plain"),
-        "polish_diff": _try_import("rds.doc.audit_behavior"),
+        "polish_diff": _try_import("rds.doc.audit_prose"),
         "causal_prefix": _try_import("rds.doc.audit_prefix"),
         "human_doc": _try_import("rds.doc.audit_prose"),
         "paper_cockpit": paper_basis,

@@ -190,12 +190,11 @@ def _spawn_detached(hub_dir, vault, args, *, script_path: Path | None = None, da
 
 
 def _daemon_watch_mtimes(hub_script: Path | None = None) -> dict[str, int]:
-    colab_dir, hub_pkg = Path(__file__).resolve().parent, OPS_DIR / "hub"
+    colab_dir = Path(__file__).resolve().parent
     files = (
         Path(hub_script).resolve() if hub_script is not None else (OPS_DIR / "colab_hub.py"),
         colab_dir / "state.py", colab_dir / "jobs.py", colab_dir / "plan.py", colab_dir / "runtime.py", colab_dir / "cli.py",
-        hub_pkg / "collector.py", hub_pkg / "markdown.py", hub_pkg / "format.py",
-        OPS_DIR / "colab_runtime.py", OPS_DIR / "research_hub.py",
+        OPS_DIR / "colab_runtime.py",
     )
     snap: dict[str, int] = {}
     for p in files:
@@ -360,22 +359,11 @@ def render_board(vault, state, running, *, now_fn=None, probe_local_fn=None, ren
         "cooldowns": state.get("cooldowns") or [], "unmanaged_vms": state.get("unmanaged_vms") or [],
         "orphans": state.get("orphans") or [], "jobs": job_rows,
     }
-    html_mode = rds_profile.profile_str("dashboard_format", "").lower() == "html" or (
-        (vault_path / "00-科研指挥台.html").is_file() and not (vault_path / BOARD).is_file()
-    )
+    del render_dashboard
     data_dir = vault_path / "知识库" / "_数据"
-    if html_mode or data_dir.is_dir():
+    if data_dir.is_dir():
         _state._write_atomic(data_dir / "colab_hub_state.json", json.dumps(state_json, ensure_ascii=False, indent=2) + "\n")
-    if html_mode:
-        if render_dashboard:
-            try:
-                from extras.ops.hub import collector as _hub_col  # noqa: PLC0415
-
-                _hub_col.write_dashboard(vault_path, html_only=True)
-            except (OSError, ValueError, RuntimeError, ImportError) as exc:
-                print(f"[colab_hub] hub refresh skipped: {exc}", file=sys.stderr)
-    else:
-        _state._write_atomic(vault_path / BOARD, "\n".join(lines) + "\n")
+    _state._write_atomic(vault_path / BOARD, "\n".join(lines) + "\n")
 
 
 def _install_daemon(args, hub_dir, vault, *, script_path=None):

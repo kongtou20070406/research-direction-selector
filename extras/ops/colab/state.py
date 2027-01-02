@@ -15,7 +15,7 @@ OPS_DIR = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from rds.compute import fleet as _fleet, hardware as _hw  # noqa: E402
+from rds.compute import hardware as _hw  # noqa: E402
 from rds.kernel import fs as _kfs, profile as rds_profile  # noqa: E402
 from . import plan as _plan, runtime as colab_runtime  # noqa: E402
 
@@ -249,7 +249,7 @@ def _db(hub_dir):
 
 
 def read_hub_snapshot(hub_dir: Path | None = None, *, job_limit: int = 24) -> dict:
-    """Strictly read-only snapshot of `hub.db` for `hub/collector.py` and `rds.compute.fleet` (never creates DB)."""
+    """Strictly read-only snapshot of `hub.db` (never creates DB)."""
     resolved = Path(hub_dir) if hub_dir is not None else rds_profile.resolve_colab_hub_dir()
     db_path = resolved / "hub.db"
     counts = {"running": 0, "queued": 0, "done": 0, "failed": 0}
@@ -418,7 +418,7 @@ def _local_pool_owner(db, hub_dir=None):
 
 def _fleet_lease_ctx():
     try:
-        return _fleet, _fleet._default_lease_path()
+        return _hw, _hw._default_lease_path()
     except Exception:
         return None, None
 

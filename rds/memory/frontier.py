@@ -1,4 +1,4 @@
-"""Dual-track External Frontier Radar & Rolling Internal Timeline (`rds frontier` / `rds timeline`).
+"""External Frontier Radar & Anti-Reinvention Checker (`rds frontier`).
 
 Keeps `max_module_scc == 1`: depends only on `rds.kernel.{fs,profile,workspace}` and stdlib
 (plus optional injected `kb_search_fn` / `tracekb_hint_fn` for anti-reinvention checks).
@@ -6,12 +6,9 @@ Keeps `max_module_scc == 1`: depends only on `rds.kernel.{fs,profile,workspace}`
 
 from __future__ import annotations
 
-import argparse
-import contextlib
 import datetime as _dt
 import json
 import re
-import sqlite3
 import subprocess
 import sys
 import urllib.error
@@ -28,7 +25,6 @@ from rds.kernel import profile as _profile  # noqa: E402
 from rds.kernel import workspace as _ws  # noqa: E402
 
 VALID_IMPACTS = ("anchor", "threat", "dead_end", "reuse", "gap")
-VALID_KINDS = ("pivot", "result", "paper", "dead_end", "milestone")
 DEFAULT_STALE_DAYS = 14
 _ARXIV_ID_RE = re.compile(r"(?:arxiv[:/\s]+)?(?<!\d)(\d{4}\.\d{4,5})(?:v\d+)?(?!\d)", re.I)
 _DOI_RE = re.compile(r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)(10\.\d{4,9}/[^\s,;\"'<>]+)", re.I)
@@ -77,18 +73,8 @@ def discover_frontier_files(project_root: Path | None = None, *, profile: dict[s
     return out
 
 
-def discover_timeline_files(project_root: Path | None = None, *, profile: dict[str, Any] | None = None) -> list[Path]:
-    out: list[Path] = []
-    if project_root is not None and (p := Path(project_root).expanduser().resolve() / ".rds" / "timeline.jsonl").is_file():
-        out.append(p)
-    if (vdata := _vault_data_dir(profile)) is not None and (vp := vdata / "timeline.jsonl").is_file():
-        if vp.resolve() not in {x.resolve() for x in out}:
-            out.append(vp)
-    return out
-
-
-def default_write_target(kind: str, *, project_root: Path | None = None, scope: str = "auto", profile: dict[str, Any] | None = None) -> Path:
-    fname = "frontier.jsonl" if kind == "frontier" else "timeline.jsonl"
+def default_write_target(kind: str = "frontier", *, project_root: Path | None = None, scope: str = "auto", profile: dict[str, Any] | None = None) -> Path:
+    fname = "frontier.jsonl" if kind == "frontier" else f"{kind}.jsonl"
     vdata = _vault_data_dir(profile)
     if scope == "vault" and vdata is not None:
         return vdata / fname
@@ -260,21 +246,6 @@ def add_frontier_entry(
 
     _update_jsonl_locked(target, _upsert)
     _maybe_capture_frontier_link(target, entry)
-    return entry
-
-
-def add_timeline_entry(target: Path, *, summary: str, track: str = "global", kind: str = "milestone", ref: str = "", ts: str = "") -> dict[str, Any]:
-    if kind not in VALID_KINDS:
-        raise ValueError(f"invalid kind {kind!r}; expected one of {VALID_KINDS}")
-    now_s = (ts or _dt.datetime.now().strftime("%Y-%m-%d %H:%M")).strip()
-    entry = {"ts": now_s, "track": (track or "global").strip(), "kind": kind, "summary": summary.strip(), "ref": ref.strip()}
-
-    def _append_unique(existing: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-        if any(str(r.get("ts") or "") == now_s and str(r.get("track") or "") == entry["track"] and str(r.get("summary") or "") == entry["summary"] for r in existing):
-            return None
-        return [*existing, entry]
-
-    _update_jsonl_locked(target, _append_unique)
     return entry
 
 
@@ -475,88 +446,6 @@ def scan_external_frontier(
     return {"query": query, "toolkits": list(eff_tk), "days": days, "backend": backend, "error": error, "fetched_total": len(papers), "new_count": len(unseen), "new_papers": unseen[:max_papers], "known_total": len(known)}
 
 
-def _recent_colab_events(hours: int = 48, *, hub_home: Path | None = None) -> list[dict[str, Any]]:
-    base = _profile.resolve_colab_hub_dir(hub_home)
-    if not (db_path := base / "hub.db").is_file():
-        return []
-    cutoff = (_dt.datetime.now() - _dt.timedelta(hours=max(1, hours))).strftime("%Y-%m-%d %H:%M")
-    out: list[dict[str, Any]] = []
-    try:
-        with contextlib.closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT name, project, status, COALESCE(NULLIF(allocated_gpu, ''), gpus) AS gpu, "
-                "COALESCE(NULLIF(finished_at, ''), NULLIF(started_at, ''), created_at) AS ts, last_note FROM jobs ORDER BY ts DESC LIMIT 20"
-            ).fetchall()
-            for r in rows:
-                ts_s = str(r["ts"] or "")[:16].replace("T", " ")
-                if ts_s and ts_s < cutoff:
-                    continue
-                st = str(r["status"] or "").lower()
-                out.append({"ts": ts_s, "source": "colab", "track": str(r["project"] or "compute"), "kind": st, "summary": f"{r['name']} ({r['gpu'] or 'GPU'}) -> {st}" + (f": {str(r['last_note'])[:60]}" if r["last_note"] else "")})
-    except sqlite3.Error:
-        return []
-    return out
-
-
-def _load_latest_timeline_digest(project_root: Path | None, profile: dict[str, Any] | None) -> dict[str, Any] | None:
-    cands: list[Path] = []
-    if project_root is not None:
-        cands.append(Path(project_root).expanduser().resolve() / ".rds" / "timeline_digest_last.json")
-    if (vdata := _vault_data_dir(profile)) is not None:
-        cands.extend([vdata / "timeline_digest_last.json", vdata.parent.parent / ".rds" / "timeline_digest_last.json"])
-    best: tuple[float, dict[str, Any]] | None = None
-    for p in cands:
-        if not p.is_file():
-            continue
-        obj = _fs.read_json_safe(p)
-        if isinstance(obj, dict) and isinstance(obj.get("digest"), dict):
-            mt = p.stat().st_mtime
-            if best is None or mt > best[0]:
-                best = (mt, obj)
-    return best[1] if best else None
-
-
-def build_timeline(
-    project_root: Path | None = None, *, profile: dict[str, Any] | None = None,
-    hours: int = 72, frontier_days: int = 90, limit: int = 12, hub_home: Path | None = None,
-    include_artifacts: bool = True,
-) -> dict[str, Any]:
-    root = Path(project_root).expanduser().resolve() if project_root is not None else None
-    now_dt = _dt.datetime.now()
-    cutoff_int = (now_dt - _dt.timedelta(hours=max(1, hours))).strftime("%Y-%m-%d %H:%M")
-    cutoff_ext = (_dt.date.today() - _dt.timedelta(days=max(1, frontier_days))).isoformat()
-    events: list[dict[str, Any]] = []
-    for r in load_jsonl(discover_timeline_files(root, profile=profile)):
-        if (ts_s := str(r.get("ts") or "")[:16]) and ts_s >= cutoff_int:
-            events.append({"ts": ts_s, "source": "timeline", "track": str(r.get("track") or "project"), "kind": str(r.get("kind") or "milestone"), "summary": str(r.get("summary") or ""), "ref": str(r.get("ref") or "")})
-    f_fresh = frontier_freshness(root, profile=profile)
-    ext_entries = load_frontier(root, profile=profile)
-    for f in ext_entries:
-        fdate = str(f.get("date") or "")[:10]
-        if max(fdate, str(f.get("recorded_at") or fdate)[:10]) >= cutoff_ext:
-            events.append({"ts": f"{fdate or str(f.get('recorded_at') or '')[:10]} 00:00", "source": "external_frontier", "track": str(f.get("track") or "global"), "kind": "paper", "summary": f"[{f.get('impact') or 'anchor'}] {f.get('id')} {f.get('title')} — {f.get('finding')}"[:220], "ref": str(f.get("url") or f.get("id") or "")})
-    if include_artifacts and root is not None:
-        from rds.kernel import status as _status
-
-        try:
-            fresh = _status.scan_freshness(root, profile=profile)
-        except Exception:
-            fresh = {}
-        for art in (fresh.get("newer_artifacts") or [])[:6] if isinstance(fresh, dict) else []:
-            if isinstance(art, dict) and (ts_a := str(art.get("mtime") or "")[:16]):
-                events.append({"ts": ts_a, "source": "artifact", "track": root.name, "kind": "result", "summary": str(art.get("path") or art.get("name") or "")[:180], "ref": str(art.get("path") or "")})
-    events.extend(_recent_colab_events(hours=min(hours, 48), hub_home=hub_home))
-    ext_ev = sorted([e for e in events if e.get("source") == "external_frontier"], key=lambda e: str(e.get("ts") or ""), reverse=True)
-    int_ev = sorted([e for e in events if e.get("source") != "external_frontier"], key=lambda e: str(e.get("ts") or ""), reverse=True)
-    ext_cap = min(len(ext_ev), max(2, limit // 3)) if limit >= 3 else min(len(ext_ev), limit)
-    picked = int_ev[: max(0, limit - ext_cap)] + ext_ev[:ext_cap]
-    if len(picked) < limit:
-        picked.extend((int_ev[max(0, limit - ext_cap) :] + ext_ev[ext_cap:])[: limit - len(picked)])
-    picked.sort(key=lambda e: str(e.get("ts") or ""), reverse=True)
-    return {"generated_at": now_dt.strftime("%Y-%m-%d %H:%M"), "frontier_freshness": f_fresh, "external_entries": ext_entries[:12], "digest": _load_latest_timeline_digest(root, profile), "events": picked[:limit]}
-
-
 def _score_tokens(query: str, text: str) -> int:
     q_toks = {t.lower() for t in _TOKEN_RE.findall(query or "") if len(t) >= 2}
     low = (text or "").lower()
@@ -609,27 +498,3 @@ def check_anti_reinvention(
     elif f_fresh["stale"]:
         advisories.append(f"STALE_FRONTIER: external frontier log is {f_fresh['age_days']}d old (>{f_fresh['stale_days']}d)")
     return {"query": query, "frontier_freshness": f_fresh, "external_matches": [x[1] for x in ext_hits[:5]], "internal_kb_matches": kb_hits, "tracekb_hints": tk_hints, "existing_scripts": [x[1] for x in reusable[:8]], "advisories": advisories}
-
-
-def main_timeline(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="rds timeline", description="Rolling 72h dual-track frontier + internal timeline.")
-    sub = ap.add_subparsers(dest="cmd")
-    p_show = sub.add_parser("show"); p_show.add_argument("--root", type=Path, default=None); p_show.add_argument("--hours", type=int, default=72); p_show.add_argument("--limit", type=int, default=12); p_show.add_argument("--json", action="store_true")
-    p_add = sub.add_parser("add"); p_add.add_argument("summary"); p_add.add_argument("--track", default="global"); p_add.add_argument("--kind", choices=VALID_KINDS, default="milestone"); p_add.add_argument("--ref", default=""); p_add.add_argument("--ts", default=""); p_add.add_argument("--scope", choices=("auto", "vault", "project"), default="auto"); p_add.add_argument("--root", type=Path, default=None)
-    raw = list(sys.argv[1:] if argv is None else argv)
-    if not raw or raw[0].startswith("-"):
-        raw = ["show", *raw]
-    args = ap.parse_args(raw)
-    if args.cmd == "add":
-        tgt = default_write_target("timeline", project_root=args.root, scope=args.scope)
-        ent = add_timeline_entry(tgt, summary=args.summary, track=args.track, kind=args.kind, ref=args.ref, ts=args.ts)
-        print(f"TIMELINE SAVED -> {tgt} ({ent['ts']} {ent['track']})")
-        return 0
-    res = build_timeline(args.root or Path.cwd(), hours=args.hours, limit=args.limit)
-    if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-    else:
-        print(f"RDS TIMELINE (last {args.hours}h · {len(res['events'])} events)")
-        for ev in res["events"]:
-            print(f"  - [{ev['ts']}] ({ev['source']}/{ev['track']}) {ev['summary']}")
-    return 0

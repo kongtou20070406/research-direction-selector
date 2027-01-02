@@ -15,7 +15,7 @@ if str(SCRIPTS) not in sys.path:
 
 import rds_cli  # noqa: E402
 from rds.solve import sim as sim  # noqa: E402
-import rds_resources as rres  # noqa: E402
+from rds.compute import hardware as rhw  # noqa: E402
 from rds.kernel import state as rsp  # noqa: E402
 from rds.solve import supervisor as rsv  # noqa: E402
 from rds.kernel import workspace as rtk  # noqa: E402
@@ -57,30 +57,19 @@ def test_rds_ops_sim_pin_decide_and_gpu_pause_cli_entrypoints(tmp_path: Path, ca
     assert rc_rec == 0 and "pure_math_lean" in rec_out["recovery_header"]
     assert "Zero sorryAx in kernel" in rec_out["recovery_header"]
 
-    # `rds decide` works at top level without `paper/` and blocks bash double-quoted PS $var
-    rc_dec = rds_cli.main([
-        "decide", "Run 3-min small-N counterexample check",
-        "--target", str(tmp_path), "--chosen", "cpu_probe", "--falsify-line", "no counterexample up to N=12", "--json",
-    ])
-    dec_out = json.loads(capsys.readouterr().out)
-    assert rc_dec == 0 and dec_out["verdict"] == "AUTONOMOUS_EXECUTE"
-
+    # Shell hygiene blocks bash double-quoted PS $var (standalone `rds decide` CLI retired in PR #551)
     bad_sh = rsv.check_shell_command_hygiene('bash -lc "echo $HOME_VAR && python run.py"')
     good_sh = rsv.check_shell_command_hygiene("bash -lc 'echo $HOME_VAR && python run.py'")
     assert bad_sh["ok"] is False and bad_sh["code"] == "SHELL_UNESCAPED_VAR_IN_BASH_QUOTES"
     assert good_sh["ok"] is True
 
-    # `rds resources pause` / `resume` desktop-safe CUDA drain toggle (isolated HOME)
+    # Local desktop-safe GPU pause toggle via `rds.compute.hardware.cli_resources_local` (isolated HOME)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    rc_p = rds_cli.main(["resources", "pause", "--reason", "gaming", "--json"])
+    rc_p = rhw.cli_resources_local(["pause", "--reason", "gaming", "--json"])
     p_out = json.loads(capsys.readouterr().out)
     assert rc_p == 0 and p_out["paused"] is True and p_out["reason"] == "gaming"
-    assert rres.get_local_gpu_pause()["paused"] is True
-    from rds.compute import fleet as rcf
-    fake_fleet = [{"name": "local", "reachable": True, "dedicated": False, "cpu_logical": 16, "ram_total_gb": 64.0, "ram_avail_gb": 48.0, "guard": {"min_free_vram_gb": 4.0, "vram_fraction": 0.75}, "gpus": [{"index": 0, "name": "RTX 5090", "total_vram_gb": 32.0, "free_vram_gb": 30.0, "used_vram_gb": 0.5, "util_pct": 2.0, "active_apps": []}]}]
-    pf_paused = rcf.preflight_compute(min_vram_gb=8.0, gpus_needed=1, reserve=False, fleet_override=fake_fleet, lease_path=tmp_path / "leases.json")
-    assert pf_paused["ok"] is False and any("paused for desktop/gaming" in c for c in pf_paused["conflicts"])
-    rc_r = rds_cli.main(["resources", "resume", "--json"])
+    assert rhw.get_local_gpu_pause()["paused"] is True
+    rc_r = rhw.cli_resources_local(["resume", "--json"])
     r_out = json.loads(capsys.readouterr().out)
     assert rc_r == 0 and r_out["paused"] is False
 

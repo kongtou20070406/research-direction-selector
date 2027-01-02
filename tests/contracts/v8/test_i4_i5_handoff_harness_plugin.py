@@ -248,15 +248,10 @@ def test_live_harness_adapter_acp_official_only_and_slim_mcp() -> None:
     src = Path(harness.__file__).read_text(encoding="utf-8")
     assert "agy-cli/gemini-" not in src, "Official-only policy: agy-cli/gemini-* must not be routed on pi"
 
-    # 3. Slim 4-tool MCP (<= 1,280B serialized each) + full 17-tool MCP
-    assert hasattr(swarm_iface, "SLIM_TOOL_SPECS")
-    assert hasattr(swarm_iface, "TOOL_SPECS")
-    slim_names = {t["name"] for t in swarm_iface.SLIM_TOOL_SPECS}
-    assert slim_names == SLIM_MCP_TOOLS, slim_names
-    for tool in swarm_iface.SLIM_TOOL_SPECS:
-        raw_b = len(json.dumps(tool, ensure_ascii=False).encode("utf-8"))
-        assert raw_b <= 1_280, f"Slim MCP tool {tool['name']} schema {raw_b}B > 1,280B"
-    assert len(swarm_iface.TOOL_SPECS) == 17
+    # 3. Legacy 17-tool / stdio MCP server retired in PR #551; SERVER_INFO + CLI/_rpc dispatcher survive
+    assert isinstance(getattr(swarm_iface, "SERVER_INFO", None), dict)
+    assert swarm_iface.SERVER_INFO.get("name") == "rds-swarm"
+    assert callable(getattr(swarm_iface, "_dispatch_verb", None))
 
 
 def test_live_session_start_wake_and_pre_invocation_noop() -> None:

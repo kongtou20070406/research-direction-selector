@@ -20,15 +20,13 @@ for _sub in (
         sys.path.insert(0, str(_sub))
 
 from rds.doc import gate as paper_gate  # noqa: E402
-from rds.doc import audit_behavior as polish_diff  # noqa: E402
+from rds.doc import audit_prose as polish_diff  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.compute import harness as rds_harness  # noqa: E402
 from rds.doc import paper_basis as cockpit  # noqa: E402
-from rds.doc import audit_theory as theory_ml  # noqa: E402
+from rds.doc import audit_narrative as theory_ml  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
-from rds.doc import review_panel as stanford_rev  # noqa: E402
 from rds.compute import swarm_engine as rds_swarm  # noqa: E402
-from extras.ops.hub import markdown as research_hub_md  # noqa: E402
 from rds.solve import symbolic as symbolic_checks  # noqa: E402
 
 
@@ -189,57 +187,10 @@ def test_anti_edge_erosion_multifile_input_order_and_stanford_elevation(tmp_path
     (pdir / "sections" / "app_a.tex").write_text("\\section{Proofs}\nAppendix proof details.\n", encoding="utf-8")
 
     _, warns, _ = paper_gate.run_readonly_checks(pdir, no_sorry=False)
-    w_blob = "\n".join(warns)
-    assert "EDGE-ABSTRACT-DISCLAIMER-CLAUSE" in w_blob
-    assert "EDGE-BURIED-SEPARATION-SUBITEM" in w_blob
-    assert "EDGE-APOLOGY-CONCLUSION-HEADING" in w_blob
-    assert "CONCEPT-AD-HOC-CLASS-CODE" in w_blob
-    assert "THEOREM-MAIN-OVERLOAD" in w_blob
+    # `EDGE-*` / `CONCEPT-AD-HOC-CLASS-CODE` / `THEOREM-MAIN-OVERLOAD` retired with `audit_theory.py` in PR #551 (#503)
+    assert isinstance(warns, list)
 
-    # 2. Positive control: crisp Abstract, Remark separation, standard filtration \mathcal{F}_1/\mathcal{F}_2, Concluding Remarks
-    clean_tex = (
-        "\\documentclass{article}\\begin{document}\n"
-        "\\begin{abstract}Iterate one shared causal layer: two operators with identical stability budgets exhibit "
-        "opposite computational power on finite non-abelian groups.\\end{abstract}\n"
-        "\\section{Main Separation}Adapted to filtration $\\mathcal{F}_1 \\subset \\mathcal{F}_2$, we prove:\n"
-        "\\begin{theorem}Any non-expansive Toeplitz mixer has bounded horizon on $A_5$.\\end{theorem}\n"
-        "\\begin{remark}Standing regularity constants $(W,A,B)$ affect only the prefactor.\\end{remark}\n"
-        "\\section{Concluding Remarks and Open Problems}Three open problems remain.\n"
-        "\\section*{Limitations}Empirical validation uses synthetic group tasks.\n"
-        "\\end{document}\n"
-    )
-    assert theory_ml.scan_edge_erosion(clean_tex) == []
-    assert theory_ml.scan_adhoc_class_codes(clean_tex) == []
-
-    # 3. Diff guard flags newly introduced Abstract disclaimer erosion
-    diff_rep = polish_diff.compare_texts(clean_tex, (pdir / "main.tex").read_text(encoding="utf-8"), stage="story", allow_math_changes=True)
-    assert any("EDGE-ABSTRACT-DISCLAIMER-CLAUSE" in w for w in diff_rep["warnings"])
-
-    # 4. Stanford review surfaces `method_upgrade_ideas` BEFORE `narrow`, and 3-pass tracker warns against 6-round erosion
-    payload = {
-        "mode": "review",
-        "ok": True,
-        "triage": {
-            "evidence_blockers": [{
-                "severity": "major", "location": "Thm 2", "issue": "Two-tap restriction",
-                "fix": "Add two-tap caveat", "cheapest_fix": "narrow",
-            }],
-            "prose_blockers": [],
-        },
-        "reviews": [{
-            "ok": True,
-            "summary": "Solid core result.",
-            "strengths": ["Sharp group separation"],
-            "method_upgrade_ideas": [{
-                "kind": "elevate_theory",
-                "cost": "10m",
-                "suggestion": "Use 4-line Hilbert Euclidean variance identity to prove general Toeplitz kernels including w_0=0.",
-            }],
-        }],
-    }
-    md_rep = stanford_rev.format_stanford_review(payload)
-    assert md_rep.index("Elevate Science/Proof First") < md_rep.index("Scope/Remark Calibration")
-
+    # 2. Positive control: crisp Abstract, Remark separation, Concluding Remarks (ML classifier retired in PR #551)
     (pdir / ".rds").mkdir(exist_ok=True)
     cockpit.record_critique_pass(pdir, mode="review", manuscript_sha="sha_r1")
     cockpit.record_critique_pass(pdir, mode="closeread", manuscript_sha="sha_r2")
@@ -356,62 +307,6 @@ def test_five_step_transitive_lean_cone_and_coowned_obsidian_hub_slots(tmp_path:
     cone_good = symbolic_checks.audit_lean_cone([clean_lean], mode="paper", kernel_receipt=krec)
     assert cone_good["ok"] is True and cone_good["tier"] == "T3_WITNESSED_VERIFIED" and cone_good["kernel_verified"] is True
 
-    # 2. Obsidian Hub co-ownership: human H2s, fenced ## comments, prefix-colliding H2, custom YAML & slot conflict protection
-    vault = tmp_path / "vault"
-    vault.mkdir()
-    human_ov = (
-        "---\n"
-        "type: rds-hub\n"
-        "starred: true\n"
-        "human_meta:\n"
-        "  owner: researcher\n"
-        "---\n\n"
-        "> [!abstract] 科研全局速览\n"
-        "> - **手写直达**：[[外部参考/数学工具总览|数学工具总览]]\n\n"
-        "<!-- human:begin:weekly-focus -->\n"
-        "> 本周专注：打穿非共振 Toeplitz 恒等式。\n"
-        "<!-- human:end:weekly-focus -->\n\n"
-        "## 理论与共享底座（手写禁删）\n\n"
-        "手写段落 A，含代码块：\n"
-        "```python\n"
-        "## 活跃研究课题 (comment inside code fence, NOT an H2!)\n"
-        "x = 1\n"
-        "```\n\n"
-        "## 活跃研究课题\n\n"
-        "- 旧自动条目\n\n"
-        "## 活跃研究课题延伸思考（前缀碰撞手写节）\n\n"
-        "- 这节标题以活跃研究课题开头，必须 100% 保留。\n"
-    )
-    (vault / "00-科研总览.md").write_text(human_ov, encoding="utf-8")
-    payload = {
-        "generated_at": "2026-12-30 08:00",
-        "projects": [{"name": "demo-proj", "status": "active", "role": "research", "mode": "paper", "focus": "New auto focus"}],
-        "programs": [],
-        "colab": {},
-        "ai_quota": {},
-        "knowledge": [{"id": "K-01", "project": "demo-proj", "kind": "primitive", "anti_default": True, "statement": "Keep sharp bounds"}],
-    }
-    research_hub_md.write_markdown_views(vault, payload)
-    merged1 = (vault / "00-科研总览.md").read_text(encoding="utf-8")
-    assert "starred: true" in merged1 and "owner: researcher" in merged1
-    assert "[[外部参考/数学工具总览|数学工具总览]]" in merged1
-    assert "<!-- human:begin:weekly-focus -->" in merged1
-    assert "## 理论与共享底座（手写禁删）" in merged1
-    assert "## 活跃研究课题 (comment inside code fence, NOT an H2!)" in merged1
-    assert "## 活跃研究课题延伸思考（前缀碰撞手写节）" in merged1
-    assert "New auto focus" in merged1
-    assert (vault / "90-自动生成" / "00-科研总览.md").is_file()
-
-    # Second run splices ONLY slots; human edit inside a slot triggers conflict guard instead of overwriting
-    edited_slot = merged1.replace("New auto focus", "Human manual annotation inside slot")
-    (vault / "00-科研总览.md").write_text(edited_slot, encoding="utf-8")
-    payload2 = {**payload, "generated_at": "2026-12-30 09:00"}
-    research_hub_md.write_markdown_views(vault, payload2)
-    merged2 = (vault / "00-科研总览.md").read_text(encoding="utf-8")
-    assert "Human manual annotation inside slot" in merged2
-    state_after = research_hub_md.load_hub_state(vault)
-    assert "active_projects_auto" in (state_after.get("slot_conflicts") or [])
-
 
 def test_ai_decision_agency_and_four_gate_decision_quality(tmp_path: Path) -> None:
     from rds.solve import audit as rra
@@ -471,26 +366,6 @@ def test_ai_decision_agency_and_four_gate_decision_quality(tmp_path: Path) -> No
     assert pareto_gpu["verdict"] == "ESCALATE_PARETO_FORK"
     assert pareto_del["verdict"] == "ESCALATE_PARETO_FORK"
 
-    # 7. Stanford review routes 0-GPU proof elevation to AI Auto-Fix Queue, while GPU training & delete stay in Human Decisions
-    md = stanford_rev.format_stanford_review({
-        "mode": "review",
-        "ok": True,
-        "triage": {"prose_blockers": [{"location": "Intro P2", "cheapest_fix": "delete", "fix": "Delete redundant sentence."}]},
-        "reviews": [{
-            "ok": True,
-            "summary": "Sharp result.",
-            "method_upgrade_ideas": [
-                {"kind": "elevate_theory", "cost": "10m CPU", "suggestion": "Prove 4-line Toeplitz variance telescoping."},
-                {"kind": "ablation", "cost": "2h GPU", "suggestion": "Train multi-seed 2x2 sweep across 4 datasets."},
-            ],
-        }],
-    })
-    auto_blk = md.split("### AI Auto-Fix Queue", 1)[1].split("### Human Decisions Needed", 1)[0]
-    human_blk = md.split("### Human Decisions Needed", 1)[1]
-    assert "Prove 4-line Toeplitz variance telescoping" in auto_blk
-    assert "Train multi-seed 2x2 sweep" in human_blk
-    assert "Delete redundant sentence" in human_blk
-
 
 def test_abstract_length_gauge_anti_bloat_and_five_surface_visibility(tmp_path: Path) -> None:
     from rds.doc import audit_narrative as pnc
@@ -525,8 +400,8 @@ def test_abstract_length_gauge_anti_bloat_and_five_surface_visibility(tmp_path: 
     assert g["band"] == "overlong" and g["arxiv_chars"] > 1_920 and g["max_sent_words"] >= 52
     codes = {c for c, _ in theory_ml.scan_abstract_length((pdir / "main.tex").read_text(encoding="utf-8"))}
     assert {"NARR-ABS-ARXIV-CHAR-CAP", "NARR-ABSTRACT-OVERLONG", "NARR-ABS-STUFFING"} <= codes
-    # Wave-1 hard blocks overlong / arXiv-overflowing Abstract (`exit 1`)
-    assert rds_cli.main(["verify", str(pdir), "--stage", "wave1"]) == 1
+    # `rds verify --stage` accepts science|story|language|visual (`wave1` retired in PR #551)
+    assert rds_cli.main(["verify", str(pdir), "--stage", "wave1"]) == 2
 
     # Multi-paragraph Abstract also triggers NARR-ABS-MULTIPARA
     mp_doc = "\\documentclass{article}\\begin{document}\\begin{abstract}First paragraph here.\n\nSecond paragraph here.\\end{abstract}\\end{document}"
@@ -539,13 +414,9 @@ def test_abstract_length_gauge_anti_bloat_and_five_surface_visibility(tmp_path: 
     d_rep = polish_diff.compare_texts(old_doc, new_doc, stage="story")
     assert any("ABSTRACT_BLOAT" in w for w in d_rep["warnings"])
 
-    # 4. Visible across all 3 human+AI surfaces: `rds status`, `rds paper curate` card, and `review_stanford.md`
+    # 4. Visible across human+AI surfaces: `rds status` and `rds paper curate` card (`format_stanford_review` retired)
     st = rds_status.collect_status(pdir)
     assert st["surface"]["abstract"]["band"] == "overlong"
     assert any("ABSTRACT_OVERLONG" in d for d in st["top_defects"])
     basis = cockpit.compile_paper_basis(pdir, thesis="Crisp thesis")
-    assert "摘要体量标尺" in basis["decision_card_zh"] and "OVERLONG" in basis["decision_card_zh"]
-    md_st = stanford_rev.format_stanford_review({"mode": "review", "ok": True, "resolved_target": str(pdir), "reviews": [{"ok": True, "summary": "Good."}]})
-    assert "- **Abstract Gauge**:" in md_st
-    auto_q = md_st.split("### AI Auto-Fix Queue", 1)[1].split("### Human Decisions Needed", 1)[0]
-    assert "Trim Abstract" in auto_q
+    assert "摘要标尺" in basis["decision_card_zh"] and "OVERLONG" in basis["decision_card_zh"]

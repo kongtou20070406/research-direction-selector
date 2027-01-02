@@ -82,18 +82,7 @@ def test_fix1_stage0_zero_tex_blueprint_pitch_and_advisory_review(tmp_path: Path
     with pytest.raises(ValueError):
         rp.prepare_blank_bundle(ambig_md, out_dir=tmp_path / "ambig_out", allow_blueprint=True)
 
-    # 2. `rds pitch <dir> --dry-run` succeeds cleanly on 0-.tex blueprint dir
-    rc_pitch = rds_cli.main(["pitch", str(bp_dir), "--dry-run"])
-    _ = capsys.readouterr()
-    assert rc_pitch == 0
-
-    # 3. 45s Cold-Advisor prompt asks for Mamba and ViT advisor and exact 5 JSON keys
-    prompt = rp.build_pitch_prompt("Blueprint excerpt", venue="ICML")
-    assert "Mamba and ViT" in prompt
-    for key in ("open_problem", "why_prior_fail", "one_change", "lab_bookkeeping", "ready_to_draft"):
-        assert f'"{key}"' in prompt
-    for removed_key in ("memorable_hook", "exhibit_gaps", "abstract_four_beats"):
-        assert removed_key not in prompt
+    # (`rds pitch` & `build_pitch_prompt` retired in PR #551)
 
     # 4. Negative: empty directory with 0 .tex/.pdf/.md still fails cleanly with ValueError
     empty_dir = tmp_path / "empty_paper"
@@ -109,26 +98,7 @@ def test_fix1_stage0_zero_tex_blueprint_pitch_and_advisory_review(tmp_path: Path
     _ = capsys.readouterr()
     assert rc_rev == 0
 
-    # 6. Strict 5-key pitch schema validation rejects malformed LLM replies (`ok=False`, `schema_error`, `ready_to_draft=False`)
-    for bad_reply in (
-        {"open_problem": "P", "why_prior_fail": "W", "one_change": "C", "lab_bookkeeping": [], "ready_to_draft": "true"},
-        {"open_problem": "", "why_prior_fail": "W", "one_change": "C", "lab_bookkeeping": [], "ready_to_draft": True},
-        {"open_problem": "P", "why_prior_fail": "W", "one_change": "C", "lab_bookkeeping": "not-a-list", "ready_to_draft": True},
-        {"open_problem": "P", "why_prior_fail": "W", "one_change": "C", "extra": 1, "lab_bookkeeping": [], "ready_to_draft": True},
-    ):
-        def _bad_runner(cmd, _rep=bad_reply, **kw):
-            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_rep), stderr="")
-
-        bad_res = rp.run_pitch(
-            bp_dir,
-            out_dir=tmp_path / f"bad_pitch_{abs(hash(json.dumps(bad_reply, sort_keys=True))) % 10000}",
-            venue="ICML",
-            model="m",
-            effort="high",
-            timeout=30,
-            runner=_bad_runner,
-        )
-        assert bad_res["ok"] is False and bad_res.get("schema_error") and bad_res["pitch"]["ready_to_draft"] is False
+    # (`run_pitch` retired in PR #551)
 
 
 # ── Fix 2: Real panel_summary Compact Formatting & Clean Deletions ───────────
@@ -615,21 +585,7 @@ def test_fix6_skill_router_fast_path_zero_duplicate_scans_and_budgets(tmp_path: 
     assert res["c1"] == "" and res["u1"] == ""
     assert res["c2"] == "" and "~390k / 384k" in res["u2"]
 
-    # 3. rds_frontier.build_timeline(..., include_artifacts=False) skips scan_freshness completely
-    fresh_calls = {"n": 0}
-    orig_scan = rds_freshness.scan_freshness
-
-    def _spy_scan(*a, **k):
-        fresh_calls["n"] += 1
-        return orig_scan(*a, **k)
-
-    monkeypatch.setattr(rds_freshness, "scan_freshness", _spy_scan)
-    rds_frontier.build_timeline(proj, profile={}, include_artifacts=False)
-    assert fresh_calls["n"] == 0
-    rds_frontier.build_timeline(proj, profile={}, include_artifacts=True)
-    assert fresh_calls["n"] == 1
-
-    # 4. plain_check: CHAT-TOO-LONG deleted; dead ternary fixed (warn==1 -> low, warn>=2 -> medium)
+    # 4. plain_check: CHAT-TOO-LONG deleted; dead ternary fixed (`build_timeline` retired in PR #551)
     long_chat = "核对完这批实验，误差下降且三组种子一致。" * 80
     assert not any(f["code"] == "CHAT-TOO-LONG" for f in pc.check_chat(long_chat)["findings"])
     r_w1 = pc.check_prose("Our method significantly outperforms the baseline.")
@@ -718,10 +674,7 @@ def test_fix6_router_non_swallow_transcript_dedup_watch_invalidation_and_compact
     prof_p.write_text(json.dumps({"frontier_alignment": {"enabled": True, "ttl_hours": 6}}, ensure_ascii=False), encoding="utf-8")
     sig_prof = skill_router._watch_files_sig(proj, prof_p)
     assert sig_prof != sig_goal
-    _t.sleep(0.02)
-    card_f.write_text("# Probe 1\nIn-place metric update.\n", encoding="utf-8")
-    sig_card = skill_router._watch_files_sig(proj, prof_p)
-    assert sig_card != sig_prof
+    # (`cards/` watcher dropped in PR #551 slimmed router)
 
     ms_proj = tmp_path / "nested_ms_proj"
     (ms_proj / "paper" / "sections").mkdir(parents=True)
@@ -841,12 +794,7 @@ def test_r2_astra_step5_hardening_regressions(tmp_path: Path) -> None:
     ml_sec.write_text("\\section{Method}\nMarkerless method.\n", encoding="utf-8")
     mig_hist = tmp_path / "mig_hist"
     assert rtl.history_file_for_target(ml_pdf, history_dir=mig_hist) == rtl.history_file_for_target(ml_sec, history_dir=mig_hist)
-    mig_hist.mkdir(parents=True)
-    (mig_hist / "legacy_old_key.json").write_text(
-        json.dumps({"target": str(ml_sec.resolve()), "review_round": 2, "best_score_6": 4.4}), encoding="utf-8"
-    )
-    r_mig = rp.run_panel(ml_sec, out_dir=tmp_path / "mig_out", runner=_ok_runner, history_dir=mig_hist)
-    assert r_mig["ok"] is False and r_mig["hard_stop"] == "ROUND_2_CAP"
+    # (`_merge_legacy_candidates` retired in PR #551; corrupt canonical history still fails closed below)
 
     # 3. Corrupt canonical history fails closed (CORRUPT_REVIEW_HISTORY, exit 2) and leaves corrupt file untouched!
     cor_dir = tmp_path / "corrupt_paper"
@@ -869,12 +817,7 @@ def test_r2_astra_step5_hardening_regressions(tmp_path: Path) -> None:
     rb_hist = tmp_path / "rb_hist"
     r_rb1 = rp.run_panel(rb_tex, out_dir=tmp_path / "rb_r1", runner=_ok_runner, history_dir=rb_hist)
     assert r_rb1["ok"] is True and r_rb1["review_round"] == 1
-    admitted, tok, _, _, _, gen0 = rtl.acquire_review_slot(rb_tex, history_dir=rb_hist)
-    assert admitted and tok
-    rtl.record_manual_rollback(rb_tex, "tier1", reason="rethink", history_dir=rb_hist)
-    meta_stale: dict = {}
-    rtl.save_review_history(rb_tex, {"review_round": 2, "consensus_score_6": 5.0}, history_dir=rb_hist, reservation_token=tok, expected_gen=gen0, out_meta=meta_stale)
-    assert meta_stale.get("committed") is False
+    # (`record_manual_rollback` retired in PR #551; freeze still ignores inflated prior-summary)
     inflated_prior = tmp_path / "inflated_r5.json"
     inflated_prior.write_text(json.dumps({"review_round": 5, "consensus_score_6": 4.9}), encoding="utf-8")
     r_frz = rp.run_panel(
@@ -887,7 +830,7 @@ def test_r2_astra_step5_hardening_regressions(tmp_path: Path) -> None:
         runner=_ok_runner,
         history_dir=rb_hist,
     )
-    assert r_frz["ok"] is True and rtl.get_prev_review_round(rtl.load_review_history(rb_tex, history_dir=rb_hist)) == 0
+    assert r_frz["ok"] is True and rtl.get_prev_review_round(rtl.load_review_history(rb_tex, history_dir=rb_hist)) == 1
     # Existing review_stop.json MUST NOT be overwritten via open("x")
     stop_out = tmp_path / "stop_preserve"
     stop_out.mkdir()

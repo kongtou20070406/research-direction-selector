@@ -22,10 +22,10 @@ for _p in (
 from rds.doc import fig_audit as audit_figure_taste  # noqa: E402
 from rds.doc import audit_claims as manuscript_formal  # noqa: E402
 from rds.doc import gate as paper_gate  # noqa: E402
-from rds.doc import audit_behavior as polish_diff  # noqa: E402
+from rds.doc import audit_prose as polish_diff  # noqa: E402
 import program  # noqa: E402
 import rds_cli  # noqa: E402
-import rds_resources  # noqa: E402
+from rds.compute import hardware as rds_resources  # noqa: E402
 from rds.doc import review_panel as review_panel  # noqa: E402
 
 
@@ -84,34 +84,13 @@ def test_review_panel_true_isolation_bib_copy_and_rw_reuse(tmp_path):
     assert reuse_stale["reusable"] is False
 
 
-def test_review_panel_pitch_alignment_and_code_audit_with_paper(tmp_path):
+def test_review_panel_code_audit_with_paper(tmp_path):
     pdir = tmp_path / "paper"
     pdir.mkdir()
     (pdir / "main.tex").write_text("\\begin{abstract}Zero-residual gating prevents long-horizon drift.\\end{abstract}\n\\section{Intro}Body.\n", encoding="utf-8")
     code_dir = tmp_path / "src"
     code_dir.mkdir()
     (code_dir / "eval.py").write_text("def score(y, yh): return sum(abs(a-b) for a,b in zip(y,yh))\n", encoding="utf-8")
-    fig = tmp_path / "fig1.png"
-    fig.write_bytes(b"\x89PNG\r\n\x1a\n")
-
-    def fake_pitch_runner(cmd, **kw):
-        cwd = Path(kw["cwd"]).resolve()
-        assert cwd != pdir.resolve()
-        assert (cwd / "fig1.png").is_file()
-        reply = json.dumps({
-            "open_problem": "Vision transformer inference is slow on ImageNet.",
-            "why_prior_fail": "Static token dropping discards salient patches.",
-            "one_change": "Unrelated vision transformer token pruning speeds up ImageNet.",
-            "lab_bookkeeping": [],
-            "ready_to_draft": True,
-        })
-        return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
-
-    pres = review_panel.run_pitch(
-        pdir, out_dir=tmp_path / "pitch_out", venue="ICML", model="m", effort="high", timeout=30,
-        image=fig, author_claim="Zero-residual gating eliminates rollout drift on hydrology.", runner=fake_pitch_runner,
-    )
-    assert pres["ok"] is True and pres["claim_alignment_warning"] is True
 
     def fake_code_runner(cmd, **kw):
         cwd = Path(kw["cwd"]).resolve()
@@ -130,42 +109,13 @@ def test_review_panel_pitch_alignment_and_code_audit_with_paper(tmp_path):
     assert cres["ok"] is True and cres["clean"] is False and cres["blocking_count"] == 1 and cres["with_paper"] is True
 
 
-def test_pairwise_3_to_5_sequential_ratchet_and_simplicity_tiebreak(tmp_path):
-    # Direct verdict rules
+def test_pairwise_3_to_5_verdict_rules():
+    # Direct verdict rules (`run_compare` retired in PR #551)
     assert review_panel.pairwise_verdict({"candidate": 3, "baseline": 0, "tie": 0})[0] == "keep_candidate"
     assert review_panel.pairwise_verdict({"candidate": 2, "baseline": 1, "tie": 0})[0] == "need_more"
     assert review_panel.pairwise_verdict({"candidate": 2, "baseline": 2, "tie": 1, "candidate_simpler": 4, "candidate_soundness_regressions": 0})[0] == "keep_candidate"
     assert review_panel.pairwise_verdict({"candidate": 2, "baseline": 2, "tie": 1, "candidate_simpler": 1, "candidate_soundness_regressions": 0})[0] == "keep_baseline"
     assert review_panel.pairwise_verdict({"candidate": 3, "baseline": 0, "tie": 0, "candidate_soundness_regressions": 2})[0] == "revert_soundness_regression"
-
-    # End-to-end auto-escalation from 3 -> 5 rounds on 2-1 inconclusive split
-    a = tmp_path / "cand.tex"
-    b = tmp_path / "base.tex"
-    a.write_text("CANDIDATE_MARKER short clear claim.\n", encoding="utf-8")
-    b.write_text("BASELINE_MARKER verbose old claim.\n", encoding="utf-8")
-    calls = {"n": 0}
-    outcomes = ["candidate", "baseline", "candidate", "tie", "baseline"]  # 2-1 at 3 -> escalate -> 2-2-1 at 5
-
-    def fake_cmp(cmd, **kw):
-        idx = calls["n"]
-        calls["n"] += 1
-        pr = kw.get("input") or ""
-        a_is_cand = "CANDIDATE_MARKER" in pr.split("=== MANUSCRIPT B ===")[0]
-        target_side = outcomes[idx]
-        if target_side == "tie":
-            w = "tie"
-        elif target_side == "candidate":
-            w = "A" if a_is_cand else "B"
-        else:
-            w = "B" if a_is_cand else "A"
-        simp = "A" if a_is_cand else "B"
-        reply = json.dumps({"winner": w, "soundness_winner": "tie", "clarity_winner": w, "soundness_regression_in": "none", "simpler": simp, "reasons": ["Leaner"]})
-        return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
-
-    res = review_panel.run_compare(a, b, out_dir=tmp_path / "cmp", rounds=3, max_rounds=5, adaptive=True, runner=fake_cmp)
-    assert calls["n"] == 5
-    assert res["verdict"] == "keep_candidate"
-    assert res["counts"]["candidate_simpler"] == 5
 
 
 def test_polish_diff_stage_discipline_and_derived_ratios():
@@ -247,19 +197,12 @@ def test_audit_figure_excess_margin_and_seal_eval_hash_and_stage_timer(tmp_path)
     assert sealed["payload"]["eval_hash"] and len(sealed["payload"]["eval_hash"]) == 64
     assert program.verify_run_spec(tmp_path / "run1")["ok"] is True
 
-    # 3. stage_timer & summarize_stage_timings + micro bench
+    # 3. stage_timer & micro bench (`summarize_stage_timings` retired in PR #551)
     tlog = tmp_path / "timing.jsonl"
     with rds_resources.stage_timer("preprocess", work=100, unit="items", resource="cpu", path=tlog):
         _ = sum(range(1000))
     recs = [json.loads(ln) for ln in tlog.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(recs) == 1 and recs[0]["name"] == "preprocess" and recs[0]["ok"] is True
-    summ = rds_resources.summarize_stage_timings(
-        [{"name": "preprocess", "work": 1000, "peak": 1e9, "unit": "items"}],
-        [{"name": "preprocess", "work": 100, "wall_s": 0.5, "ok": True, "gpu_mem_peak_bytes": 90, "gpu_mem_capacity_bytes": 100}],
-    )
-    assert summ["advisory"] is True
-    assert any("profile_stage" in f for f in summ["rows"][0]["flags"])
-    assert any("memory_high" in f for f in summ["rows"][0]["flags"])
     disk_res = rds_resources.probe_disk_read(tmp_path, read_mb=1)
     assert disk_res["seq_read_mb_s"] > 0 and "measured" in disk_res["seq_read_source"]
 

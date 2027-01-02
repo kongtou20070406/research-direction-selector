@@ -6,7 +6,6 @@ Strictly zero-token deterministic core unifying:
      `build_causal_masked_prompt`, `parse_causal_score_10`).
   2. Pages 1-2 front-door readability (`slice_front_only`, `check_front_door_readability`, `page1_density`,
      `format_outline_compact`, `load_advisor_spine`).
-  3. Re-exports theory exposition gates from `rds.doc.audit_theory` for single-import callers.
 """
 
 from __future__ import annotations
@@ -20,33 +19,7 @@ from typing import Any, Callable
 
 sys.dont_write_bytecode = True
 
-import rds.doc.audit_theory as audit_theory
 import rds.doc.tex_parse as tex_parse
-from rds.doc.audit_theory import (
-    CODENAME_FEATURE_NAMES,
-    DEFAULT_CODENAME_MODEL,
-    DEFAULT_EXPOSITION_MODEL,
-    EXPOSITION_FEATURE_NAMES,
-    THEORY_SECTION_CARD,
-    WAVE1_PILOT_BLOCKING_CODES,
-    check_theory_exposition,
-    evaluate_wave1_pilot,
-    extract_exposition_features,
-    fit_logistic_l2,
-    group_loocv_logistic,
-    measure_abstract,
-    predict_logistic,
-    scan_abstract_length,
-    scan_abstract_math_soup,
-    scan_adhoc_class_codes,
-    scan_blueprint_hygiene,
-    scan_codename_leaks,
-    scan_coined_jargon,
-    scan_edge_erosion,
-    scan_shopping_list_sentences,
-    score_codename_token,
-    score_exposition_risk,
-)
 
 _READER_CFG = tex_parse.load_doc_data("reader_profiles")
 
@@ -855,14 +828,8 @@ def load_advisor_spine(advisor_path: Path | None, option_idx: int = 1) -> dict[s
 
 
 __all__ = [
-    "audit_theory", "CODENAME_FEATURE_NAMES", "DEFAULT_CODENAME_MODEL", "DEFAULT_EXPOSITION_MODEL",
-    "EXPOSITION_FEATURE_NAMES", "THEORY_SECTION_CARD", "WAVE1_PILOT_BLOCKING_CODES",
     "OUTLINE_FLAGS", "CLAIM_VERDICTS", "GROUNDING_ORDER", "GROUNDING_RANK", "CHALLENGE_GROUNDS",
     "check_prefix", "scan_causal_prefix_dag", "build_causal_prefix_slices", "build_blind_cloze_prompt",
     "slice_exemplar_sections", "generate_causal_packets", "build_causal_masked_prompt", "parse_causal_score_10",
     "slice_front_only", "check_front_door_readability", "page1_density", "format_outline_compact", "load_advisor_spine",
-    "fit_logistic_l2", "predict_logistic", "group_loocv_logistic", "score_codename_token", "scan_codename_leaks",
-    "extract_exposition_features", "score_exposition_risk", "scan_coined_jargon", "scan_adhoc_class_codes",
-    "scan_edge_erosion", "scan_abstract_math_soup", "measure_abstract", "scan_abstract_length",
-    "scan_shopping_list_sentences", "scan_blueprint_hygiene", "evaluate_wave1_pilot", "check_theory_exposition",
 ]

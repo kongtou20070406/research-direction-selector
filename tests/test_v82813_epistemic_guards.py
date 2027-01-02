@@ -64,36 +64,6 @@ def test_epistemic_priors_docs_and_context_budgets() -> None:
 
 # ── 2. seal_run_spec, Spec Inheritance & Full 9-Step Calibration Precedence ──
 
-def test_seal_run_spec_backward_compat_validation_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    # Default seal omits empty degraded_from/stage keys (100% legacy hash compatibility)
-    d_default = tmp_path / "run_default"
-    s_def = program.seal_run_spec(
-        d_default, run_id="r0", proposition="P1", pass_line=">=0.8", falsify_line="<0.5", repo_root=tmp_path,
-    )
-    assert s_def["ok"] is True
-    assert "degraded_from" not in s_def["payload"] and "stage" not in s_def["payload"]
-    assert program.verify_run_spec(d_default)["ok"] is True
-
-    # Invalid stage raises ValueError
-    with pytest.raises(ValueError, match="invalid stage"):
-        program.seal_run_spec(
-            tmp_path / "run_bad", run_id="rb", proposition="P1",
-            pass_line=">=0.8", falsify_line="<0.5", stage="bogus_stage", repo_root=tmp_path,
-        )
-
-    # CLI seal-run writes degraded_from & stage and verifies cleanly
-    d_cli = tmp_path / "run_cli"
-    rc = program.main([
-        "seal-run", "--out-dir", str(d_cli), "--run-id", "rc1", "--proposition", "P1",
-        "--pass-line", ">=0.8", "--falsify-line", "<0.5", "--repo-root", str(tmp_path),
-        "--degraded-from", "end_to_end", "--stage", "mechanism_isolation",
-    ])
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["payload"]["degraded_from"] == "end_to_end"
-    assert out["payload"]["stage"] == "mechanism_isolation"
-    assert program.verify_run_spec(d_cli)["ok"] is True
-
 
 def test_calibrate_result_spec_inheritance_and_all_precedence_rules(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
@@ -512,10 +482,6 @@ def test_status_and_doctor_boomerang_wiring(tmp_path: Path) -> None:
     assert any("ASYMMETRIC_PATIENCE_CHECK" in a and "NewLoop" in a for a in st["advisories"])
     assert st["cold_read"] is None
 
-    retro = dict((k, (s, d)) for k, s, d in doctor.run_project_retro(proj))
-    assert retro["stall"][0] == "OK"
-    assert retro["boomerang"][0] == "INFO" and "ASYMMETRIC_PATIENCE_CHECK" in retro["boomerang"][1]
-
     # 2. Dual stall + boomerang (F, F, C(OOM), F): stall flags WARN and boomerang reports INFO
     oom_rows = [
         {"id": "r1", "family": "LegacyAR", "metric": 0.800},
@@ -529,5 +495,3 @@ def test_status_and_doctor_boomerang_wiring(tmp_path: Path) -> None:
     st_oom = rds_status.collect_status(proj)
     assert st_oom["stall"] and st_oom["stall"]["flagged"] is True and st_oom["stall"]["boomerang"] is True
     assert st_oom["cold_read"] is None
-    retro_oom = dict((k, (s, d)) for k, s, d in doctor.run_project_retro(proj))
-    assert retro_oom["stall"][0] == "WARN" and retro_oom["boomerang"][0] == "INFO"

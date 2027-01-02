@@ -1,10 +1,9 @@
-"""Unified CLI, `_rpc` dispatcher, pi extension installer, and dual-mode (`--slim` 4-tool / `--full` 17-tool) stdio MCP server for RDS Swarm."""
+"""Unified CLI, `_rpc` dispatcher, and pi extension installer for RDS Swarm."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,276 +17,14 @@ sys.dont_write_bytecode = True
 VALID_MODES = eng.VALID_MODES
 _err = eng._err
 _parse_context_ref_cli = eng.parse_context_ref_cli
-
-PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "rds-swarm", "version": _profile.current_rds_version()}
-MAX_MESSAGE_BYTES = 8 * 1024 * 1024
-
-_STR = {"type": "string"}
-_BOOL = {"type": "boolean"}
-_INT = {"type": "integer"}
-_INT0 = {"type": "integer", "minimum": 0}
-_INT1 = {"type": "integer", "minimum": 1}
-_REWORK = {"type": "integer", "minimum": 0, "maximum": 10}
-_STRS = {"type": "array", "items": _STR}
-_REFS = {"type": "array", "items": {"oneOf": [_STR, {"type": "object"}]}}
-_MODE = {"type": "string", "enum": ["inherit", "share", "branch"]}
-_HARNESS = {"type": "string", "enum": list(rds_harness.VALID_HARNESS_OPTS)}
-_OBJ = {"type": "object"}
-
-
-def _schema(required: list[str], props: dict[str, Any], *, one_of: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    out: dict[str, Any] = {"type": "object", "required": required, "properties": props, "additionalProperties": False}
-    if one_of:
-        out["oneOf"] = one_of
-    return out
-
-
-_COMMON_SPAWN_PROPS: dict[str, Any] = {
-    "harness": _HARNESS, "model": _STR, "workspace_mode": _MODE, "verify_cmd": _STR,
-    "context_refs": _REFS, "token_budget": _INT0, "max_depth": _INT1, "suspend": _BOOL,
-    "auto_rework": _REWORK, "timeout_sec": _INT1, "fast": _BOOL, "effort": _STR,
-    "ir_contract": _STR, "write_scope": _STRS, "protect_paths": _STRS, "tier": _STR,
-    "auto_escalate": _BOOL, "request_id": _STR, "project_root": _STR,
-}
-
-TOOL_SPECS: list[dict[str, Any]] = [
-    {
-        "name": "swarm_init",
-        "description": "Initialize an explicit user-triggered RDS Swarm backed by SQLite WAL and pluggable CLI harnesses.",
-        "inputSchema": _schema(["title"], {
-            "title": _STR, "project_root": _STR, "model": _STR, "harness": _HARNESS, "workspace_mode": _MODE,
-            "base_ref": _STR, "max_parallel": _INT1, "max_workers": _INT1, "max_depth": _INT1,
-            "token_budget": _INT0, "global_token_budget": _INT0, "timeout_sec": _INT1,
-            "fast": _BOOL, "effort": _STR, "ir_contract": _STR, "verify_cmd": _STR, "request_id": _STR,
-        }),
-    },
-    {
-        "name": "swarm_add",
-        "description": "Add one or more wave-1 (or --from) coroutines with multi-harness routing and lossless context_refs.",
-        "inputSchema": _schema(
-            ["swarm_id", "name"],
-            {"swarm_id": _STR, "name": _STR, "n": _INT1, "brief": _STR, "tasks": _STRS, "from": _STRS, "write": _BOOL, **_COMMON_SPAWN_PROPS},
-            one_of=[{"required": ["brief"]}, {"required": ["tasks"]}],
-        ),
-    },
-    {
-        "name": "swarm_expand",
-        "description": "Expand a next-wave branch from verified done/suspended parent worker(s) with lossless context_refs and tombstones.",
-        "inputSchema": _schema(
-            ["swarm_id", "name", "from"],
-            {"swarm_id": _STR, "name": _STR, "from": _STRS, "n": _INT1, "brief": _STR, "tasks": _STRS, "write": _BOOL, "allow_unverified": _BOOL, **_COMMON_SPAWN_PROPS},
-            one_of=[{"required": ["brief"]}, {"required": ["tasks"]}],
-        ),
-    },
-    {
-        "name": "swarm_call",
-        "description": "RLM recursive child coroutine call (depth < max_depth) inheriting parent token budget and lossless context_refs.",
-        "inputSchema": _schema(
-            ["swarm_id", "parent_worker", "name", "brief"],
-            {"swarm_id": _STR, "parent_worker": _STR, "name": _STR, "brief": _STR, "write": _BOOL, **_COMMON_SPAWN_PROPS},
-        ),
-    },
-    {
-        "name": "swarm_resume",
-        "description": "Wake a suspended or done coroutine in-place via native harness session ID with follow-up message and context_refs.",
-        "inputSchema": _schema(["swarm_id", "worker", "message"], {
-            "swarm_id": _STR, "worker": _STR, "message": _STR, "context_refs": _REFS, "suspend": _BOOL, "write": _BOOL,
-            "verify_cmd": _STR, "auto_rework": _REWORK, "fast": _BOOL, "effort": _STR, "timeout_sec": _INT1,
-            "request_id": _STR, "project_root": _STR,
-        }),
-    },
-    {
-        "name": "swarm_a2a",
-        "description": "Point-to-point agent-to-agent message delivery with lossless context_refs (never broadcasts to global board).",
-        "inputSchema": _schema(["swarm_id", "to_worker", "message"], {
-            "swarm_id": _STR, "from_worker": _STR, "to_worker": _STR, "message": _STR,
-            "context_refs": _REFS, "wake": _BOOL, "request_id": _STR, "project_root": _STR,
-        }),
-    },
-    {
-        "name": "swarm_harnesses",
-        "description": "Probe installed local harness CLIs, auth readiness, versions, probe latencies, and role recommendations.",
-        "inputSchema": _schema([], {"include_version": _BOOL, "timeout": _INT1}),
-    },
-    {
-        "name": "swarm_status",
-        "description": "Reap dead supervisors and return compact swarm status, counts, tombstones, and worker projections.",
-        "inputSchema": _schema(["swarm_id"], {"swarm_id": _STR, "wave": _INT1, "request_id": _STR, "project_root": _STR}),
-    },
-    {
-        "name": "swarm_health",
-        "description": "Headless health & budget guard: reap dead PIDs, detect stalled workers, and enforce global_token_budget fuse.",
-        "inputSchema": _schema(["swarm_id"], {"swarm_id": _STR, "stall_sec": _INT1, "auto_trip_budget": _BOOL, "request_id": _STR, "project_root": _STR}),
-    },
-    {
-        "name": "swarm_board",
-        "description": "Read cursor-paginated shared board posts for a swarm.",
-        "inputSchema": _schema(
-            ["swarm_id"],
-            {"swarm_id": _STR, "after": _INT0, "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "request_id": _STR, "project_root": _STR},
-        ),
-    },
-    {
-        "name": "swarm_post",
-        "description": "Post a message to the swarm board; @mentioning a done or suspended worker wakes it once into waiting.",
-        "inputSchema": _schema(["swarm_id", "body"], {"swarm_id": _STR, "author": _STR, "body": _STR, "artifacts": _STRS, "request_id": _STR, "project_root": _STR}),
-    },
-    {
-        "name": "swarm_prune",
-        "description": "Terminate and prune a branch, recording an active tombstone (reason + evidence) for all future workers.",
-        "inputSchema": _schema(["swarm_id", "worker", "reason", "evidence"], {
-            "swarm_id": _STR, "worker": _STR, "reason": _STR, "evidence": _STR,
-            "do_not_retry": _BOOL, "cleanup": _BOOL, "request_id": _STR, "project_root": _STR,
-        }),
-    },
-    {
-        "name": "swarm_kill",
-        "description": "Cancel and kill an active worker (child process tree first, then supervisor).",
-        "inputSchema": _schema(["swarm_id", "worker"], {"swarm_id": _STR, "worker": _STR, "reason": _STR, "request_id": _STR, "project_root": _STR}),
-    },
-    {
-        "name": "swarm_verify",
-        "description": "Run or re-run the trusted local verifier command on a worker without altering its done/suspended/failed state.",
-        "inputSchema": _schema(["swarm_id", "worker"], {"swarm_id": _STR, "worker": _STR, "cmd": _STR, "request_id": _STR, "project_root": _STR}),
-    },
-    {
-        "name": "swarm_summary",
-        "description": "Return a compact synthesis of wave winners, pruned tombstones, and verifier metrics.",
-        "inputSchema": _schema(["swarm_id"], {"swarm_id": _STR, "request_id": _STR, "project_root": _STR}),
-    },
-    {
-        "name": "swarm_model",
-        "description": "Read or update the swarm default worker model.",
-        "inputSchema": _schema(["swarm_id"], {"swarm_id": _STR, "model": _STR, "request_id": _STR, "project_root": _STR}),
-    },
-    {
-        "name": "swarm_finalize",
-        "description": "Finalize a swarm and optionally archive and remove branch/share worktrees.",
-        "inputSchema": _schema(["swarm_id"], {"swarm_id": _STR, "cleanup": _BOOL, "request_id": _STR, "project_root": _STR}),
-    },
-]
-
-# LOCKED 4 coarse composite tools for `--slim` mode (each serialized JSON <= 1,280 UTF-8 bytes)
-SLIM_TOOL_SPECS: list[dict[str, Any]] = [
-    {
-        "name": "swarm_lifecycle",
-        "description": "Initialize, set default model, or finalize an RDS Swarm.",
-        "inputSchema": _schema(["action"], {
-            "action": {"type": "string", "enum": ["init", "model", "finalize"]},
-            "swarm_id": _STR, "title": _STR, "model": _STR, "harness": _STR, "workspace_mode": _MODE,
-            "base_ref": _STR, "max_parallel": _INT, "max_workers": _INT, "max_depth": _INT,
-            "token_budget": _INT, "global_token_budget": _INT, "timeout_sec": _INT,
-            "verify_cmd": _STR, "cleanup": _BOOL, "project_root": _STR, "request_id": _STR, "params": _OBJ,
-        }),
-    },
-    {
-        "name": "swarm_dispatch",
-        "description": "Dispatch swarm coroutines: add, expand, call, resume, or a2a.",
-        "inputSchema": _schema(["action", "swarm_id"], {
-            "action": {"type": "string", "enum": ["add", "expand", "call", "resume", "a2a"]},
-            "swarm_id": _STR, "name": _STR, "worker": _STR, "parent_worker": _STR,
-            "from_worker": _STR, "to_worker": _STR, "brief": _STR, "message": _STR,
-            "tasks": _STRS, "from": _STRS, "n": _INT, "harness": _STR, "model": _STR,
-            "workspace_mode": _STR, "write": _BOOL, "suspend": _BOOL, "wake": _BOOL,
-            "allow_unverified": _BOOL, "verify_cmd": _STR, "context_refs": {"type": "array"},
-            "token_budget": _INT, "max_depth": _INT, "auto_rework": _INT, "timeout_sec": _INT,
-            "project_root": _STR, "request_id": _STR, "params": _OBJ,
-        }),
-    },
-    {
-        "name": "swarm_inspect",
-        "description": "Inspect swarm status, health, board, summary, or harnesses.",
-        "inputSchema": _schema(["action"], {
-            "action": {"type": "string", "enum": ["status", "health", "board", "summary", "harnesses"]},
-            "swarm_id": _STR, "wave": _INT, "stall_sec": _INT, "auto_trip_budget": _BOOL,
-            "after": _INT, "limit": _INT, "include_version": _BOOL, "timeout": _INT,
-            "project_root": _STR, "request_id": _STR, "params": _OBJ,
-        }),
-    },
-    {
-        "name": "swarm_control",
-        "description": "Control swarm: post board message, prune branch, kill worker, or verify.",
-        "inputSchema": _schema(["action", "swarm_id"], {
-            "action": {"type": "string", "enum": ["post", "prune", "kill", "verify"]},
-            "swarm_id": _STR, "worker": _STR, "body": _STR, "author": _STR, "artifacts": _STRS,
-            "reason": _STR, "evidence": _STR, "do_not_retry": _BOOL, "cleanup": _BOOL,
-            "cmd": _STR, "project_root": _STR, "request_id": _STR, "params": _OBJ,
-        }),
-    },
-]
-
-_SPEC_MAP = {s["name"]: s for s in TOOL_SPECS}
-_SLIM_SPEC_MAP = {s["name"]: s for s in SLIM_TOOL_SPECS}
-_SLIM_ACTION_MAP = {
-    s["name"]: set(s["inputSchema"]["properties"]["action"]["enum"]) for s in SLIM_TOOL_SPECS
-}
-
-
-class _InvalidToolArgError(ValueError):
-    """Sanitized validation error never echoing raw untrusted input."""
-
-
-def _validate_against_schema(spec: dict[str, Any], args: dict[str, Any]) -> None:
-    allowed = set(spec["properties"].keys())
-    if unknown := (set(args.keys()) - allowed):
-        raise _InvalidToolArgError(f"unknown argument(s): {', '.join(sorted(unknown))}")
-    for req in spec.get("required") or ():
-        if req not in args or args[req] is None or (isinstance(args[req], str) and not args[req].strip()):
-            raise _InvalidToolArgError(f"missing required parameter: {req}")
-    for k, v in args.items():
-        ps = spec["properties"][k]
-        t = ps.get("type")
-        if v is None:
-            if t == "null" or (isinstance(t, list) and "null" in t):
-                continue
-            raise _InvalidToolArgError(f"null not allowed for parameter: {k}")
-        if t == "integer" and (isinstance(v, bool) or not isinstance(v, int)):
-            raise _InvalidToolArgError(f"invalid integer parameter: {k}")
-        if t == "boolean" and not isinstance(v, bool):
-            raise _InvalidToolArgError(f"invalid boolean parameter: {k}")
-        if t == "string" and not isinstance(v, str):
-            raise _InvalidToolArgError(f"invalid string parameter: {k}")
-        if t == "object" and not isinstance(v, dict):
-            raise _InvalidToolArgError(f"invalid object parameter: {k}")
-        if t == "array":
-            if not isinstance(v, list):
-                raise _InvalidToolArgError(f"invalid array parameter: {k}")
-            items = ps.get("items") or {}
-            if items.get("type") == "string" and not all(isinstance(x, str) for x in v):
-                raise _InvalidToolArgError(f"invalid string array parameter: {k}")
-            if "oneOf" in items and not all(isinstance(x, (str, dict)) for x in v):
-                raise _InvalidToolArgError(f"invalid context_refs array parameter: {k}")
-        if "minimum" in ps and isinstance(v, (int, float)) and not isinstance(v, bool) and v < ps["minimum"]:
-            raise _InvalidToolArgError(f"parameter below minimum: {k}")
-        if "maximum" in ps and isinstance(v, (int, float)) and not isinstance(v, bool) and v > ps["maximum"]:
-            raise _InvalidToolArgError(f"parameter above maximum: {k}")
-        if "enum" in ps and v not in ps["enum"]:
-            raise _InvalidToolArgError(f"invalid enum parameter: {k}")
-    if isinstance(one_of := spec.get("oneOf"), list) and one_of:
-        matches = sum(
-            1 for branch in one_of
-            if (reqs := branch.get("required") or ()) and all(
-                r in args and args[r] is not None
-                and (not isinstance(args[r], str) or bool(args[r].strip()))
-                and (not isinstance(args[r], list) or bool(args[r]))
-                for r in reqs
-            )
-        )
-        if matches == 0:
-            raise _InvalidToolArgError("missing required oneOf parameter")
-        if matches > 1:
-            raise _InvalidToolArgError("mutually exclusive oneOf parameters provided")
-
-
-def _validate_args(name: str, args: dict[str, Any]) -> None:
-    _validate_against_schema(_SPEC_MAP[name]["inputSchema"], args)
+install_pi = eng.install_pi
 
 
 def _dispatch_verb(
     cmd: str, payload: dict[str, Any], *, db_path: Path | None = None, runner=None, sync: bool = False
 ) -> dict[str, Any]:
-    """Single shared verb dispatcher powering CLI, `_rpc`, full 17-tool MCP, and slim 4-tool MCP."""
+    """Single shared verb dispatcher powering CLI and `_rpc` pi extension calls."""
     p = dict(payload)
     eff_db = db_path if db_path is not None else p.get("db_path")
     if cmd == "harnesses":
@@ -382,143 +119,6 @@ def _dispatch_verb(
 
 def _dispatch_rpc(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
     return _dispatch_verb(cmd, payload)
-
-
-def dispatch_tool(name: str, arguments: dict[str, Any] | None, *, db_path: Path | None = None, runner=None, sync: bool = False) -> dict[str, Any]:
-    if arguments is not None and not isinstance(arguments, dict):
-        raise _InvalidToolArgError("arguments must be an object")
-    args = dict(arguments or {})
-    if name in _SLIM_SPEC_MAP:
-        _validate_against_schema(_SLIM_SPEC_MAP[name]["inputSchema"], args)
-        action = str(args.pop("action"))
-        if action not in _SLIM_ACTION_MAP[name]:
-            raise _InvalidToolArgError("invalid action parameter")
-        nested = args.pop("params", None)
-        inner = {**args, **(nested if isinstance(nested, dict) else {})}
-        full_name = f"swarm_{action}"
-        _validate_args(full_name, inner)
-        return _dispatch_verb(action, inner, db_path=db_path, runner=runner, sync=sync)
-    if name not in _SPEC_MAP:
-        return {"ok": False, "error_code": "UNKNOWN_TOOL", "error": "unknown tool"}
-    _validate_args(name, args)
-    return _dispatch_verb(name.removeprefix("swarm_"), args, db_path=db_path, runner=runner, sync=sync)
-
-
-def _is_slim_mode(slim: bool | None) -> bool:
-    if slim is not None:
-        return bool(slim)
-    return os.environ.get("RDS_SWARM_MCP_SLIM", "").strip().lower() in ("1", "true", "yes")
-
-
-def handle_jsonrpc_message(
-    msg: Any, *, db_path: Path | None = None, runner=None, sync: bool = False, slim: bool | None = None
-) -> dict[str, Any] | None:
-    if not isinstance(msg, dict):
-        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
-    method, req_id = str(msg.get("method") or ""), msg.get("id")
-    if "id" not in msg:
-        return None
-    if method == "initialize":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": SERVER_INFO}}
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
-    if method == "tools/list":
-        tools = SLIM_TOOL_SPECS if _is_slim_mode(slim) else TOOL_SPECS
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
-    if method == "tools/call":
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        try:
-            payload = dispatch_tool(str(params.get("name") or ""), params.get("arguments"), db_path=db_path, runner=runner, sync=sync)
-            is_err = not bool(payload.get("ok", False))
-        except _InvalidToolArgError as exc:
-            payload, is_err = {"ok": False, "error_code": "INVALID_ARGUMENT", "error": str(exc)[:120]}, True
-        except Exception:
-            payload, is_err = {"ok": False, "error_code": "INTERNAL_ERROR", "error": "internal swarm tool error"}, True
-        return {
-            "jsonrpc": "2.0", "id": req_id,
-            "result": {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "structuredContent": payload, "isError": is_err},
-        }
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}}
-
-
-def _read_message(stream) -> tuple[dict[str, Any] | None, bool]:
-    line = stream.readline(MAX_MESSAGE_BYTES + 1)
-    if not line:
-        return None, False
-    if len(line) > MAX_MESSAGE_BYTES:
-        raise ValueError("MCP message exceeds MAX_MESSAGE_BYTES")
-    stripped = line.strip()
-    if not stripped:
-        return None, True
-    if stripped.startswith((b"{", b"[")) or b":" not in stripped:
-        return json.loads(stripped.decode("utf-8")), False
-
-    length: int | None = None
-    hdr_line = line
-    for _ in range(64):
-        s_hdr = hdr_line.strip()
-        if not s_hdr:
-            break
-        if b":" not in s_hdr:
-            raise ValueError("malformed MCP header line")
-        key, val = s_hdr.split(b":", 1)
-        if key.strip().lower() == b"content-length":
-            length = int(val.strip())
-        hdr_line = stream.readline(8192)
-        if not hdr_line or hdr_line in (b"\r\n", b"\n"):
-            break
-    if length is None or length < 0 or length > MAX_MESSAGE_BYTES:
-        raise ValueError("missing or invalid Content-Length")
-    chunks, remaining = [], length
-    while remaining > 0:
-        if not (part := stream.read(remaining)):
-            break
-        chunks.append(part)
-        remaining -= len(part)
-    if remaining > 0:
-        raise ValueError(f"truncated Content-Length frame ({remaining} bytes short before EOF)")
-    body = b"".join(chunks)
-    return (json.loads(body.decode("utf-8")) if body else None), True
-
-
-def _write_message(stream, msg: dict[str, Any], *, framed: bool) -> None:
-    raw = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    stream.write((f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw) if framed else (raw + b"\n"))
-    stream.flush()
-
-
-def serve_stdio(*, db_path: Path | None = None, runner=None, sync: bool = False, slim: bool | None = None) -> int:
-    in_b, out_b = sys.stdin.buffer, sys.stdout.buffer
-    while True:
-        try:
-            msg, framed = _read_message(in_b)
-        except Exception as exc:
-            print(f"[rds-swarm-mcp] parse error: {exc}", file=sys.stderr)
-            continue
-        if msg is None:
-            if not framed:
-                break
-            continue
-        try:
-            resp = handle_jsonrpc_message(msg, db_path=db_path, runner=runner, sync=sync, slim=slim)
-        except Exception as exc:
-            print(f"[rds-swarm-mcp] handler error: {type(exc).__name__}", file=sys.stderr)
-            resp = {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None, "error": {"code": -32603, "message": "Internal error"}}
-        if resp is not None:
-            _write_message(out_b, resp, framed=framed)
-    return 0
-
-
-def mcp_main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="rds swarm mcp", description="rds-swarm stdio MCP server (JSON-RPC 2.0 on stdin/stdout).")
-    grp = ap.add_mutually_exclusive_group()
-    grp.add_argument("--slim", dest="slim", action="store_true", default=None, help="Expose locked 4 coarse swarm tools (<=1,280B each)")
-    grp.add_argument("--full", dest="slim", action="store_false", default=None, help="Expose all 17 legacy swarm_* tools (default)")
-    args = ap.parse_args([] if argv is None else list(argv))
-    return serve_stdio(slim=args.slim)
-
-
-install_pi = eng.install_pi
 
 
 def _exit_code(res: dict[str, Any]) -> int:
@@ -702,11 +302,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ip.add_argument("--dest", default=None)
     p_ip.add_argument("--json", action="store_true")
 
-    p_mcp = sub.add_parser("mcp")
-    mg = p_mcp.add_mutually_exclusive_group()
-    mg.add_argument("--slim", dest="slim", action="store_true", default=None)
-    mg.add_argument("--full", dest="slim", action="store_false", default=None)
-
     p_rpc = sub.add_parser("_rpc")
     p_rpc.add_argument("rpc_cmd")
     return ap
@@ -799,8 +394,6 @@ def _cli_args_to_payload(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    if args.cmd == "mcp":
-        return serve_stdio(slim=args.slim)
     if args.cmd == "_rpc":
         try:
             payload = json.loads(sys.stdin.read() or "{}")

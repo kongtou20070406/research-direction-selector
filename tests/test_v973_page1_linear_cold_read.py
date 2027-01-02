@@ -15,7 +15,6 @@ for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
         sys.path.insert(0, str(_p))
 
 from rds.doc import audit_narrative as pnc  # noqa: E402
-from rds.doc import audit_behavior as rds_paper_behavior  # noqa: E402
 from rds.doc import review_prefix as rpfr  # noqa: E402
 from rds.doc import review_readers as rds_paper_reader  # noqa: E402
 from rds.doc import review_panel as review_panel  # noqa: E402
@@ -44,7 +43,7 @@ def test_page1_subject_ellipsis_and_orphan_contrast_positive_and_zero_fp(tmp_pat
     assert any(w.startswith("PAGE1-SUBJECT-ELLIPSIS") for w in res_bad["warnings"]), res_bad["warnings"]
     assert any(w.startswith("PAGE1-ORPHAN-CONTRAST") for w in res_bad["warnings"]), res_bad["warnings"]
 
-    # Also fires via standalone `rds behavior` (0-token) and inside Page-1 Figure 1 caption!
+    # Also fires inside Page-1 Figure 1 caption via pnc (`rds behavior` retired in PR #551)
     bad_fig = (
         "\\begin{document}\n"
         "\\section{Introduction}\n"
@@ -52,9 +51,7 @@ def test_page1_subject_ellipsis_and_orphan_contrast_positive_and_zero_fp(tmp_pat
         "Plain visual intuition follows here.\n"
         "\\end{document}\n"
     )
-    p = tmp_path / "bad_fig.tex"
-    p.write_text(bad_fig, encoding="utf-8")
-    beh_bad = rds_paper_behavior.check_manuscript_behavior(p, record=False)
+    beh_bad = pnc.check_narrative_texts([("bad_fig.tex", bad_fig)])
     assert any("PAGE1-SUBJECT-ELLIPSIS" in w for w in beh_bad["warnings"]), beh_bad["warnings"]
     assert any("PAGE1-ORPHAN-CONTRAST" in w for w in beh_bad["warnings"]), beh_bad["warnings"]
 
@@ -177,8 +174,6 @@ def test_run_panel_freeze_runs_physical_zero_lookahead_front_read_and_blocks_on_
     assert res_blk["front_blocking_count"] == 1
     assert res_blk["freeze_allowed"] is False  # Blocked despite 5.5/6.0 full-paper reviewers!
     assert "front_cold_read_blocker" in (res_blk["triage"].get("decision_reasons") or [])
-    sp_md = Path(res_blk["stanford_report"]).read_text(encoding="utf-8")
-    assert "Whole-network effective receptive fields (ERFs) on DeblurBench" in sp_md
 
     # Counterfactual: Clean Page-1 cold-read allows freeze!
     def _runner_clean(cmd: list[str], **kw):

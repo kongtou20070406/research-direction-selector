@@ -178,9 +178,6 @@ def _resolve_worker_pair(
     write_enabled: bool, count: int = 1, fallback_harness: str = "", tier: str = "",
 ) -> tuple[str, str, dict[str, Any] | None]:
     eff_harness = req_harness or fallback_harness or str(sw.get("default_harness") or "pi")
-    if eff_harness == "freehand" and not rds_harness.freehand_unsandboxed_allowed(write_enabled=write_enabled):
-        msg = "freehand has no read-only sandbox; pass write=True or select a sandboxed harness"
-        return "", "", _err("UNSANDBOXED_HARNESS_REFUSED", msg, swarm_id=swarm_id, revision=sw["revision"])
     explicit_m = (explicit_model or "").strip()
     sw_def_m = "" if str(sw.get("default_model") or "").strip().lower() in ("", "auto") else str(sw["default_model"]).strip()
     if (
@@ -546,10 +543,6 @@ def swarm_resume(
         if sum(1 for r in store.list_workers(conn, swarm_id) if r["state"] in store.ACTIVE_STATES) + 1 > int(sw["max_parallel"]):
             return _rb_err(conn, "CAPACITY", "max_parallel reached", swarm_id=swarm_id, revision=sw["revision"], retry_after_sec=12)
         eff_write = bool(int(w.get("write_enabled") or 0)) if write is None else bool(write)
-        w_harness = str(w.get("harness") or sw.get("default_harness") or "pi").strip().lower()
-        if w_harness == "freehand" and not rds_harness.freehand_unsandboxed_allowed(write_enabled=eff_write):
-            msg = "freehand has no read-only sandbox; pass write=True to resume freehand worker"
-            return _rb_err(conn, "UNSANDBOXED_HARNESS_REFUSED", msg, swarm_id=swarm_id, revision=sw["revision"])
         pend = [*store._loads_json(w.get("pending_mentions"), []), f"[resume] {msg_s}"]
         ws_root = Path(sw["workspace_root"])
         merged_refs = rt.merge_context_refs(

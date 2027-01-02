@@ -29,7 +29,6 @@ from rds.kernel import status as rds_freshness  # noqa: E402  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
 from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
-from extras.ops.hub import markdown as research_hub_md  # noqa: E402  # noqa: E402
 
 
 def _make_project(tmp_path: Path) -> Path:
@@ -179,12 +178,6 @@ def test_freshness_nested_experiments_headline_and_turn1_brief(tmp_path: Path, m
     assert "cards/001_microscope.md" in rels
     assert "Microscope Probe" in rels["cards/001_microscope.md"]["headline"]
 
-    # Turn-1 brief shows headline and external frontier timeline
-    brief = experience_brief.build_brief(proj)
-    assert "99.6%" in brief
-    assert "前沿时间线" in brief
-    assert "arXiv:2612.33333" in brief
-
     # Negative: once STATUS.md is touched newer than artifacts, stale becomes False
     now_t = time.time() + 10
     os.utime(status_p, (now_t, now_t))
@@ -239,41 +232,8 @@ def test_anti_reinvention_precheck_positive_and_negative(tmp_path: Path) -> None
     assert "tests/test_trust_region_dummy.py" not in chk["existing_scripts"]
 
 
-def test_timeline_cli_colab_merge_and_hub_markdown(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_frontier_cli_list_and_doctor_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     proj = _make_project(tmp_path)
-    profile = {"vault": None}
-
-    # CLI add with explicit --ts + exact duplicate suppression
-    now_iso = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-    rc1 = rds_cli.main([
-        "timeline", "add", "Killed safe 350M scaling pivot",
-        "--track", "demo", "--kind", "pivot", "--ts", now_iso, "--scope", "project", "--root", str(proj),
-    ])
-    rc2 = rds_cli.main([
-        "timeline", "add", "Killed safe 350M scaling pivot",
-        "--track", "demo", "--kind", "pivot", "--ts", now_iso, "--scope", "project", "--root", str(proj),
-    ])
-    assert rc1 == 0 and rc2 == 0
-    tl_rows = rds_frontier.load_jsonl([proj / ".rds" / "timeline.jsonl"])
-    assert len(tl_rows) == 1
-
-    # Mock colab hub.db with real colab_hub schema and a recently finished job
-    fake_hub = tmp_path / "colab_hub_home"
-    fake_hub.mkdir()
-    db_path = fake_hub / "hub.db"
-    con = sqlite3.connect(str(db_path))
-    con.execute(
-        "CREATE TABLE jobs (id TEXT, name TEXT, project TEXT, status TEXT, allocated_gpu TEXT, "
-        "gpus TEXT, finished_at TEXT, started_at TEXT, created_at TEXT, last_note TEXT)"
-    )
-    con.execute(
-        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ("j1", "exp_probe_l4", "demo", "done", "L4", "L4", now_iso, now_iso, now_iso, "eval ok"),
-    )
-    con.commit()
-    con.close()
-
-    # Add frontier paper and build timeline
     rds_frontier.add_frontier_entry(
         proj / ".rds" / "frontier.jsonl",
         paper_id="arXiv:2612.55555",
@@ -282,28 +242,6 @@ def test_timeline_cli_colab_merge_and_hub_markdown(tmp_path: Path, capsys: pytes
         date=_dt.date.today().isoformat(),
         impact="dead_end",
     )
-    tl = rds_frontier.build_timeline(proj, hours=72, profile=profile, hub_home=fake_hub)
-    sources = {e["source"] for e in tl["events"]}
-    assert "timeline" in sources
-    assert "external_frontier" in sources
-    assert "colab" in sources
-
-    # Hub Markdown overview renders frontier timeline section
-    payload = {
-        "generated_at": "2026-12-10 10:30",
-        "projects": [],
-        "colab": {"active": 0, "queued": 0, "gpu_running": [], "recent_finished": []},
-        "frontier": tl,
-        "quota": {},
-        "kb_count": 0,
-        "sessions": {},
-    }
-    md = research_hub_md.render_global_overview_md(payload)
-    assert "## 前沿时间线" in md
-    assert "arXiv:2612.55555" in md
-    assert "Killed safe 350M scaling pivot" in md
-
-    # CLI list & doctor check
     capsys.readouterr()
     rc3 = rds_cli.main(["frontier", "list", "--root", str(proj), "--json"])
     assert rc3 == 0

@@ -28,35 +28,9 @@ import skill_router as sr  # noqa: E402
 import torch_guard  # noqa: E402
 
 
-def test_torch_guard_blocks_detached_grad_tuple_divergence_and_signed_causal_cancellation():
+def test_torch_guard_blocks_detached_grad_and_signed_causal_cancellation():
     torch = pytest.importorskip("torch")
-    x = torch.randn(4, 6)
-
-    # P0-1a: f(x)=2x vs g(x)=(2x).detach() MUST FAIL backward parity (never silently skip!)
-    r_det = torch_guard.check_parity(lambda t: 2.0 * t, lambda t: (2.0 * t).detach(), (x,), check_backward=True)
-    assert r_det["ok"] is False
-    assert any("Detached/mismatched gradient" in e for e in r_det["errors"]), r_det
-
-    # P0-1b: both detached when check_backward=True MUST FAIL instead of silently succeeding
-    r_both_det = torch_guard.check_parity(lambda t: (2.0 * t).detach(), lambda t: (2.0 * t).detach(), (x,), check_backward=True)
-    assert r_both_det["ok"] is False
-    assert any("No differentiable output" in e for e in r_both_det["errors"]), r_both_det
-
-    # P0-1c: tuple outputs MUST check EVERY component (both forward & backward), not just y[0]!
-    r_tup_fwd = torch_guard.check_parity(lambda t: (2.0 * t, 3.0 * t), lambda t: (2.0 * t, 4.0 * t), (x,))
-    assert r_tup_fwd["ok"] is False and any("output[1]" in e for e in r_tup_fwd["errors"]), r_tup_fwd
-    r_tup_bwd = torch_guard.check_parity(lambda t: (2.0 * t, 3.0 * t), lambda t: (2.0 * t, (3.0 * t).detach()), (x,))
-    assert r_tup_bwd["ok"] is False and any("output[1]" in e for e in r_tup_bwd["errors"]), r_tup_bwd
-    r_tup_ok = torch_guard.check_parity(lambda t: (2.0 * t, 3.0 * t), lambda t: (t + t, t * 3.0), (x,))
-    assert r_tup_ok["ok"] is True, r_tup_ok
-
-    # P0-1d: integer-input differentiable module (e.g. Embedding) with detached candidate MUST STILL FAIL!
-    w_emb = torch.randn(5, 4, requires_grad=True)
-    idx_in = torch.tensor([0, 2, 1], dtype=torch.long)
-    r_int_det = torch_guard.check_parity(lambda i: w_emb[i], lambda i: w_emb[i].detach(), (idx_in,), check_backward=True)
-    assert r_int_det["ok"] is False and any("Detached/mismatched gradient" in e for e in r_int_det["errors"]), r_int_det
-
-    # P0-2: signed-cancellation causal leak [a_{t+1}, -a_{t+1}] has zero .sum() grad but MUST FAIL via random probes!
+    # P0-2: signed-cancellation causal leak [a_{t+1}, -a_{t+1}] has zero .sum() grad but MUST FAIL via random probes! (`check_parity` retired in PR #551)
     s = torch.randn(2, 4)
     a = torch.randn(2, 5, 3)
 
@@ -156,7 +130,7 @@ def test_cli_ask_flags_sessions_flags_brief_beliefs_delta_and_unified_routing(tm
     # 1. One-shot `rds ask --async` rejects cleanly instead of silently ignoring
     rc_async = rds_cli.main(["ask", "--repo", str(tmp_path), "--async", "hello"])
     assert rc_async == 2
-    assert "--thread" in capsys.readouterr().err
+    assert "retired" in capsys.readouterr().err
 
     # 2. `sessions.py` honors --project, --task, --owner, and --cascade release
     assert sessions.main(["--repo", str(tmp_path), "claim", "lead", "--project", "p1", "--task", "ablate", "--owner", "pi", "--scope", "src"]) == 0

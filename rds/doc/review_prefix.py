@@ -547,9 +547,7 @@ def run_outline_impl(
             full_text = Path(mb["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
             main_text = slice_main_body(full_text, max_chars=180_000)
             front_text = slice_front_only(main_text)
-            pa_items, pa_text = _ledger.build_prior_art_dossier(target, main_text, live_arxiv=live_prior_art) if with_prior_art else ([], "")
-            if pa_text:
-                (iso_dir / "prior_art_dossier.md").write_text(pa_text + "\n", encoding="utf-8")
+            pa_items, pa_text = [], ""
             pb_fn = prompt_builder if callable(prompt_builder) else build_outline_prompt
             prompt = pb_fn(main_text, ledger_text=ledger_text, claims_text=claims_text, prior_art_text=pa_text, focus=focus)
             base = {

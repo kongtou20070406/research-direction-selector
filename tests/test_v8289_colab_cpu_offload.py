@@ -17,7 +17,6 @@ from extras.ops.colab import cli as _colab_cli  # noqa: E402
 from extras.ops.colab import jobs as _colab_jobs  # noqa: E402
 from extras.ops.colab import plan as plan  # noqa: E402
 from extras.ops.colab import state as _colab_state  # noqa: E402
-from rds.compute import fleet  # noqa: E402
 from rds.compute import hardware as res_mod  # noqa: E402
 
 
@@ -175,17 +174,3 @@ def test_rds_resources_and_preflight_opt_in_cpu_offload(monkeypatch) -> None:
     assert g_opt["guard"]["cpu_offload"] == "colab_cpu_highmem"
     assert "CPU_HIGHMEM,CPU" in g_opt["guard"]["cpu_offload_hint"]
     assert "Heavy CPU (>120s) -> colab_cpu_highmem" in res_mod.format_guard_summary(g_opt["resources"], g_opt["guard"])
-
-    # preflight_compute(gpus_needed=0) attaches advisory cpu_offload ONLY when opted in
-    fake_local = [{
-        "name": "local", "transport": "local", "dedicated": False, "reachable": True,
-        "cpu_logical": 16, "load_1m": 1.0, "ram_total_gb": 64.0, "ram_avail_gb": 48.0, "gpus": [],
-    }]
-    monkeypatch.setattr(fleet, "probe_fleet", lambda **_kw: fake_local)
-    monkeypatch.setattr(fleet, "load_leases", lambda **_kw: [])
-    r_local = fleet.preflight_compute(gpus_needed=0, host="local", profile={})
-    assert r_local["ok"] is True and "cpu_offload" not in r_local
-
-    r_off = fleet.preflight_compute(gpus_needed=0, host="local", profile=prof)
-    assert r_off["ok"] is True and r_off["cpu_offload"]["target"] == "colab_cpu_highmem"
-    assert "rds colab submit --gpus CPU_HIGHMEM,CPU" in r_off["cpu_offload"]["dispatch_hint"]

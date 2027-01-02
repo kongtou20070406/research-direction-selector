@@ -31,12 +31,10 @@ def test_multifile_rhythm_invariance_and_review_rubric():
     assert any(w.startswith("NARR-AI-SLOP-RHYTHM") for w in single["warnings"])
     assert any(w.startswith("NARR-AI-SLOP-RHYTHM") for w in split["warnings"])
 
-    # Review rubric, venue calibration & single-pass [missing_inference] + compare prompt
+    # Review rubric, venue calibration & single-pass [missing_inference] (`build_compare_prompt` retired in PR #551)
     for v, expected in (("ACL", "Limitations"), ("MLSys", "wall-clock"), ("CVPR", "visual"), ("Nature", "broad scientific")):
         assert expected.lower() in rrl.venue_tradition_clause(v).lower()
     assert "[missing_inference]" in rrl.REVIEW_RUBRIC
-    cmp_prompt = rp.build_compare_prompt("A", "B", venue="ACL")
-    assert "Evidence-placement tie-break" in cmp_prompt and "Limitations" in cmp_prompt
 
 
 def test_astra_track2_adversarial_counterexamples(tmp_path: Path):

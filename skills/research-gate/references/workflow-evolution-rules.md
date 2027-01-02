@@ -20,7 +20,7 @@
 
 ## 三、五步形式化 RSI 闭环
 
-1. **扫描**：运行 `python scripts/doctor.py --project <项目> --retro` 与 `rds doctor --hygiene` 盘点四层覆盖率、补丁与过时规则/借口注释。
+1. **扫描**：运行 `python scripts/doctor.py --env --no-tasks` 与 `rds ops sim --strict` 盘点四层覆盖率、工具链状态与回归不变量。
 2. **对齐**：核心边界或 `SKILL.md` 变更须经研究者确认，并核对 [CHARTER.md](../../../CHARTER.md) 硬预算。
 3. **先删后加 + 隔离验证**：在独立分支/`git worktree` 实现可判定门禁并配正反例变异单测，同步删除被替代的旧规则。
 4. **验收**：查 `git diff --stat`、保证零 `.pyc`/缓存与路径泄漏，跑通 `python -B scripts/check_routes.py --repo-only`、`tests/test_doc_hygiene.py`、`tests/test_readme_contract.py`、`tests/test_workflow_wiring_and_dead_branches.py` 与 `pytest -p no:cacheprovider`。

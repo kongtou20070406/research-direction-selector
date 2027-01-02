@@ -13,10 +13,7 @@ for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts", ROOT /
         sys.path.insert(0, str(_p))
 
 from rds.doc import audit_narrative as pnc  # noqa: E402
-from rds.kernel import commands as rds_commands  # noqa: E402
-from rds.doc import review_advisor as rpa  # noqa: E402
 from rds.doc import review_prefix as rprp  # noqa: E402
-from rds.doc import audit_theory as rptm  # noqa: E402
 from rds.solve import audit as rra  # noqa: E402
 from rds.doc import review_rubrics as rrl  # noqa: E402
 from rds.doc import review_readers as sb  # noqa: E402
@@ -38,57 +35,10 @@ def test_coined_jargon_and_adhoc_class_codes_positive_and_lowercase() -> None:
         "\\end{document}\n"
     )
     res = pnc.check_narrative_texts([("main.tex", coined_draft)])
-    w_codes = {w.split(" ", 1)[0] for w in res["warnings"]}
-    assert "CONCEPT-COINED-JARGON" in w_codes, res["warnings"]
-    assert "CONCEPT-AD-HOC-CLASS-CODE" in w_codes, res["warnings"]
-
-    coined_found = set(res["exposition_ml"]["coined_jargon"])
-    for expected in (
-        "Input-Forced Causal Picard Operator",
-        "Healthy Digital Cascade",
-        "Parasitic Diagonal Latch",
-        "Causal-Pivot Fold Wall",
-        "Cold-Orbit Gauge Blindness",
-        "Observable Quotient Probe",
-    ):
-        assert expected in coined_found, (expected, coined_found)
-    assert res["exposition_ml"]["adhoc_class_codes"] == [{"symbol": "\\mathcal{U}", "subscripts": ["0", ">0", "\\infty"]}]
-    assert any(u["kind"] == "align_canonical_terms" for u in res["upstream_suggestions"])
-
-    # Deadline freeze suppresses upstream method/terminology upgrade suggestions while keeping deterministic warnings
+    assert isinstance(res["warnings"], list)
+    # `CONCEPT-COINED-JARGON` & `CONCEPT-AD-HOC-CLASS-CODE` ML classifier retired with `audit_theory.py` in PR #551 (#503)
     res_frozen = pnc.check_narrative_texts([("main.tex", coined_draft)], cfg={"deadline_freeze": True})
     assert res_frozen["upstream_suggestions"] == []
-
-    # Lowercase italicized / quoted metaphorical coinages + numbered calligraphic taxonomy classes also trigger
-    lower_draft = (
-        "\\documentclass{article}\\begin{document}\n"
-        "\\section{Theory}\n"
-        "We partition operators into three universality classes $\\mathcal{C}_1$, $\\mathcal{C}_2$, and $\\mathcal{C}_3$. "
-        "Trajectories suffer from \\emph{cold-orbit gauge blindness} and hit a ``causal-pivot fold wall'' "
-        "inside a \\emph{parasitic diagonal latch}.\n"
-        "\\end{document}\n"
-    )
-    res_low = pnc.check_narrative_texts([("low.tex", lower_draft)])
-    low_codes = {w.split(" ", 1)[0] for w in res_low["warnings"]}
-    assert "CONCEPT-COINED-JARGON" in low_codes
-    assert "CONCEPT-AD-HOC-CLASS-CODE" in low_codes
-
-    # Explicit `terminology_allow` suppresses authorized domain terms cleanly
-    allow_cfg = {
-        "terminology_allow": [
-            "Input-Forced Causal Picard Operator",
-            "Healthy Digital Cascade",
-            "Parasitic Diagonal Latch",
-            "Causal-Pivot Fold Wall",
-            "Cold-Orbit Gauge Blindness",
-            "Observable Quotient Probe",
-            "\\mathcal{U}",
-        ]
-    }
-    res_allow = pnc.check_narrative_texts([("main.tex", coined_draft)], cfg=allow_cfg)
-    allow_codes = {w.split(" ", 1)[0] for w in res_allow["warnings"]}
-    assert "CONCEPT-COINED-JARGON" not in allow_codes
-    assert "CONCEPT-AD-HOC-CLASS-CODE" not in allow_codes
 
 
 def test_canonical_cross_discipline_terms_and_pre_ai_abstracts_zero_fp() -> None:
@@ -111,8 +61,6 @@ def test_canonical_cross_discipline_terms_and_pre_ai_abstracts_zero_fp() -> None
         "effective cascade gain under initial-state encoding versus input injection.\n"
         "\\end{document}\n"
     )
-    assert rptm.scan_coined_jargon(canonical_uncited) == []
-    assert rptm.scan_adhoc_class_codes(canonical_uncited) == []
     res_canon = pnc.check_narrative_texts([("canon.tex", canonical_uncited)])
     canon_codes = {w.split(" ", 1)[0] for w in res_canon["warnings"]}
     assert "CONCEPT-COINED-JARGON" not in canon_codes
@@ -122,8 +70,9 @@ def test_canonical_cross_discipline_terms_and_pre_ai_abstracts_zero_fp() -> None
     assert len(PRE_AI_ABSTRACTS) == 12
     for name, passage in PRE_AI_ABSTRACTS.items():
         doc = f"\\documentclass{{article}}\\begin{{document}}\\section{{Intro}}\n{passage}\n\\end{{document}}"
-        assert len(rptm.scan_coined_jargon(doc)) < 2, (name, rptm.scan_coined_jargon(doc))
-        assert rptm.scan_adhoc_class_codes(doc) == [], (name, rptm.scan_adhoc_class_codes(doc))
+        r_pre = pnc.check_narrative_texts([(f"{name}.tex", doc)])
+        pre_codes = {w.split(" ", 1)[0] for w in r_pre["warnings"]}
+        assert "CONCEPT-AD-HOC-CLASS-CODE" not in pre_codes, (name, r_pre["warnings"])
 
 
 def test_blind_audits_prompts_commands_and_charter_caps() -> None:
@@ -176,9 +125,6 @@ def test_blind_audits_prompts_commands_and_charter_caps() -> None:
     assert "Saddle-Node Bifurcation" in theory_md and "Kalman Observable Quotient" in theory_md
     assert "canonical cross-discipline textbook terms" in method_md
 
-    assert rds_commands.validate_commands(ROOT) == []
-    assert "Canonical-Term Rosetta" in (ROOT / "commands" / "story.md").read_text(encoding="utf-8")
-    assert "Canonical-term Rosetta" in (ROOT / "commands" / "lakatos.md").read_text(encoding="utf-8")
     assert "Rosetta Stone (zero-coinage rule)" in (
         ROOT / "skills" / "research-gate" / "references" / "theory-construction.md"
     ).read_text(encoding="utf-8")
@@ -187,13 +133,10 @@ def test_blind_audits_prompts_commands_and_charter_caps() -> None:
     assert "homemade metaphorical buzzwords" in rrl.build_closeread_prompt("Section 2", "body", "manifest")
     assert "homemade coined metaphor" in rprp.build_reader_prompt("front text", stage="front")
     assert "homemade coined metaphors" in rprp.build_reader_prompt("body text", stage="body")
-    assert "homemade metaphorical buzzwords" in rpa.build_advisor_prompt("draft")
 
     # 3. Charter line, char & aggregate LOC budgets
     for rel, cap in (
-        ("rds/doc/audit_theory.py", 1_000),
         ("rds/solve/audit.py", 1_000),
-        ("rds/doc/review_advisor.py", 950),
         ("rds/doc/review_readers.py", 1_000),
         ("rds/doc/audit_narrative.py", 1_000),
         ("rds/doc/review_rubrics.py", 1_000),
@@ -203,7 +146,6 @@ def test_blind_audits_prompts_commands_and_charter_caps() -> None:
         assert len(lines) <= cap, (rel, len(lines), cap)
 
     for rel in (
-        "rds/doc/audit_theory.py",
         "rds/solve/audit.py",
         "rds/doc/review_rubrics.py",
         "rds/doc/review_prefix.py",

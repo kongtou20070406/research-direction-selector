@@ -5,14 +5,8 @@ Zero LLM tokens by default. Loads pattern specs from `rds/doc/data/prose_rules.j
 
 from __future__ import annotations
 
-import importlib.util
-import json
-import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -102,21 +96,6 @@ _LABEL_GFX_RE = re.compile(r"\\(label|includegraphics(?:\[[^\]]*\])?)\s*\{([^}]+
 _TAB_ENV_RE = re.compile(r"\\begin\{tabular\*?\}.*?\\end\{tabular\*?\}", re.S)
 _CAMEL_EXP_RE = re.compile(r"\b([A-Z][a-z]{2,}[A-Z][a-z]+[A-Za-z0-9]*(?:[-+][A-Z][A-Za-z0-9]*)+)\b")
 _SIZE_SUFFIX_RE = re.compile(r"-(?:Tiny|Small|Base|Large|Huge|Mini|Nano|Pro|Plus|Flash|Lite|Full|Only|Short|Long|Fast|Slow)$")
-
-# ── Cadence Advisor Constants ────────────────────────────────────────────────
-
-INSTALL_HINT = "python scripts/bootstrap.py setup --yes --install-companions cadence"
-ADVISORY_BOUNDARY = (
-    "Advisory diagnostic only (never an Exit-1 gate): use top paragraphs and switch points solely to "
-    "tighten repetitive cadence or splice seams while preserving exact claims/math/citations behind `rds polish-check`."
-)
-_L1_CHANNELS = frozenset({"nominalization_suffix_rate", "passive_aux_participle_rate", "quant_citation_density"})
-_L3_CHANNELS = frozenset({"bare_demonstrative_opener", "discourse_connective_opener", "sentence_tail_closure_phase"})
-_LVL_FALLBACK_FIX = {
-    "L1": "Replace abstract nominal/passive chains with concrete domain subjects and active verbs.",
-    "L2": "Break uniform 20-32w runs with a crisp <=16w anchor paired with an evidence sentence.",
-    "L3": "Replace generic openers or closers with domain-entity bridges and concrete endings.",
-}
 
 
 # ── Part 3: Plain-Language, Honesty & ACL ARR Checker ────────────────────────
@@ -526,175 +505,127 @@ def find_codename_leaks(sources: list[tuple[str, str]] | str) -> list[dict[str, 
     return hits
 
 
-# ── Part 5: Optional Cadence Advisor ─────────────────────────────────────────
+# ── Polish-Diff Pure Helpers (re-exported by `rds.doc.audit_prose`) ──────────
 
-def is_cadence_installed() -> bool:
-    return bool(shutil.which("paper-ai-detector") or importlib.util.find_spec("paper_ai_detector"))
+STAGES: tuple[str, ...] = ("science", "story", "language", "visual")
+_FLOAT_STRIP_RE = re.compile(
+    r"\\begin\{(?:table|figure|algorithm|algorithmic|verbatim|lstlisting|minted)\*?\}"
+    r".*?\\end\{(?:table|figure|algorithm|algorithmic|verbatim|lstlisting|minted)\*?\}",
+    re.S,
+)
+_MATH_ENV_PD_RE = re.compile(r"\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|flalign\*?|eqnarray\*?)\}(.*?)\\end\{\1\}", re.S)
+_BRACKET_MATH_PD_RE = re.compile(r"(?<!\\)\\\[(.*?)(?<!\\)\\\]", re.S)
+_TAB_ENV_CAP_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|tabulary|longtable)\}(.*?)\\end\{\1\}", re.S)
+_SENT_TOK_RE = re.compile(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*")
+_ABBREV_DOT_RE = re.compile(r"\b(?:et\s+al|Fig|Figs|Tab|Sec|Secs|Eq|Eqs|Ref|Refs|vs|cf|etc|No|Vol|pp|seq|resp|approx|Dr|Prof)\.", re.I)
 
 
-def _first_num(cast: Any, default: Any, *vals: Any) -> Any:
-    for v in vals:
-        if v is not None and not isinstance(v, bool):
-            try:
-                return cast(v)
-            except (TypeError, ValueError):
-                pass
-    return default
+def classify_changed_files(paths: list[str] | None) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {"results": [], "code": [], "figures": [], "tex": [], "bib": [], "other": []}
+    for p in paths or []:
+        low = p.replace("\\", "/").lower()
+        parts = [x for x in low.split("/") if x]
+        name = parts[-1] if parts else low
+        if "results" in parts or low.endswith((".json", ".csv", ".tsv", ".npz", ".pkl", ".pt")):
+            (out["tex"] if name in ("number_provenance.json", "polish_snapshot.json", "prose_snapshot.json") else out["results"]).append(p)
+        elif low.endswith((".tex", ".sty", ".cls", ".md")): out["tex"].append(p)
+        elif low.endswith(".bib"): out["bib"].append(p)
+        elif "figures" in parts or low.endswith((".pdf", ".png", ".svg", ".html", ".jpg")): out["figures"].append(p)
+        elif low.endswith((".py", ".sh", ".ipynb", ".yaml", ".yml", ".toml")): out["code"].append(p)
+        else: out["other"].append(p)
+    return out
 
 
-def summarize_cadence_payload(raw: dict[str, Any], *, top_k: int = 3) -> dict[str, Any]:
-    """Extract document score, Top-K paragraphs, sections, switches, rhythm, IG drivers, and prescriptions."""
-    doc = raw.get("document_level") if isinstance(raw.get("document_level"), dict) else {}
-    loc = raw.get("segment_localization") if isinstance(raw.get("segment_localization"), dict) else {}
-    _ff = lambda *xs: _first_num(lambda x: round(float(x), 4), None, *xs)
-    _fi = lambda d, *xs: _first_num(int, d, *xs)
-    _cp = lambda v, n=120: str(v or "").strip().replace("\n", " ")[:n]
-    doc_prob_f = _ff(doc.get("routed_ai_prob"), raw.get("routed_ai_prob"), raw.get("ai_prob"), raw.get("document_ai_prob"))
-    splice_alert = bool(doc.get("hybrid_splice_alert", raw.get("hybrid_splice_alert", False)))
-    sents_raw = loc.get("sentences") if isinstance(loc.get("sentences"), list) else []
-    sent_prev = {
-        (str(s.get("section") or ""), pid): txt
-        for s in sents_raw
-        if isinstance(s, dict)
-        and (pid := _fi(-1, s.get("paragraph_idx"), s.get("paragraph_index"))) >= 0
-        and (txt := _cp(s.get("text") or s.get("preview")))
-    }
-    para_keys = ("para_fused_nonhuman_prob", "fused_nonhuman_prob", "nonhuman_prob", "score", "ai_prob", "routed_ai_prob")
-    ranked: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw.get("paragraphs") or raw.get("paragraph_scores") or loc.get("paragraphs") or [], 1):
-        if isinstance(item, dict) and (sf := _ff(*(item.get(k) for k in para_keys))) is not None:
-            p_num = _fi(idx, *(item.get(k) for k in ("index", "paragraph_index", "paragraph_order", "paragraph_idx")))
-            fb_prev = sent_prev.get((str(item.get("section") or ""), _fi(p_num, item.get("paragraph_idx"))), "")
-            ranked.append({"paragraph": p_num, "score": sf, "preview": _cp(item.get("preview") or item.get("text") or fb_prev)})
-        elif isinstance(item, (int, float)) and not isinstance(item, bool):
-            ranked.append({"paragraph": idx, "score": round(float(item), 4), "preview": ""})
-    if not ranked and sents_raw:
-        sent_keys = ("para_fused_nonhuman_prob", "v30_peak_prob", "peak_ai_prob", "mean_ai_prob", "nonhuman_prob", "score", "ai_prob")
-        buckets: dict[tuple[str, int], tuple[list[float], str]] = {}
-        for idx, s in enumerate(sents_raw, 1):
-            if isinstance(s, dict) and (sf := _ff(*(s.get(k) for k in sent_keys))) is not None:
-                bkey = (str(s.get("section") or ""), _fi(idx, s.get("paragraph_idx"), s.get("paragraph_index")))
-                sc, pr = buckets.setdefault(bkey, ([], ""))
-                sc.append(sf)
-                if not pr:
-                    buckets[bkey] = (sc, _cp(s.get("text") or s.get("preview")))
-        ranked = [{"paragraph": pid, "score": round(sum(sc) / len(sc), 4), "preview": pr} for (_, pid), (sc, pr) in buckets.items()]
-    ranked.sort(key=lambda r: r["score"], reverse=True)
-    raw_secs = loc.get("section_scores") or raw.get("section_scores") or []
-    sec_scores = [
-        {"section": str(it.get("section") or ""), "score": sf, "risk_tier": it.get("risk_tier")}
-        for it in raw_secs
-        if isinstance(it, dict) and (sf := _ff(it.get("routed_ai_prob"), it.get("v30_section_prob"), it.get("score"))) is not None
+def _parse_num_token(tok: str) -> tuple[float, int, bool] | None:
+    s = tok.strip().replace("\\", "").replace(" ", "").replace(",", "").replace("\u2212", "-")
+    is_pct = s.endswith("%")
+    s = s[:-1] if is_pct else s
+    if not s: return None
+    try: return float(s), (len(s.split(".", 1)[1]) if "." in s else 0), is_pct
+    except ValueError: return None
+
+
+def number_explained_by_old(tok: str, old_tokens: set[str]) -> bool:
+    """Return True if `tok` matches an old number verbatim or via rounding / ratio<->percent conversion."""
+    _nn = lambda x: x.strip().replace("\\", "").replace(" ", "").replace(",", "").replace("\u2212", "-")
+    if (norm_new := _nn(tok)) in {_nn(t) for t in old_tokens} or (parsed := _parse_num_token(tok)) is None:
+        return True
+    v_new, dec_new, is_pct_new = parsed
+    if dec_new == 0 and not is_pct_new and not norm_new.startswith(("+", "-")) and 0 <= v_new < 10:
+        return True
+    tol, old_vals = 0.55 * (10.0 ** (-dec_new)) + 1e-9, []
+    for ot in old_tokens:
+        if (op := _parse_num_token(ot)) is None:
+            continue
+        v_old, _, is_pct_old = op
+        old_vals.append(v_old)
+        if is_pct_new and not is_pct_old:
+            scales = [1.0, 100.0]
+        elif is_pct_old and not is_pct_new:
+            scales = [1.0, 0.01]
+        elif not is_pct_new and not is_pct_old:
+            scales = [1.0, 100.0, 0.01]
+        else:
+            scales = [1.0]
+        if any(abs(v_old * sc - v_new) <= tol for sc in scales):
+            return True
+    uniq = sorted(set(old_vals))[:200]
+    for i, a in enumerate(uniq):
+        for b in uniq[i + 1 :]:
+            cands = [b - a] + ([b / a, (b - a) / abs(a) * 100.0] if abs(a) > 1e-12 else []) + ([(b - a) / abs(b) * 100.0] if abs(b) > 1e-12 else [])
+            if any(abs(c - v_new) <= tol or abs(c * 100.0 - v_new) <= tol for c in cands): return True
+    return False
+
+
+def _split_top_level_rows(body: str) -> list[str]:
+    rows, depth, start, i, n = [], 0, 0, 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            if body[i + 1] == "\\" and depth == 0:
+                rows.append(body[start:i]); i += 2; start = i; continue
+            i += 2; continue
+        depth += 1 if ch == "{" else (-1 if ch == "}" and depth > 0 else 0); i += 1
+    return [*rows, body[start:]]
+
+
+def _plain_body(raw_text: str) -> str:
+    clean = tex_parse.strip_tex_comments(raw_text or "")
+    if "\\begin{document}" in clean:
+        clean = clean.split("\\begin{document}", 1)[1].split("\\end{document}", 1)[0]
+    s = _TAB_ENV_CAP_RE.sub(" ", _FLOAT_STRIP_RE.sub(" ", _MATH_ENV_PD_RE.sub(" ", _BRACKET_MATH_PD_RE.sub(" ", clean))))
+    s = re.sub(r"\\(?:cite[a-z]*|ref|cref|Cref|autoref|eqref|label|url|href)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", s)
+    s = re.sub(r"\\(?:textbf|textit|emph|texttt|mathrm|text|textsc)\{([^{}]*)\}", r"\1", s)
+    return re.sub(r"\s+", " ", re.sub(r"[{}$~]", " ", re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", s))).strip()
+
+
+def _detect_deleted_sentences(old_text: str, new_text: str) -> list[dict[str, Any]]:
+    if not old_text or old_text == new_text: return []
+    _toks = lambda s: {w.lower() for w in _SENT_TOK_RE.findall(s) if len(w) >= 4 or any(c.isdigit() for c in w)}
+    def _sents(t: str) -> list[str]:
+        safe = _ABBREV_DOT_RE.sub(lambda m: m.group(0)[:-1] + "\x00", t)
+        return [
+            p.replace("\x00", ".").strip()
+            for p in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])", safe)
+            if len(_SENT_TOK_RE.findall(p)) >= 6
+        ]
+    new_plain = _plain_body(new_text)
+    new_st, new_all = [_toks(s) for s in _sents(new_plain)], _toks(new_plain)
+    return [
+        {"sentence": s[:180], "words": len(s.split())}
+        for s in _sents(_plain_body(old_text))
+        if (
+            len(st := _toks(s)) >= 3
+            and max((len(st & nt) / len(st) for nt in new_st), default=0.0) < 0.40
+            and (len(st & new_all) / len(st)) < 0.55
+        )
     ]
-    sp_raw = raw.get("switch_points") if raw.get("switch_points") is not None else loc.get("switch_points")
-    mp = (sp_raw.get("multi_peak_nms") or sp_raw.get("peaks") or []) if isinstance(sp_raw, dict) else sp_raw
-    switches = list(mp[:6]) if isinstance(mp, list) else []
-    rhy_raw = next((d for d in (doc.get("rhythm_profile"), raw.get("rhythm_profile"), loc.get("paragraph_metrics"), raw.get("paragraph_metrics")) if isinstance(d, dict)), {})
-    rhythm = {
-        "monotone_run3_rate": _ff(rhy_raw.get("monotone_run3_rate")),
-        "hollow_ending_rate": _ff(rhy_raw.get("hollow_ending_rate")),
-        "paragraph_dag_sink_grounding": _ff(rhy_raw.get("paragraph_dag_sink_grounding"), rhy_raw.get("dag_sink_grounding")),
-    }
-    drivers = [
-        {"sentence": _fi(i, r.get("sentence_idx"), r.get("sentence")), "paragraph": _fi(0, r.get("paragraph_idx"), r.get("paragraph")),
-         "channel": str(r.get("dominant_channel") or r.get("channel") or ""), "magnitude": (mag := _ff(r.get("magnitude"), r.get("attribution"), r.get("score"))),
-         "attribution": mag, "advice": _cp(r.get("explanation") or r.get("advice"), 160)}
-        for i, r in enumerate((loc.get("integrated_gradients_top5") or raw.get("integrated_gradients_top5") or [])[:5], 1)
-        if isinstance(r, dict) and (r.get("dominant_channel") or r.get("channel"))
-    ]
-    rx: list[str] = []
-    for d in drivers[:4]:
-        lvl = "L1" if d["channel"] in _L1_CHANNELS else ("L3" if d["channel"] in _L3_CHANNELS else "L2")
-        coord = f"P{d['paragraph']}/S{d['sentence']}" if d["paragraph"] > 0 else f"S{d['sentence']}"
-        rx.append(f"[{lvl} {coord} · {d['channel']}] {d['advice'] or _LVL_FALLBACK_FIX[lvl]}")
-    if (mr := rhythm.get("monotone_run3_rate")) is not None and mr >= 0.35:
-        rx.append(f"[L2 · monotone_run3={mr}] Break 3+ medium-sentence runs with a crisp <=16w claim anchor.")
-    if (he := rhythm.get("hollow_ending_rate")) is not None and he > 0:
-        rx.append(f"[L3 · hollow_ending={he}] Close paragraphs on a concrete measured entity, mechanism, or boundary.")
-    if (sg := rhythm.get("paragraph_dag_sink_grounding")) is not None and sg < 0.50:
-        rx.append(f"[L3 · sink_grounding={sg}] Ground paragraph endings in entities or metrics introduced earlier.")
-    if switches or splice_alert:
-        sw_s = ", ".join(str(x.get("sentence_idx", x) if isinstance(x, dict) else x) for x in switches[:4]) or "detected"
-        rx.append(f"[L3 · splice_seam] Smooth abrupt cadence transition near {sw_s} while preserving exact claims.")
-    return {
-        "ok": True, "advisory_only": True, "installed": True, "document_ai_prob": doc_prob_f, "hybrid_splice_alert": splice_alert,
-        "top_paragraphs": ranked[: max(1, int(top_k))], "section_scores": sec_scores, "switch_points": switches,
-        "rhythm_profile": rhythm, "top_channel_drivers": drivers, "rewrite_prescriptions": list(dict.fromkeys(rx))[:6], "advisory_note": ADVISORY_BOUNDARY,
-    }
 
 
-def run_cadence_audit(target: Path, *, window_mode: str = "paragraph_adaptive", lexical_addon: bool = False, top_k: int = 3, runner=subprocess.run) -> dict[str, Any]:
-    """Run optional HoloCadence-1D CPU scan on an English .pdf/.tex/.md manuscript and return advisory summary."""
-    t = Path(target).expanduser().resolve()
-    if not t.is_file():
-        return {"ok": False, "advisory_only": True, "error": f"manuscript file not found: {t}"}
-    if not is_cadence_installed() and runner is subprocess.run:
-        return {
-            "ok": True, "advisory_only": True, "installed": False, "target": str(t),
-            "install_hint": INSTALL_HINT,
-            "advisory_note": "Optional companion `paper-ai-detector` is not installed; skipping cadence scan.",
-        }
-    with tempfile.TemporaryDirectory(prefix="rds_cadence_") as tmp:
-        out_json = Path(tmp) / "cadence.json"
-        cmd = [
-            sys.executable, "-B", "-m", "paper_ai_detector", "scan", str(t),
-            "--window-mode", window_mode, "--json-out", str(out_json),
-        ] + (["--lexical-addon"] if lexical_addon else [])
-        win_kw = {"creationflags": kfs.WIN_NO_WINDOW} if os.name == "nt" else {}
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", CUDA_VISIBLE_DEVICES="")
-        proc = runner(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False, env=env, **win_kw)
-        if proc.returncode != 0 or not out_json.is_file():
-            err_tail = (proc.stderr or proc.stdout or "").strip()[:300]
-            crlf_hint = (
-                " (Windows CRLF checkout detected: normalize paper-ai-detector artifacts/ line endings to LF)"
-                if "checksum mismatch" in err_tail.lower() else ""
-            )
-            return {
-                "ok": True, "advisory_only": True, "installed": True, "target": str(t),
-                "warning": f"cadence scan exited {proc.returncode}: {err_tail}{crlf_hint}",
-                "advisory_note": ADVISORY_BOUNDARY,
-            }
-        try:
-            raw = json.loads(out_json.read_text(encoding="utf-8-sig"))
-        except ValueError as exc:
-            return {"ok": True, "advisory_only": True, "installed": True, "target": str(t), "warning": f"invalid JSON: {exc}"}
-        summary = summarize_cadence_payload(raw if isinstance(raw, dict) else {}, top_k=top_k)
-        summary["target"], summary["window_mode"] = str(t), window_mode
-        return summary
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Standalone CLI entry point for `plain_check` (`prose | chat | archive`)."""
-    import argparse
-    ap = argparse.ArgumentParser(prog="plain_check", description="Four-view plain-language, prose honesty & ACL ARR checker.")
-    ap.add_argument("file", nargs="?", type=Path, default=None)
-    ap.add_argument("--mode", choices=("prose", "chat", "archive"), default="prose")
-    ap.add_argument("--venue", choices=("auto", "acl", "icml", "neurips", "cvpr", "jmlr", "general"), default="auto")
-    ap.add_argument("--allow-tex", action="store_true")
-    ap.add_argument("--json", action="store_true")
-    args = ap.parse_args(argv)
-    if args.file is not None and not args.file.exists():
-        print(f"plain_check: input path not found: {args.file}", file=sys.stderr)
-        return 2
-    if args.file is not None and not args.allow_tex and (
-        (args.file.is_file() and args.file.suffix.lower() == ".tex")
-        or (args.file.is_dir() and any(args.file.glob("*.tex")) and not any(args.file.glob("*.md")))
-    ):
-        skip = {
-            "mode": args.mode, "skipped_tex_use_paper_gate": True, "finding_count": 0,
-            "findings": [], "audit_risk": "low", "audit_counts": {"blocker": 0, "warn": 0, "info": 0},
-        }
-        print(json.dumps(skip, ensure_ascii=False, indent=2) if args.json else f"PLAIN_CHECK [{args.mode}] skipped .tex target (use `rds verify`, or `--allow-tex`)")
-        return 0
-    if args.mode == "archive":
-        ap_mod = __import__("rds.doc.audit_prose", fromlist=["audit_archive_path", "audit_archive_markdown", "format_archive_report"])
-        res = ap_mod.audit_archive_path(args.file) if args.file is not None else ap_mod.audit_archive_markdown(sys.stdin.read(), name="<stdin>")
-        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else ap_mod.format_archive_report(res))
-        return 0 if res["ok"] else 1
-    raw = load_text_with_inputs(args.file) if args.file is not None else sys.stdin.read()
-    res = check_chat(raw) if args.mode == "chat" else check_prose(raw, venue=args.venue)
-    print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"PLAIN_CHECK [{res['mode']}] findings={res['finding_count']}")
-    return 0
+def _collect_file_map(path: Path) -> dict[str, str]:
+    if path.is_file(): return {path.name: path.read_text(encoding="utf-8-sig", errors="replace")}
+    files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in {".tex", ".md"} and ".gate_" not in p.as_posix())
+    return {p.relative_to(path).as_posix(): p.read_text(encoding="utf-8-sig", errors="replace") for p in files}
 
 
 

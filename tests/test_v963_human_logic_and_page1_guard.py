@@ -16,7 +16,7 @@ for _p in (ROOT / "scripts", ROOT / "skills" / "paper-write" / "scripts"):
         sys.path.insert(0, str(_p))
 
 from rds.doc import audit_narrative as pnc  # noqa: E402
-from rds.doc import audit_behavior as polish_diff  # noqa: E402
+from rds.doc import audit_prose as polish_diff  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.doc import audit_prefix as rds_paper_front_read  # noqa: E402
 from rds.doc import review_core as review_format_lib  # noqa: E402
@@ -267,7 +267,7 @@ def test_human_owned_zh_logic_protocol_and_charter_caps() -> None:
         "rds/doc/audit_prefix.py",
         "rds/doc/ledger.py",
         "rds/doc/audit_narrative.py",
-        "rds/doc/audit_behavior.py",
+        "rds/doc/audit_prose.py",
         "rds/doc/gate.py",
         "rds/doc/review_panel.py",
         "rds/doc/review_readers.py",

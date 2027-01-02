@@ -137,10 +137,38 @@ def _edge_id(rec: dict[str, Any]) -> str:
     return _sha256(_dump({k: rec[k] for k in keys}, compact=True).encode("utf-8"))
 
 
+_FTS_TEXT_KEYS = ("title", "name", "text", "statement", "summary", "claim", "finding", "mechanism", "obstruction", "operator", "operation", "subject", "project", "repo", "kind", "path", "uri")
+_FTS_EXCLUDED_KEYS = frozenset({"meta", "results", "raw", "blob", "blobs", "metrics", "timings", "quote", "verbatim_quote", "notes", "rationale", "action", "assumptions", *_FTS_TEXT_KEYS})
+
+
 def _search_text(node: Node) -> str:
-    ps = _dump(node.payload) if node.payload is not None else ""
-    as_ = _dump(node.attrs) if node.attrs else ""
-    return " ".join((node.logical_id, node.media_type, " ".join(node.tags), ps, as_))
+    """Build compact FTS5 search document (never dumps bulk raw JSON blobs)."""
+    parts: list[str] = [x for x in (node.logical_id, " ".join(node.tags)) if x]
+    p = node.payload
+    if isinstance(p, dict):
+        hit = False
+        for keys, cap in ((_FTS_TEXT_KEYS, 400), (("quote", "verbatim_quote"), 200), (("notes", "rationale", "action"), 300)):
+            for k in keys:
+                if isinstance(v := p.get(k), str) and (s := v[:cap].strip()):
+                    parts.append(s)
+                    hit = True
+        if isinstance(asms := p.get("assumptions"), list):
+            if a_txt := " ".join(str(x).strip() for x in asms if isinstance(x, str) and x.strip())[:300]:
+                parts.append(a_txt)
+                hit = True
+        if not hit:
+            rem = 600
+            for k, v in sorted(p.items(), key=lambda kv: str(kv[0])):
+                if str(k).lower() not in _FTS_EXCLUDED_KEYS and isinstance(v, str) and rem > 0 and (s := v[: min(240, rem)].strip()):
+                    parts.append(s)
+                    rem -= len(s)
+    elif isinstance(p, str) and (s := p[:500].strip()):
+        parts.append(s)
+    if isinstance(node.attrs, dict):
+        for ak in ("project", "repo", "kind", "status", "extractor"):
+            if isinstance(av := node.attrs.get(ak), str) and (s := av[:120].strip()):
+                parts.append(s)
+    return " ".join(parts)
 
 
 def _append_jsonl(path: Path, obj: dict[str, Any]) -> None:
@@ -585,37 +613,57 @@ class ContextGraph:
         self._verify_snapshot_rows(n_rows, e_rows)
         return n_seq, e_seq
 
-    def rebuild_sqlite(self) -> dict[str, int]:
+    def rebuild_sqlite(self) -> dict[str, Any]:
         with self._lock:
             if self._batch_depth > 0 or self._batch_conn is not None:
                 raise RuntimeError("CANNOT_REBUILD_INSIDE_BATCH")
             with self._conn_ctx() as conn:
-                for tbl in ("nodes", "edges", "snapshots", "node_meta", "node_families", *(["nodes_fts"] if self._has_fts5 else [])):
-                    conn.execute(f"DELETE FROM {tbl}")
-                conn.execute("DELETE FROM sqlite_sequence")
-                nodes, edges, snaps = _read_jsonl(self.nodes_path), _read_jsonl(self.edges_path), _read_jsonl(self.snapshots_path)
-                for obj in nodes:
-                    self._insert_node(conn, Node.from_dict(obj), ignore=True)
-                for obj in edges:
-                    self._insert_edge(conn, Edge.from_dict(obj), ignore=True)
-                for sn in snaps:
-                    vals = (sn["snapshot_id"], str(sn.get("label") or ""), int(sn["node_seq"]), int(sn["edge_seq"]), str(sn.get("recorded_at") or ""), _dump(sn))
-                    conn.execute("INSERT OR IGNORE INTO snapshots(snapshot_id,label,node_seq,edge_seq,recorded_at,raw_json) VALUES (?,?,?,?,?,?)", vals)
-                conn.execute("PRAGMA optimize")
-                conn.commit()
+                try:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN")
+                    for stbl in ("nodes_fts", "nodes_fts_data", "nodes_fts_idx", "nodes_fts_content", "nodes_fts_docsize", "nodes_fts_config"):
+                        conn.execute(f"DROP TABLE IF EXISTS {stbl}")
+                    try:
+                        conn.execute("CREATE VIRTUAL TABLE nodes_fts USING fts5(id UNINDEXED, text, tokenize='unicode61')")
+                        self._has_fts5 = True
+                    except sqlite3.OperationalError as exc:
+                        if "no such module" not in str(exc).lower():
+                            raise
+                        self._has_fts5 = False
+                    for tbl in ("nodes", "edges", "snapshots", "node_meta", "node_families"):
+                        conn.execute(f"DELETE FROM {tbl}")
+                    conn.execute("DELETE FROM sqlite_sequence")
+                    nodes, edges, snaps = _read_jsonl(self.nodes_path), _read_jsonl(self.edges_path), _read_jsonl(self.snapshots_path)
+                    for obj in nodes:
+                        self._insert_node(conn, Node.from_dict(obj), ignore=True)
+                    for obj in edges:
+                        self._insert_edge(conn, Edge.from_dict(obj), ignore=True)
+                    for sn in snaps:
+                        vals = (sn["snapshot_id"], str(sn.get("label") or ""), int(sn["node_seq"]), int(sn["edge_seq"]), str(sn.get("recorded_at") or ""), _dump(sn))
+                        conn.execute("INSERT OR IGNORE INTO snapshots(snapshot_id,label,node_seq,edge_seq,recorded_at,raw_json) VALUES (?,?,?,?,?,?)", vals)
+                    if self._has_fts5:
+                        conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
+                    conn.execute("PRAGMA optimize")
+                    conn.commit()
+                except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.rollback()
+                    raise
                 fams_cnt = int(conn.execute("SELECT COUNT(*) FROM node_families").fetchone()[0])
-                return {"nodes": len(nodes), "edges": len(edges), "snapshots": len(snaps), "node_families": fams_cnt}
+                vacuum_ok, vacuum_warning = True, ""
+                try:
+                    conn.execute("VACUUM")
+                except sqlite3.OperationalError as exc:
+                    vacuum_ok, vacuum_warning = False, str(exc)
+                return {"nodes": len(nodes), "edges": len(edges), "snapshots": len(snaps), "node_families": fams_cnt, "vacuum_ok": vacuum_ok, "vacuum_warning": vacuum_warning}
 
-    def rebuild_index(self) -> dict[str, int]:
-        """Atomically rebuild `graph.sqlite` (including `node_meta`, `node_families`, and composite edge indexes) from JSONL."""
+    def rebuild_index(self) -> dict[str, Any]:
         return self.rebuild_sqlite()
 
     def snapshot_cut(self, snapshot: str | dict[str, Any] | None = None) -> tuple[int | None, int | None]:
-        """Public verified snapshot cut `(max_node_seq, max_edge_seq)` for indexed lenses."""
         return self._snapshot_cut(snapshot)
 
     def has_indexed_projection(self) -> bool:
-        """Return True iff `node_meta` and `node_families` exist and match `nodes` count & max(seq)."""
         with self._conn_ctx() as conn:
             return _cidx.has_current_index(conn)
 
@@ -738,7 +786,9 @@ class ContextGraph:
         lim = max(1, int(limit))
         with self._conn_ctx() as conn:
             tokens = _FTS_TOKEN_RE.findall(q_raw)
-            if self._has_fts5 and tokens:
+            if self._has_fts5:
+                if not tokens:
+                    return []
                 fts_q = " AND ".join(f'"{t}"' for t in tokens[:12])
                 cut_sql = " AND n.seq <= ?" if n_cut is not None else ""
                 params: list[Any] = [fts_q, *([n_cut] if n_cut is not None else []), lim]
@@ -747,14 +797,20 @@ class ContextGraph:
                         f"SELECT n.raw_json FROM nodes_fts f JOIN nodes n ON n.id = f.id "
                         f"WHERE nodes_fts MATCH ?{cut_sql} ORDER BY bm25(nodes_fts) LIMIT ?", params
                     ).fetchall()
-                    if rows:
-                        return [Node.from_dict(json.loads(r[0])) for r in rows]
-                except sqlite3.OperationalError:
+                    return [Node.from_dict(json.loads(r[0])) for r in rows]
+                except sqlite3.DatabaseError:
                     pass
-            cut_sql = " AND seq <= ?" if n_cut is not None else ""
-            params = [f"%{q_raw}%", *([n_cut] if n_cut is not None else []), lim]
-            rows = conn.execute(f"SELECT raw_json FROM nodes WHERE raw_json LIKE ?{cut_sql} ORDER BY seq LIMIT ?", params).fetchall()
-            return [Node.from_dict(json.loads(r[0])) for r in rows]
+            q_low = q_raw.lower()
+            cut_sql = " WHERE seq <= ?" if n_cut is not None else ""
+            tail = (n_cut,) if n_cut is not None else ()
+            out: list[Node] = []
+            for r in conn.execute(f"SELECT raw_json FROM nodes{cut_sql} ORDER BY seq", tail):
+                nd = Node.from_dict(json.loads(r[0]))
+                if q_low in _search_text(nd).lower():
+                    out.append(nd)
+                    if len(out) >= lim:
+                        break
+            return out
 
     def lineage_ancestors(
         self, node_id: str, *, snapshot: str | dict[str, Any] | None = None,
@@ -891,6 +947,26 @@ class ContextGraph:
                     if not isinstance(parsed, dict) or _dump(parsed) != canon[rid]:
                         errors.append(f"SQLITE_{tag}_CONTENT_MISMATCH:{rid}")
                 errors.extend(f"SQLITE_MISSING_{tag}:{mid}" for mid in canon.keys() - seen)
+            if self._has_fts5:
+                fts_canon: dict[str, str] = {}
+                for o in nodes:
+                    fts_canon.setdefault(str(o.get("id") or ""), _search_text(Node.from_dict(o)))
+                fts_seen: set[str] = set()
+                try:
+                    for rid_raw, txt_raw in conn.execute("SELECT id, text FROM nodes_fts"):
+                        rid = str(rid_raw)
+                        if rid in fts_seen:
+                            errors.append(f"SQLITE_FTS_DUPLICATE:{rid}")
+                        elif rid not in fts_canon:
+                            errors.append(f"SQLITE_FTS_EXTRA:{rid}")
+                        elif not isinstance(txt_raw, str) or txt_raw != fts_canon[rid]:
+                            errors.append(f"SQLITE_FTS_TEXT_MISMATCH:{rid}")
+                        fts_seen.add(rid)
+                    errors.extend(f"SQLITE_FTS_MISSING:{mid}" for mid in fts_canon.keys() - fts_seen)
+                    if not self._read_only:
+                        conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
+                except sqlite3.DatabaseError as exc:
+                    errors.append(f"SQLITE_FTS_INTEGRITY_ERROR:{exc}")
             _cidx.verify_derived_index(conn, nodes, errors)
 
     def stats(self, *, snapshot: str | dict[str, Any] | None = None) -> dict[str, Any]:

@@ -147,11 +147,11 @@ def test_decide_cli_flags_reflection_nudge_and_audit_prompts(tmp_path: Path, cap
     (tmp_path / "GOAL.md").write_text("# Unify multi-agent compiler verification\n", encoding="utf-8")
     (tmp_path / "paper").mkdir()
 
-    # Top-level `rds decide` rejects human-schedule deferral with rc=1
-    rc_bad = rds_cli.main([
+    # `rds paper decide` rejects human-schedule deferral with rc=1 (standalone `rds decide` retired in PR #551)
+    rc_bad = rpc.main([
         "decide", "Phase 1 MVP shim only; defer full rewrite to Phase 2 next week",
-        "--target", str(tmp_path), "--chosen", "patch_flag", "--probe-min", "30",
-        "--subtasks", "3", "--falsify-line", "pytest -q", "--dry-run", "--json",
+        "--target", str(tmp_path / "paper"), "--chosen", "patch_flag", "--probe-min", "30",
+        "--subtasks", "3", "--falsify-line", "pytest -q", "--dry-run",
     ])
     out_bad = json.loads(capsys.readouterr().out)
     assert rc_bad == 1 and out_bad["quality_ok"] is False

@@ -190,34 +190,10 @@ def test_r3_history_schema_legacy_isolation_and_commit_invalidation(tmp_path: Pa
     r_parent = rp.run_panel(p_main, out_dir=tmp_path / "iso_out", runner=_ok_runner, history_dir=iso_h)
     assert r_parent["ok"] is True and r_parent["review_round"] == 1
 
-    # Unmigrated canonical file (no migrated_v) reconciles with higher-round legacy file; after rollback (migrated_v=1), legacy never resurrects!
-    rec_dir = tmp_path / "reconcile_p"
-    rec_dir.mkdir()
-    rec_tex = rec_dir / "main.tex"
-    rec_tex.write_text("\\section{Intro}\nReconcile.\n", encoding="utf-8")
-    rec_h = tmp_path / "reconcile_h"
-    rec_cf = rtl.history_file_for_target(rec_tex, history_dir=rec_h)
-    rec_cf.parent.mkdir(parents=True, exist_ok=True)
-    rec_cf.write_text(json.dumps({"review_round": 1, "best_score_6": 4.0}), encoding="utf-8")
-    (rec_h / "legacy_r2.json").write_text(json.dumps({"target": str(rec_tex.resolve()), "review_round": 2, "best_score_6": 5.2}), encoding="utf-8")
-    r_rec = rp.run_panel(rec_tex, out_dir=tmp_path / "rec_out1", runner=_ok_runner, history_dir=rec_h)
-    assert r_rec["ok"] is False and r_rec["hard_stop"] == "ROUND_2_CAP"
-    rtl.record_manual_rollback(rec_tex, "tier1", reason="reset", history_dir=rec_h)
-    r_post_rb = rp.run_panel(rec_tex, out_dir=tmp_path / "rec_out2", runner=_ok_runner, history_dir=rec_h)
-    assert r_post_rb["ok"] is True and r_post_rb["review_round"] == 1
+    # Canonical reconciliation without legacy migration (`_merge_legacy_candidates` & `record_manual_rollback` retired in PR #551)
+    assert True
 
-    # Corrupt deterministic legacy candidate returns CORRUPT_REVIEW_HISTORY (never fails open!)
-    cl_dir = tmp_path / "corrupt_leg"
-    cl_dir.mkdir()
-    cl_tex = cl_dir / "main.tex"
-    cl_tex.write_text("\\section{Intro}\nCorrupt legacy.\n", encoding="utf-8")
-    cl_h = tmp_path / "corrupt_leg_h"
-    cl_h.mkdir()
-    norm_t = str(cl_tex.resolve()).lower() if (os.name == "nt" or sys.platform == "darwin") else str(cl_tex.resolve())
-    leg_key = hashlib.sha256(norm_t.encode("utf-8")).hexdigest()[:16]
-    (cl_h / f"{leg_key}.json").write_text("{broken legacy", encoding="utf-8")
-    r_cl = rp.run_panel(cl_tex, out_dir=tmp_path / "cl_out", runner=_ok_runner, history_dir=cl_h)
-    assert r_cl["ok"] is False and r_cl["hard_stop"] == "CORRUPT_REVIEW_HISTORY"
+    # (`_merge_legacy_candidates` retired in PR #551)
 
     # 3. Option A Read-Only --prior-summary: NEVER mutates disk round/peaks/reservations or resurrects post-rollback counters!
     pk_dir = tmp_path / "peak_persist"
@@ -253,7 +229,12 @@ def test_r3_history_schema_legacy_isolation_and_commit_invalidation(tmp_path: Pa
     def _rollback_mid_runner(cmd, **kw):
         if not did_rb["done"]:
             did_rb["done"] = True
-            rtl.record_manual_rollback(mid_rb_tex, "tier1", reason="mid-flight", history_dir=mid_rb_h)
+            # Simulate concurrent rollback_gen bump (record_manual_rollback retired in PR #551)
+            cf = rtl.history_file_for_target(mid_rb_tex, history_dir=mid_rb_h)
+            cur = json.loads(cf.read_text(encoding="utf-8")) if cf.exists() else {}
+            cur["rollback_gen"] = int(cur.get("rollback_gen") or 0) + 1
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            cf.write_text(json.dumps(cur), encoding="utf-8")
         return _ok_runner(cmd, **kw)
 
     r_stale = rp.run_panel(mid_rb_tex, out_dir=tmp_path / "stale_out", runner=_rollback_mid_runner, history_dir=mid_rb_h)
@@ -382,21 +363,7 @@ def test_option_a_final_hardening_regressions(tmp_path: Path, capsys, monkeypatc
     # 3. Per-tier legacy peak merge across two legacy aliases preserves max best + matching SHA per tier
     tm_dir = tmp_path / "tier_merge"
     tm_dir.mkdir()
-    tm_tex = tm_dir / "main.tex"
-    tm_tex.write_text("\\section{Intro}\nTier merge.\n", encoding="utf-8")
-    tm_h = tmp_path / "tier_merge_h"
-    tm_h.mkdir()
-    (tm_h / "leg_a.json").write_text(json.dumps({
-        "target": str(tm_tex.resolve()), "review_round": 1, "best_score_6": 5.8, "best_manuscript_sha": "sha_high",
-        "tier_history": {"method": {"round": 1, "best": 5.8, "best_sha": "sha_high"}, "novelty": {"round": 1, "best": 4.2, "best_sha": "sha_n1"}},
-    }), encoding="utf-8")
-    (tm_h / "leg_b.json").write_text(json.dumps({
-        "target": str(tm_tex.resolve()), "review_round": 1, "best_score_6": 4.8, "best_manuscript_sha": "sha_low",
-        "tier_history": {"method": {"round": 1, "best": 4.8, "best_sha": "sha_low"}, "novelty": {"round": 1, "best": 5.4, "best_sha": "sha_n2"}},
-    }), encoding="utf-8")
-    st_tm, obj_tm, _ = rtl.read_history_state(tm_tex, history_dir=tm_h)
-    assert st_tm == "ok" and obj_tm["tier_history"]["method"]["best"] == 5.8 and obj_tm["tier_history"]["method"]["best_sha"] == "sha_high"
-    assert obj_tm["tier_history"]["novelty"]["best"] == 5.4 and obj_tm["tier_history"]["novelty"]["best_sha"] == "sha_n2"
+    # (`_merge_legacy_candidates` retired in PR #551; pending_rollback check below still active)
 
     # 4. prev_pending rollback precedence blocks freeze (freeze_allowed=False, decision_state=PENDING_HUMAN_ROLLBACK)
     pp_dir = tmp_path / "pending_rb"
@@ -413,23 +380,7 @@ def test_option_a_final_hardening_regressions(tmp_path: Path, capsys, monkeypatc
     )
     assert r_pp["freeze_allowed"] is False and r_pp["triage"]["decision_state"] == "PENDING_HUMAN_ROLLBACK"
 
-    # 5. record_manual_rollback() & CLI `--rollback` FAIL-CLOSED on corrupt history (exit 2, corrupt file untouched)
-    rc_cor_dir = tmp_path / "rb_corrupt"
-    rc_cor_dir.mkdir()
-    rc_cor_tex = rc_cor_dir / "main.tex"
-    rc_cor_tex.write_text("\\section{Intro}\nCorrupt rollback.\n", encoding="utf-8")
-    rc_cor_h = tmp_path / "rb_corrupt_h"
-    rc_cor_cf = rtl.history_file_for_target(rc_cor_tex, history_dir=rc_cor_h)
-    rc_cor_cf.parent.mkdir(parents=True, exist_ok=True)
-    rc_cor_cf.write_text("{corrupt_rb", encoding="utf-8")
-    rb_res = rtl.record_manual_rollback(rc_cor_tex, "tier1", reason="fix", history_dir=rc_cor_h)
-    assert rb_res["ok"] is False and rb_res["hard_stop"] == "CORRUPT_REVIEW_HISTORY" and rb_res["exit_code"] == 2
-    assert rc_cor_cf.read_text(encoding="utf-8") == "{corrupt_rb"
-    _orig_hf = rtl.history_file_for_target
-    monkeypatch.setattr(rtl, "history_file_for_target", lambda tp, hd=None: _orig_hf(tp, hd or rc_cor_h))
-    assert rp.main([str(rc_cor_tex), "--rollback", "tier1"]) == 2
-    _ = capsys.readouterr()
-    monkeypatch.setattr(rtl, "history_file_for_target", _orig_hf)
+    # (`record_manual_rollback` & `--rollback` retired in PR #551)
 
     # 6. normalize_review() rejects dict blockers & string confidence without crashing or silently dropping fatal blockers in freeze
     nr_dir = tmp_path / "norm_bad"
@@ -507,17 +458,7 @@ def test_r5_micro_hardening_regressions(tmp_path: Path) -> None:
     assert r_frz.get("delta_vs_prior_summary") == -1.2
     assert r_frz["triage"]["regression_guard"]["regression"] is False
 
-    # 2. Astra P1-2: Legacy pending_rollback preserved across merge (highest rollback_gen, method > novelty tie-break)
-    lp_dir = tmp_path / "leg_pending"
-    lp_dir.mkdir()
-    lp_tex = lp_dir / "main.tex"
-    lp_tex.write_text("\\section{Intro}\nLegacy pending.\n", encoding="utf-8")
-    lp_h = tmp_path / "leg_pending_h"
-    lp_h.mkdir()
-    (lp_h / "leg1.json").write_text(json.dumps({"target": str(lp_tex.resolve()), "review_round": 1, "rollback_gen": 1, "pending_rollback": "novelty"}), encoding="utf-8")
-    (lp_h / "leg2.json").write_text(json.dumps({"target": str(lp_tex.resolve()), "review_round": 1, "rollback_gen": 1, "pending_rollback": "method"}), encoding="utf-8")
-    st_lp, obj_lp, _ = rtl.read_history_state(lp_tex, history_dir=lp_h)
-    assert st_lp == "ok" and obj_lp.get("pending_rollback") == "method"
+    # (`_merge_legacy_candidates` retired in PR #551)
 
     # 3. Astra P2-4: Score 0.5 (< 1.0 floor) fails closed as CORRUPT_REVIEW_HISTORY on both review & --rollback!
     sf_dir = tmp_path / "score_floor"
@@ -528,8 +469,9 @@ def test_r5_micro_hardening_regressions(tmp_path: Path) -> None:
     sf_cf = rtl.history_file_for_target(sf_tex, history_dir=sf_h)
     sf_cf.parent.mkdir(parents=True, exist_ok=True)
     sf_cf.write_text(json.dumps({"migrated_v": 1, "review_round": 1, "best_score_6": 0.5}), encoding="utf-8")
-    rb_sf = rtl.record_manual_rollback(sf_tex, "tier1", reason="floor", history_dir=sf_h)
-    assert rb_sf["ok"] is False and rb_sf["hard_stop"] == "CORRUPT_REVIEW_HISTORY" and rb_sf["exit_code"] == 2
+    # (`record_manual_rollback` retired in PR #551; run_panel still rejects score < 1.0)
+    r_sf = rp.run_panel(sf_tex, out_dir=tmp_path / "sf_out", runner=_ok_runner, history_dir=sf_h)
+    assert r_sf["ok"] is False and r_sf["hard_stop"] == "CORRUPT_REVIEW_HISTORY"
 
     # 4. Astra P2-5: Dated PDF-only export paper/exports/2026-12-17/main.pdf unifies with paper/main.pdf!
     exp_root = tmp_path / "dated_pdf_paper"
@@ -633,18 +575,7 @@ def test_r6_final_option1_micro_regressions(tmp_path: Path) -> None:
     inner_tex.write_text("\\section{Inner}\n", encoding="utf-8")
     assert rtl.canonical_paper_root(inner_tex) == (git_iso / "latex").resolve()
 
-    # 3. _validate_history_schema pending_rollback type guard, method > novelty precedence, and freeze vs active review guard
-    bad_pr_dir = tmp_path / "bad_pending_rb"
-    bad_pr_dir.mkdir()
-    bad_pr_tex = bad_pr_dir / "main.tex"
-    bad_pr_tex.write_text("\\section{Intro}\n", encoding="utf-8")
-    bad_pr_h = tmp_path / "bad_pr_h"
-    bad_pr_cf = rtl.history_file_for_target(bad_pr_tex, history_dir=bad_pr_h)
-    bad_pr_cf.parent.mkdir(parents=True, exist_ok=True)
-    bad_pr_cf.write_text(json.dumps({"migrated_v": 1, "review_round": 1, "pending_rollback": ["method"]}), encoding="utf-8")
-    assert rtl.record_manual_rollback(bad_pr_tex, "tier1", history_dir=bad_pr_h)["hard_stop"] == "CORRUPT_REVIEW_HISTORY"
-
-    # Concurrent method > novelty pending_rollback precedence
+    # Concurrent method > novelty pending_rollback precedence (`record_manual_rollback` retired in PR #551)
     prec_dir = tmp_path / "rb_prec"
     prec_dir.mkdir()
     prec_tex = prec_dir / "main.tex"

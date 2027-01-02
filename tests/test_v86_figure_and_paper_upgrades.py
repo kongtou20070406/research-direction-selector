@@ -24,7 +24,7 @@ from rds.doc import fig_audit as audit_figure_taste  # noqa: E402
 from rds.doc import tex_parse as latex_text  # noqa: E402
 from rds.doc import audit_claims as manuscript_formal  # noqa: E402
 from rds.doc import audit_narrative as paper_narrative_checks  # noqa: E402
-from rds.doc import audit_behavior as polish_diff  # noqa: E402
+from rds.doc import audit_prose as polish_diff  # noqa: E402
 from rds.doc import fig_render as render_html_svg  # noqa: E402
 from rds.doc import review_panel as review_panel  # noqa: E402
 from rds.doc import bib as verify_bib  # noqa: E402

@@ -36,7 +36,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 - **Context budgets:** `AGENTS.md <= 60` lines; every `skills/*/SKILL.md <= 60` lines (hard cap `80`); each skill's `triggers.json` `must_read <= 2` files and `<= 12 KB` (`12,288` UTF-8 bytes).
 - **Module size budget:** Python modules under `scripts/`, `skills/*/scripts/`, and `extras/` target `<= 600` lines and cap at `1,000` lines (`_LEGACY_LINE_CAP_ALLOWLIST` in `tests/test_doc_hygiene.py` stays at `0` entries).
 - **Skill aggregate LOC budget (one-way ratchet):** Combined LOC across `paper-write`, `paper-figure-craft`, `latex-typeset`, and `research-lead` (excl. `LICENSE`) is capped in CI (`check_skill_total_loc_budget`: combined `<= 14,450 LOC` + per-skill ceilings including `research-gate <= 6,800 LOC`; lower only, never raise).
-- **Single source of truth (zero copy-pasted parsers/regexes):** LaTeX layout -> `rds/doc/layout.py`; workflow leaks -> `rds/doc/audit_prose.py`; Lean bypasses -> `rds/solve/symbolic.py`; Toast/GPU/Proofline helpers -> `rds/compute/hardware.py` (`rds/compute/proofline.py`); Scientific Taste -> `skills/research-gate/references/scientific-taste.md` (`rds/memory/taste.py`); Research Hub -> `extras/ops/research_hub.py` (`rds hub`).
+- **Single source of truth (zero copy-pasted parsers/regexes):** LaTeX layout -> `rds/doc/layout.py`; workflow leaks -> `rds/doc/audit_prose.py`; Lean bypasses -> `rds/solve/symbolic.py`; Toast/GPU/Proofline helpers -> `rds/compute/hardware.py` (`rds/compute/proofline.py`); Scientific Taste -> `skills/research-gate/references/scientific-taste.md` (`rds/memory/taste.py`); Structured Context Graph -> `rds/memory/ctx_graph.py` (`rds memory graph`).
 
 ### Rule 3 — Formal Gates Over Word-Police, Positive Craft Over Bureaucracy
 - Teach positive craft with before/after examples; ban bureaucratic status-code theater and defensive patch stacks.
@@ -66,7 +66,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 
 - **50/50 Mechanism & Verification Fleet:** Pair one researcher and a **Lead model** (framing, `reference/`, `engine/` kernels, `eval/`, prose, figures, LaTeX) with parallel workers (behind locked test SHAs) and read-only independent reviewers returning raw evidence.
 - **Three Researcher Decisions Only:** Plain-language conversation only—AI runs `rds` tools silently and surfaces evidence plus three human decisions: (a) direction, (b) goal/constraint/budget changes, and (c) milestone sign-off; preempt cleanly on mid-run messages without killing active jobs.
-- **Solve (`solve`/`probe`) vs. Paper (`paper`) vs. Program (`program`):** Ceremony-free discovery in `solve` (1-seed probes, `<= 10`-line counterexamples, `formal_check.py --mode solve`); matched 3-seed FP32 paired 95% CIs, zero `sorry`, and `RESULTS.json` binding in `paper`; proposition trees (`program.json`) and registries (`knowledge.py`) in `program`.
+- **Solve (`solve`/`probe`) vs. Paper (`paper`) vs. Program (`program`):** Ceremony-free discovery in `solve` (1-seed probes, `<= 10`-line counterexamples, `rds/solve/formal.py`); matched 3-seed FP32 paired 95% CIs, zero `sorry`, and `RESULTS.json` binding in `paper`; proposition trees (`program.json`) and structured context graphs (`rds memory graph`) in `program`.
 - **5 Big-Discovery Principles:** (1) **Boundary -> Mechanism** (`UNEXPLAINED_BOUNDARY`, treat failure regimes as structural clues); (2) **Synthesis Over Patchwork** (`FRAGMENTATION_ALERT` at `>= 3` disconnected branches); (3) **Simplicity Ratchet** (`patchwork_bloat_flag`); (4) **Stand on Shoulders** (`rds frontier align`); (5) **Common-Sense Counterexample First** (`common_sense_counterexample`).
 - **RLM Recursive Coroutine & Multi-Harness Swarm (5 Rules):** (1) Arbitrary-depth call trees (`rds swarm call`) + point-to-point `rds swarm a2a` over noisy star-board chatter; (2) `spawn -> suspend -> resume` via native `harness_session_id` (0 idle tokens); (3) lossless primary `context_refs` (`file:lines`, raw receipts, git patches, `obelisk:<query>`) while `gist` stays dashboard-only; (4) LLM as ALU, 0-token RDS OS enforcing SQLite WAL, worktrees, `verify_cmd` auto-rework, `tombstones`, and budgets; (5) `swarm it` / `/swarm-it` mixes host subagents with `rds swarm --harness auto` across local CLIs (`codex`/`claude`/`pi`/`gemini`, probed via `rds ops probe-harnesses`).
 - **Minimal Sufficient Structure & OS Primitives (5 Rules):** (1) Mechanism-policy separation (`rds program run exec` owns locks, TTL leases, crash-safe receipts, hash checks); (2) downstream deterministic verification over upstream heuristics; (3) non-destructive evidence + typed belief edges (`replaces`/`supplements`/`confirms`/`challenges`, disputed replace downgrades to `challenges`) + 4-column anti-fossilization handoffs (`rds program handoff-check`); (4) physical tool/file/lock boundaries over prompt admonition; (5) ride existing habits with zero rituals and prune prose once tooling enforces the invariant.
@@ -93,7 +93,7 @@ rds swarm <init|add|call|resume|a2a|harnesses|expand|prune|verify|finalize> [--i
 rds program <check|rollup|split|seal-run|run|evolve|handoff-check|align|calibrate> # 4-state DAG, 3-state run FSM, belief edges & handoff check
 rds probe [target] [--train/--eval|--ledger|--table-plan] # Data shortcut, stall, OOF & TABLE_PLAN probe
 rds efficiency --smoke-step-ms MS --floor-step-ms MS --est-total-min MIN [--objective time|vram|balanced] [--disable-vram-tradeoff] # Proofline physical-constraint gate
-rds resources [fleet|preflight|queue|leases|release|pause|resume] [--bench] [--json] # Hardware/TFLOP/s probe, FIFO GPU leases & desktop CUDA drain
+rds colab status [--json]                                               # Pooled Colab GPU dispatch & local lease guard
 rds cadence [target] [--json]       # Optional HoloCadence-1D paragraph cadence advisory
 rds plain [file] [--mode chat|prose] [--json] # Plain-language chat (A/B options) & machine-draft habits check
 rds recall [query|memories|remember|forget|context|file-history|sync-plan|failures|messages|telemetry|longitudinal|trace|compact|health] [--no-refresh] [--ai] # Obelisk 1.0 bridge
@@ -108,8 +108,7 @@ rds bib --fix-dblp --offline        # Format .bib to concise DBLP style
 rds formal --mode solve             # 4-layer formal verification facade (PyTorch/Z3/Lean/Proofline)
 
 # 1. Setup, project onboarding, routing & skill sync
-python scripts/bootstrap.py setup --report-json
-python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
+python scripts/bootstrap.py --apply
 python scripts/bootstrap.py --init-project <dir> --name <name> --mode paper [--vault <notes_dir>]
 python scripts/doctor.py --env --no-tasks
 python scripts/check_routes.py --repo-only
@@ -121,11 +120,9 @@ rds program split path/to/GOAL.md --out-dir scratch/split_goal
 rds program seal-run --out-dir runs/exp1 --run-id exp1 --proposition P1 --pass-line "r2>=0.9" --falsify-line "r2<0.7"
 rds program calibrate --met-pass-line true --no-causal-probe
 rds program prior-art cards/001_example.md
-python skills/research-gate/scripts/formal_check.py --mode solve --py-module src/reference/model.py --z3-check proofs/bounds.py --smoke-step-ms 12.0 --floor-step-ms 3.0 --est-total-min 30
-python scripts/rds_resources.py --json
-rds cadence path/to/paper.pdf --json
-python scripts/doctor.py --project path/to/project --retro --no-tasks
-python extras/ops/research_hub.py --vault <notes_dir>
+rds memory graph stats --text
+rds ops sim --strict
+python scripts/doctor.py --env --no-tasks
 python extras/ops/colab_hub.py submit --gpus LOCAL,H100,A100 --script train.py --out-dir runs/exp1
 python skills/research-gate/scripts/data_shortcut_probe.py --train train.npz --eval eval.npz --check-stall-history ledger/experiments.jsonl
 python skills/research-gate/scripts/knowledge.py search <notes_dir>/知识库/_数据/*.jsonl -q "query"

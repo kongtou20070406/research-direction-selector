@@ -178,94 +178,6 @@ def test_p0_1_number_provenance_rejects_formatted_mismatch_and_supports_rounding
 # ---------------------------------------------------------------------------
 
 
-def test_p0_2_run_fsm_cross_resource_isolation_live_pid_protection_and_heartbeat(tmp_path: Path) -> None:
-    from rds.solve import run_fsm as run_fsm
-
-    proj = tmp_path / "proj"
-    (proj / ".rds").mkdir(parents=True)
-    (proj / "eval").mkdir()
-    eval_file = proj / "eval" / "metric.py"
-    eval_file.write_text("def score(x): return float(x)\n", encoding="utf-8")
-    leases = proj / ".rds" / "run_leases.json"
-
-    def _sk():
-        return {
-            "proposition": "P1",
-            "pass_line": "acc >= 0.9",
-            "falsify_line": "acc < 0.8",
-            "eval_files": [eval_file],
-            "repo_root": proj,
-        }
-
-    quick = tmp_path / "quick.py"
-    quick.write_text("print('done')\n", encoding="utf-8")
-
-    # Scenario A: Job A finishes cleanly on gpu0; Job B runs on gpu1; Job A finish_run MUST succeed
-    r_a = proj / "runs" / "r_a"
-    r_b = proj / "runs" / "r_b"
-    st_a = run_fsm.start_run(r_a, command=_py_cmd(quick), repo_root=proj, lease_store=leases, resource_key="local:gpu0", seal_kwargs=_sk())
-    assert st_a["ok"] is True
-    deadline = time.monotonic() + 5.0
-    while not (r_a / ".exit_code.json").is_file() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert (r_a / ".exit_code.json").is_file()
-    time.sleep(0.1)
-
-    res_b = run_fsm.exec_run(r_b, command=_py_cmd(quick), repo_root=proj, lease_store=leases, resource_key="local:gpu1", seal_kwargs=_sk())
-    assert res_b["ok"] is True and res_b["terminal_status"] == "succeeded"
-
-    fin_a = run_fsm.finish_run(r_a, repo_root=proj, lease_store=leases, fencing_token=st_a["fencing_token"])
-    assert fin_a["ok"] is True and fin_a["rc"] == 0 and fin_a["terminal_status"] == "succeeded", fin_a
-    assert fin_a["lease_released"] is True
-
-    # Scenario A2: Job A2 finishes cleanly on gpu0; Job B2 runs on SAME gpu0 before A2 finishes; BOTH succeed
-    r_a2 = proj / "runs" / "r_a2"
-    r_b2 = proj / "runs" / "r_b2"
-    st_a2 = run_fsm.start_run(r_a2, command=_py_cmd(quick), repo_root=proj, lease_store=leases, resource_key="local:gpu0", seal_kwargs=_sk())
-    assert st_a2["ok"] is True
-    deadline = time.monotonic() + 5.0
-    while not (r_a2 / ".exit_code.json").is_file() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    time.sleep(0.1)
-    res_b2 = run_fsm.exec_run(r_b2, command=_py_cmd(quick), repo_root=proj, lease_store=leases, resource_key="local:gpu0", seal_kwargs=_sk())
-    assert res_b2["ok"] is True
-    fin_a2 = run_fsm.finish_run(r_a2, repo_root=proj, lease_store=leases, fencing_token=st_a2["fencing_token"])
-    assert fin_a2["ok"] is True and fin_a2["terminal_status"] == "succeeded", fin_a2
-
-    # Scenario B: ttl_sec=1 expires while Job C PID is STILL ALIVE -> Job D on same gpu0 MUST get LEASE_CONFLICT
-    sleeper = tmp_path / "sleeper.py"
-    sleeper.write_text("import time; time.sleep(30)\n", encoding="utf-8")
-    r_c = proj / "runs" / "r_c_live"
-    r_d = proj / "runs" / "r_d_conflict"
-    st_c = run_fsm.start_run(
-        r_c, command=_py_cmd(sleeper), repo_root=proj, lease_store=leases, resource_key="local:gpu0", ttl_sec=1, seal_kwargs=_sk()
-    )
-    assert st_c["ok"] is True
-    try:
-        time.sleep(1.3)
-        dup = run_fsm.exec_run(
-            r_d, command=_py_cmd(quick), repo_root=proj, lease_store=leases, resource_key="local:gpu0", seal_kwargs=_sk()
-        )
-        assert dup["ok"] is False and dup["code"] == "LEASE_CONFLICT", dup
-    finally:
-        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_c["pid"])
-        run_fsm.reap_runs(r_c, lease_store=leases)
-
-    # Heartbeat renewal keeps an active detached run valid past original TTL
-    r_hb = proj / "runs" / "r_hb"
-    st_hb = run_fsm.start_run(
-        r_hb, command=_py_cmd(sleeper), repo_root=proj, lease_store=leases, resource_key="local:gpu0", ttl_sec=2, seal_kwargs=_sk()
-    )
-    assert st_hb["ok"] is True
-    try:
-        hb = run_fsm.heartbeat_run(r_hb, repo_root=proj, lease_store=leases, fencing_token=st_hb["fencing_token"], ttl_sec=120)
-        assert hb["ok"] is True and hb["ttl_sec"] == 120, hb
-        fin_hb = run_fsm.finish_run(r_hb, repo_root=proj, lease_store=leases, fencing_token=st_hb["fencing_token"], force_kill=True)
-        assert fin_hb["terminal_status"] == "failed" and fin_hb["rc"] == 137 and fin_hb["lease_released"] is True
-    finally:
-        __import__('rds.kernel.fs', fromlist=['kill_pid_tree']).kill_pid_tree(st_hb["pid"])
-
-
 # ---------------------------------------------------------------------------
 # P0-3: Swarm workspace backup failure must fail closed and preserve workdir
 # ---------------------------------------------------------------------------
@@ -593,9 +505,6 @@ def test_decompressed_core_modules_have_no_semicolon_packing_or_overlong_lines()
     import tokenize
 
     guarded = (
-        "rds/solve/run_fsm.py",
-        "rds/solve/leases.py",
-        "rds/solve/run_fsm.py",
         "scripts/rds_cli.py",
         "rds/kernel/cli_ops.py",
         "rds/doc/review_panel.py",

@@ -20,9 +20,9 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
+import rds.doc.audit_narrative as audit_narrative
 import rds.doc.audit_prose as audit_prose
-import rds.doc.audit_theory as audit_theory
-import rds.doc.paper_pack as paper_pack
+import rds.doc.cleanroom as cleanroom
 import rds.doc.review_triage as review_triage
 import rds.doc.tex_parse as tex_parse
 import rds.kernel.fs as kfs
@@ -30,14 +30,115 @@ import rds.kernel.state as kstate
 import rds.kernel.workspace as kws
 import rds.solve.audit as solve_audit
 import rds.solve.symbolic as solve_symbolic
-from rds.doc.paper_pack import (
-    check_basis_terminology_and_scope,
-    dedupe_span_warnings,
-    render_blueprint_md,
-    render_cocreation_card,
-    render_next_md,
-    render_semantic_ir_markdown,
-)
+
+_AD_HOC_CLASS_MACRO_RE = re.compile(r"\\mathcal\{[A-Z]\}_\{(?:0|>0|<0|\\infty|[+-]?\d+)\}|\\mathcal\{U\}_\{[^}]+\}|\\mathcal\{U\}_[0-9A-Za-z]")
+_PROTOCOL_DISCLAIMER_RE = re.compile(r"(?:\bseed\s+\d+\b|无验证集|\b(?:no|without)\s+(?:held[- ]out\s+)?validation(?:\s+set)?\b|\bexploratory\s+only\b|\bfor\s+all\s+uniformly\s+Lipschitz,\s+input-independent\b)", re.I)
+
+
+def check_basis_terminology_and_scope(basis: dict[str, Any], mv: dict[str, Any]) -> tuple[list[str], list[str]]:
+    errors, expanded = [], str(mv.get("expanded") or "")
+    if not expanded:
+        return errors, []
+    tmap = basis.get("standard_terminology_map") if isinstance(basis.get("standard_terminology_map"), dict) else {}
+    for bad_coinage, std_term in tmap.items():
+        if bad_coinage and bad_coinage in expanded:
+            errors.append(f"NON-STANDARD-COINAGE: coined term `{bad_coinage}` used in manuscript; replace with `{std_term}`")
+    allowed = set(basis.get("registered_macros") or [])
+    for m in _AD_HOC_CLASS_MACRO_RE.finditer(expanded):
+        if m.group(0) not in allowed:
+            errors.append(f"UNREGISTERED-CLASS-CODE: ad-hoc macro `{m.group(0)}` not in standard terminology registry")
+    for q_claim in (str(x).strip() for x in (basis.get("external_quarantine") or []) if str(x).strip()):
+        if re.search(rf"(?:proved\s+by|as\s+established\s+in|by\s+Theorem)[^.\n]{{0,60}}{re.escape(q_claim)}", expanded, re.I):
+            errors.append(f"QUARANTINED-EXTERNAL-PREMISE: unverified external claim `{q_claim}` cited as proved premise")
+    if basis.get("single_home_scope", True):
+        abs_m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", expanded, re.S | re.I)
+        concl_m = re.search(r"\\section\*?\{(?:Conclusion|Concluding Remarks|Discussion)[^}]*\}(.*?)(?:\\section|\\appendix|\\end\{document\}|$)", expanded, re.S | re.I)
+        for zone_name, seg in (("Abstract", abs_m.group(1) if abs_m else ""), ("Conclusion", concl_m.group(1) if concl_m else "")):
+            if seg and _PROTOCOL_DISCLAIMER_RE.search(seg):
+                errors.append(f"SINGLE-HOME-SCOPE-BREACH: protocol/regularity caveat leaked into {zone_name}; state once in Standing Setup or Limitations")
+    return errors, []
+
+
+def render_cocreation_card(basis: dict[str, Any], *, open_qs: list[dict[str, Any]] | None = None) -> str:
+    _c = lambda v, n=120: (s[: n - 1] + "…") if len(s := " ".join(str(v or "").split())) > n else s
+    pl = basis.get("placement") or {}
+    mains, apps, resv, excl = pl.get("main") or [], pl.get("appendix") or [], pl.get("reserve") or [], pl.get("excluded") or []
+    abs_g = basis.get("abstract_gauge") if isinstance(basis.get("abstract_gauge"), dict) else {}
+    lines = [
+        f"### 论文共创决策卡（card@{basis.get('card_rev', 1)}）",
+        f"- **核心主命题（Thesis）**：{_c(basis.get('thesis')) or '待选定'}",
+        f"- **开篇靶子（ABT Foil）**：{_c(basis.get('abt_foil')) or '待选定'}",
+        f"- **贯穿玩具例**：{_c(basis.get('running_example')) or '待锁定'}",
+        f"- **主干（{len(mains)}）**：{', '.join(mains[:5]) or '未选定'} · 附录 `{len(apps)}` · 留存 `{len(resv)}` · 剔除 `{len(excl)}`",
+        f"- **摘要标尺**：{_c(abs_g.get('gauge'), 110) if abs_g.get('present') else '目标 130–190 词 · <=1920 字符'}",
+    ]
+    if open_qs:
+        lines.append(f"- **优先回答**：`{open_qs[0]['id']}` {_c(open_qs[0]['question'], 90)}")
+    out = "\n".join(lines[:22])
+    return (out[:948] + "…\n") if len(out) > 950 else (out + "\n")
+
+
+def render_blueprint_md(basis: dict[str, Any]) -> str:
+    pl = basis.get("placement") or {}
+    lines = [
+        f"# Paper Blueprint — {basis.get('project_name', 'Manuscript')}",
+        f"<!-- rds:paper_basis_sha={basis.get('basis_sha16', '')} evidence_sha={basis.get('evidence_sha16', '')} -->",
+        f"- **Thesis**: {basis.get('thesis') or 'TBD'} | **Foil**: {basis.get('abt_foil') or 'TBD'} | **Example**: {basis.get('running_example') or 'TBD'}",
+        *[f"- **`{c['id']}`**: {c['headline']}" + (f" *(Scope: {c['scope_note']})*" if c.get("scope_note") else "") for c in (basis.get("claims") or [])],
+        f"- **Main**: {', '.join(pl.get('main') or []) or 'none'} | **Appendix**: {', '.join(pl.get('appendix') or []) or 'none'} | **Reserve**: {', '.join(pl.get('reserve') or []) or 'none'} | **Excluded**: {', '.join(pl.get('excluded') or []) or 'none'}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_next_md(basis: dict[str, Any], grant: dict[str, Any] | None, open_qs: list[dict[str, Any]]) -> str:
+    g_match = bool(grant and grant.get("basis_sha16") == basis.get("basis_sha16"))
+    pl = basis.get("placement") or {}
+    lines = [
+        f"# RDS Paper Cockpit State (basis={basis.get('basis_sha16', '')})",
+        f"- Grant: `{str((grant or {}).get('scope') or 'none') if g_match else 'none (awaiting human sign-off)'}` | Open Qs: `{len(open_qs)}`",
+        f"- Thesis: {str(basis.get('thesis') or '')[:120]} | Main: {', '.join((pl.get('main') or [])[:5]) or 'none'} | Reserve: {', '.join((pl.get('reserve') or [])[:6]) or 'none'}",
+    ]
+    if open_qs:
+        lines.append(f"- BLOCKING STEP 0: Answer `{open_qs[0]['id']}`: {open_qs[0]['question'][:100]}")
+    return "\n".join(lines[:16]) + "\n"
+
+
+def render_semantic_ir_markdown(pack: dict[str, Any]) -> str:
+    b, pl = pack["basis"], pack["basis"].get("placement") or {}
+    lean, rb = pack["basis"].get("lean_audit") or {}, pack["review_budget"]
+    claim_lines = [
+        f"- **`{c.get('id')}`**: {c.get('headline')}"
+        + (f" | Trick: {c['key_trick']}" if c.get("key_trick") else "")
+        + (f" | Scope: {c['scope_note']}" if c.get("scope_note") else "")
+        + (f" | Forbidden quantifiers: {c['forbidden_quantifiers']}" if c.get("forbidden_quantifiers") else "")
+        for c in (b.get("claims") or [])[:8] if isinstance(c, dict)
+    ]
+    lines = [
+        f"# Research Summary & Semantic IR — {b.get('project_name', 'Project')}",
+        f"<!-- rds:basis={b.get('basis_sha16', '')} evidence={b.get('evidence_sha16', '')} generated={pack['generated_at']} -->",
+        f"> **Core Takeaway**: {b.get('thesis') or 'Core research objective and verified outcomes.'} (Review budget: `{rb['rounds_used']}/{rb['max_rounds']}`).",
+        "", "## 1. Problem, Foil & Example",
+        f"- **Thesis**: {b.get('thesis') or '(unset)'} | **Foil**: {b.get('abt_foil') or '(unset)'} | **Example**: {b.get('running_example') or '(unset)'}",
+        "", "## 2. Main Claims & Outcome Cut",
+        *claim_lines,
+        f"- **Main (`{len(pl.get('main') or [])}`)**: {', '.join(pl.get('main') or []) or 'none'} "
+        f"| **Appendix (`{len(pl.get('appendix') or [])}`)**: {', '.join(pl.get('appendix') or []) or 'none'} "
+        f"| **Reserve**: {', '.join(pl.get('reserve') or []) or 'none'} | **Excluded**: {', '.join(pl.get('excluded') or []) or 'none'}",
+        "", "## 3. Verified Locks",
+        f"- **Lean 4 Assets**: `{lean.get('tier')}` ({lean.get('count', 0)} file(s))"
+        + (" [STATIC-CLEAN / COMPILER-UNVERIFIED]" if lean.get("quarantined") else ""),
+        *[f"- **Metric `{m.get('id')}`**: `{m.get('value')}` `{m.get('unit') or ''}` (sign={m.get('sign')})" for m in (b.get("metric_bindings") or [])[:10] if isinstance(m, dict)],
+        *[f"- **Null 95% CI Lock**: `{nc.get('label')}` CI={nc.get('ci95')}" for nc in (b.get("null_ci_locks") or [])[:6] if isinstance(nc, dict)],
+    ]
+    open_qs = pack.get("open_questions") or []
+    upgs = [u for u in (b.get("upgrade_tasks") or []) if isinstance(u, dict)]
+    if open_qs or upgs or rb.get("message"):
+        lines.extend(["", "## 4. Open Questions & Review Budget"])
+        lines.extend(f"- **Open Question `{q.get('id')}`**: {q.get('question')}" for q in open_qs[:5])
+        lines.extend(f"- **0-GPU Elevation `{u.get('id')}`**: {u.get('title')}" for u in upgs[:5])
+        if rb.get("message"):
+            lines.append(f"- **Review Error Budget**: {rb['message']}")
+    return "\n".join(lines[:120]) + "\n"
 
 MAX_SELF_REVIEW_ROUNDS: int = 2
 VALID_GRANT_SCOPES = frozenset({"wave1", "body", "promote", "copyedit"})
@@ -181,7 +282,7 @@ def build_manuscript_view(paper_dir: Path) -> dict[str, Any]:
     ]
     return {
         "expanded": expanded, "main_body": main_body, "appendix_body": appendix_body,
-        "words_main": words_main, "sections_main": secs_main, "abstract": audit_theory.measure_abstract(expanded),
+        "words_main": words_main, "sections_main": secs_main, "abstract": audit_narrative.measure_abstract(expanded),
         "files": [p.relative_to(paper_dir).as_posix() for p in sorted(seen) if p.is_relative_to(paper_dir)],
         "fls_tex_count": len(set(fls_inputs)),
     }
@@ -803,7 +904,7 @@ def export_cleanroom_handoff_zip(
                 "manifest_counts": {"claims_total": 0, "metric_bindings_total": 0, "null_ci_locks_total": 0, "open_questions_total": 0, "upgrade_tasks_total": 0, "preview_truncated": False},
                 "basis": synth_basis, "open_questions": open_user_questions(root), "review_budget": {"rounds_used": 0, "max_rounds": MAX_SELF_REVIEW_ROUNDS, "message": ""}}
         pack["markdown"] = render_semantic_ir_markdown(pack)
-    return paper_pack.write_cleanroom_zip_from_pack(
+    return cleanroom.write_cleanroom_zip_from_pack(
         root, pack, out_zip, domain_profile=str(st.get("mode") or "research"),
         tombstones=list(st.get("tombstones") or []), state=st, audience=audience, allowlist=allowlist, max_file_bytes=max_file_bytes,
     )

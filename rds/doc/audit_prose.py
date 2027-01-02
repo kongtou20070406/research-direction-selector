@@ -15,28 +15,36 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
 
+import rds.doc.audit_narrative as audit_narrative
 import rds.doc.audit_prefix as audit_prefix
 import rds.doc.tex_parse as tex_parse
 import rds.kernel.fs as kfs
 import rds.kernel.state as kstate
 from rds.doc.audit_plain import (
-    ADVISORY_BOUNDARY,
-    INSTALL_HINT,
+    STAGES,
+    _BRACKET_MATH_PD_RE as _BRACKET_MATH_RE,
+    _MATH_ENV_PD_RE as _MATH_ENV_RE,
+    _TAB_ENV_CAP_RE,
+    _blank_keep_newlines,
+    _collect_file_map,
+    _detect_deleted_sentences,
+    _line_of,
+    _split_top_level_rows,
     build_text_views,
     check_chat,
     check_prose,
+    classify_changed_files,
     find_codename_leaks,
     find_latex_process_leaks,
     find_process_leaks,
-    is_cadence_installed,
     load_text_with_inputs,
-    run_cadence_audit,
-    summarize_cadence_payload,
+    number_explained_by_old,
 )
 
 _PR = tex_parse.load_doc_data("prose_rules")
@@ -191,10 +199,6 @@ def is_auditable_human_relpath(rel_path: str, *, include_tex: bool = True) -> bo
     return not any(pt.startswith(".") or pt in skip_dirs for pt in parts[:-1])
 
 
-def _blank_keep_newlines(m: re.Match[str]) -> str:
-    return "\n" * m.group(0).count("\n") or " "
-
-
 def _mask_protected_spans(text: str) -> str:
     """Mask code blocks, inline code, math, link URLs, and anti-pattern quote lines preserving line numbers."""
     s = _HTML_COMMENT_RE.sub(_blank_keep_newlines, text or "")
@@ -205,10 +209,6 @@ def _mask_protected_spans(text: str) -> str:
     s = _INLINE_CODE_RE.sub(_blank_keep_newlines, s)
     s = _MD_LINK_URL_RE.sub(r"\1\3", s)
     return "\n".join("" if _ANTI_EXAMPLE_LINE_RE.match(ln) else ln for ln in s.splitlines())
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, max(0, pos)) + 1
 
 
 def _split_prose_units(masked: str) -> list[tuple[int, str, bool]]:
@@ -805,3 +805,135 @@ def integrate_verify_human_doc(
         errors.extend(f"{pfx}[{f['code']}] L{f['line']}: {f['prefer']}" for f in res["archive_readability"]["findings"])
         errors.extend(f"{pfx}[{f['code']}] L{f['line']}: {f['detail']}" for f in res["entity_leaks"])
     check_statuses["human_doc"] = "PASS" if all_ok else "FAIL"
+
+
+# ── Stage-Separated Polish Fact-Lock & Silent-Delete Diff Guard ─────────────
+
+_FILE_BOUNDARY = "\n% --- RDS_FILE_BOUNDARY ---\n"
+_RULE_ONLY_RE = re.compile(r"^(?:\\[a-z]*rule(?:\[[^\]]*\])?(?:\([^)]*\))?(?:\{[^}]*\})?|\\hline|\\cline\{[^}]*\}|\s)*$")
+_LAYOUT_CMD_RE = re.compile(
+    r"\\(?:vspace|hspace|vskip|hskip|linespread|arraystretch|scalebox)\*?(?:\[[^\]]*\])?\{[^{}]*\}"
+    r"|\\(?:setlength|addtolength|resizebox|fontsize)\{[^{}]*\}\{[^{}]*\}"
+    r"|\\renewcommand\*?\{\\arraystretch\}\{[^{}]*\}|\\includegraphics(?:\[[^\]]*\])*\{[^{}]*\}"
+    r"|\\(?:tabcolsep|columnsep|textfloatsep|abovecaptionskip|belowcaptionskip)\s*=?\s*[-+]?\d*(?:\.\d+)?\s*(?:pt|em|ex|cm|mm|in)\b", re.I,
+)
+_TEX_DIM_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?\s*(?:pt|bp|pc|dd|cc|sp|em|ex|cm|mm|in|\\linewidth|\\textwidth|\\columnwidth|\\baselineskip)\b", re.I)
+_NON_STAT_DESIG_RE = re.compile(r"\b(?:Top-[15]|[1234]PL|v[0-9]+(?:\.[0-9]+)?|fp(?:8|16|32|64)|bf16|int[48]|float(?:16|32|64)|2D|3D|16-?D|GPT-?[0-9a-zA-Z.]+|Llama-?[0-9.]+|Qwen[0-9.]*|ResNet-?\d+|CIFAR-?\d+|A100|H100|L4|T4|RTX\s*\d+|Stage\s*[0-9]+|Phase\s*[0-9]+|Table\s*\d+|Fig(?:ure)?\.?\s*\d+|Eq\.?\s*\(?\d+\)?|Sec(?:tion)?\.?\s*\d+(?:\.\d+)*|§\s*\d+(?:\.\d+)*)\b", re.I)
+_PD_STAT_NUM_RE = re.compile(r"(?<![A-Za-z0-9_\\\-])[+\-\u2212]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*\\%|%)?|(?<![A-Za-z0-9_\\\-])[+\-\u2212]?\.\d+(?:\s*\\%|%)?")
+_NUM_RANGE_SEP_RE = re.compile(r"(?<=\d)\s*(?:--+|[\u2013\u2014])\s*(?=\d)")
+_HEDGE_EN_RE = re.compile(r"\b(?:caveat|to\s+some\s+extent|to\s+a\s+limited\s+extent|within\s+the\s+scope\s+of\s+(?:this|our)|in\s+our\s+(?:tested|experimental)\s+setting|we\s+(?:acknowledge|caution|do\s+not\s+claim)\b|it\s+should\s+be\s+noted\s+that|may\s+not\s+(?:generali[sz]e|hold|transfer)|this\s+does\s+not\s+(?:imply|establish)|for\s+all\s+uniformly\s+Lipschitz|or\s+more\s+generally|under\s+the\s+regularity\s+condition)\b", re.I)
+_HEDGE_ZH_RE = re.compile(r"尽管如此|虽然如此|仅在本文(?:设置|实验)下|并不声称|我们不声称|需要指出的是|可能无法泛化|在一定程度上|仅作为初步探索")
+_LIMITATIONS_SEC_RE = re.compile(r"\\(?:sub)?section\*?\{[^}]*(?:Limitations?|局限性?)[^}]*\}(.*?)(?=\\(?:section|appendix|bibliography|end\{document\})\b|\Z)", re.S | re.I)
+
+
+def extract_facts(raw_text: str) -> dict[str, Any]:
+    _body = lambda c: (t.split("\\begin{document}", 1)[1].split("\\end{document}", 1)[0] if "\\begin{document}" in (t := tex_parse.strip_tex_comments(c)) else t)
+    text = "\n\n".join(_body(c) for c in (raw_text.split(_FILE_BOUNDARY) if _FILE_BOUNDARY in raw_text else [raw_text]))
+    _nw = lambda s: re.sub(r"\s+", " ", s).strip()
+    math_blocks: Counter[str] = Counter(_nw(m.group(2)) for m in _MATH_ENV_RE.finditer(text))
+    math_blocks.update(_nw(m.group(1)) for m in _BRACKET_MATH_RE.finditer(text))
+    table_rows: Counter[str] = Counter()
+    for m in _TAB_ENV_CAP_RE.finditer(text):
+        start = tex_parse._skip_options(m.group(2), tex_parse._skip_args(m.group(2), tex_parse._skip_options(m.group(2), 0), 2 if m.group(1) in ("tabular*", "tabularx", "tabulary") else 1))
+        for row in _split_top_level_rows(m.group(2)[start:]):
+            if (nr := _nw(row)) and not _RULE_ONLY_RE.fullmatch(nr): table_rows[nr] += 1
+    no_env = _TAB_ENV_CAP_RE.sub(" ", _BRACKET_MATH_RE.sub(" ", _MATH_ENV_RE.sub(" ", text)))
+    prose = re.sub(r"\\(?:[cC]ref|ref|eqref|autoref|label|url|href|input|include)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", _LAYOUT_CMD_RE.sub(" ", tex_parse.strip_cites(no_env, " ")))
+    prose_nums = [m.group(0) for m in _PD_STAT_NUM_RE.finditer(_NUM_RANGE_SEP_RE.sub(" ", re.sub(r"[A-Za-z\\][_^]\{?[0-9]+\}?", " ", _NON_STAT_DESIG_RE.sub(" ", _TEX_DIM_RE.sub(" ", prose)))))]
+    table_nums = [m.group(0) for row in table_rows for m in _PD_STAT_NUM_RE.finditer(_NUM_RANGE_SEP_RE.sub(" ", row))]
+    p1_math, p1_parens = audit_prefix.page1_density(text, strip_cites_fn=tex_parse.strip_cites)
+    abs_g = audit_narrative.measure_abstract(raw_text)
+    _units = lambda s: len(re.findall(r"[A-Za-z]{2,}", c := re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", s))) + len(re.findall(r"[\u4e00-\u9fff]", c))
+    return {
+        "table_rows": table_rows, "math_blocks": math_blocks, "cites": set(tex_parse.cite_keys(text)), "prose_nums": prose_nums,
+        "all_nums": set(prose_nums) | set(table_nums), "hedges": len(_HEDGE_EN_RE.findall(prose)) + len(_HEDGE_ZH_RE.findall(prose)),
+        "limitations_units": sum(_units(m.group(1)) for m in _LIMITATIONS_SEC_RE.finditer(text)),
+        "page1_math": p1_math, "page1_parens": p1_parens,
+        "abstract_words": int(abs_g.get("words") or 0), "abstract_chars": int(abs_g.get("arxiv_chars") or 0), "abstract_max_sent": int(abs_g.get("max_sent_words") or 0),
+    }
+
+
+def compare_texts(
+    old_text: str, new_text: str, *, stage: str = "language", scope_allowance: int = 0,
+    changed_files: list[str] | None = None, allow_cite_changes: bool = False, allow_math_changes: bool = False,
+    require_delete_approval: bool = False, max_hedge_delta: int = 2, max_limitations_delta: int = 80,
+) -> dict[str, Any]:
+    """Compare old vs. new manuscript text under stage-separated edit discipline (science|story|language|visual)."""
+    if (eff_stage := (stage or "language").strip().lower()) not in STAGES:
+        raise ValueError(f"unknown stage {stage!r}; expected one of {STAGES}")
+    old_f, new_f, file_cls = extract_facts(old_text), extract_facts(new_text), classify_changed_files(changed_files)
+    evidence_files, errors, warnings = file_cls["results"] + file_cls["code"], [], []
+    added_rows, removed_rows = list((new_f["table_rows"] - old_f["table_rows"]).elements()), list((old_f["table_rows"] - new_f["table_rows"]).elements())
+    added_m, removed_m = list((new_f["math_blocks"] - old_f["math_blocks"]).elements()), list((old_f["math_blocks"] - new_f["math_blocks"]).elements())
+    added_c, removed_c = sorted(new_f["cites"] - old_f["cites"]), sorted(old_f["cites"] - new_f["cites"])
+    unexplained = sorted({tok for tok in new_f["prose_nums"] if not number_explained_by_old(tok, old_f["all_nums"])})
+    hedge_delta, lim_delta = int(new_f["hedges"]) - int(old_f["hedges"]), int(new_f["limitations_units"]) - int(old_f["limitations_units"])
+    table_changed = bool(added_rows or removed_rows)
+    if eff_stage == "science":
+        if hedge_delta > scope_allowance and not (evidence_files or added_m or table_changed): errors.append(f"SCOPE-SCI-DISCLAIMER: +{hedge_delta} hedge(s) without evidence change")
+    elif eff_stage == "story":
+        if evidence_files: errors.append(f"SCOPE-STORY-EVIDENCE: touched {', '.join(evidence_files[:4])}")
+        if unexplained: errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: {', '.join(unexplained[:10])}")
+        if not allow_math_changes and added_m: errors.append(f"MATH_CHANGED: +{len(added_m)} equation(s)")
+        if table_changed and unexplained: errors.append("TABLE_ROW_CHANGED: unexplained values")
+        if hedge_delta > 0: errors.append(f"SCOPE-STORY-HEDGE: +{hedge_delta}")
+        if not allow_cite_changes and (added_c or removed_c): warnings.append("CITE_CHANGED: story edit altered citations")
+    elif eff_stage == "visual":
+        if evidence_files: errors.append(f"SCOPE-VIS-EVIDENCE: touched {', '.join(evidence_files[:4])}")
+        if table_changed: errors.append(f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)}")
+        if not allow_math_changes and (added_m or removed_m): errors.append(f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)}")
+        if unexplained: errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: {', '.join(unexplained[:10])}")
+        if hedge_delta > 0: errors.append(f"SCOPE-VIS-HEDGE: +{hedge_delta}")
+    else:
+        if evidence_files or file_cls["figures"]: errors.append(f"SCOPE-LANG-FILES: touched {', '.join((evidence_files + file_cls['figures'])[:4])}")
+        if table_changed: errors.append(f"TABLE_ROW_CHANGED: +{len(added_rows)}/-{len(removed_rows)}")
+        if not allow_math_changes and (added_m or removed_m): errors.append(f"MATH_CHANGED: +{len(added_m)}/-{len(removed_m)}")
+        if not allow_cite_changes and (added_c or removed_c): errors.append(f"CITE_CHANGED: added={added_c[:6]}, removed={removed_c[:6]}")
+        if unexplained: errors.append(f"PROSE_NEW_UNEXPLAINED_NUM: {', '.join(unexplained[:10])}")
+        if hedge_delta > max_hedge_delta: warnings.append(f"HEDGE_INCREASE: +{hedge_delta}")
+    if lim_delta > max_limitations_delta: warnings.append(f"LIMITATIONS_BLOAT: +{lim_delta}")
+    old_aw, new_aw, old_ac, new_ac, old_ams, new_ams = old_f["abstract_words"], new_f["abstract_words"], old_f["abstract_chars"], new_f["abstract_chars"], old_f["abstract_max_sent"], new_f["abstract_max_sent"]
+    if (new_aw > 200 and new_aw > old_aw) or (new_ac > 1_920 and new_ac > old_ac) or (new_ams >= 50 and new_ams > old_ams) or (old_aw >= 180 and new_aw - old_aw >= 15):
+        warnings.append(f"ABSTRACT_BLOAT: {old_aw}w/{old_ac}c -> {new_aw}w/{new_ac}c")
+    p1_dm, p1_dp = int(new_f["page1_math"]) - int(old_f["page1_math"]), int(new_f["page1_parens"]) - int(old_f["page1_parens"])
+    if eff_stage in ("story", "language", "visual") and (p1_dm >= 2 or p1_dp >= 2 or (p1_dm > 0 and p1_dp > 0 and p1_dm + p1_dp >= 3)):
+        warnings.append(f"PAGE1-CREEP: +{p1_dm} inline math & +{p1_dp} paren(s)")
+    deleted_sents = _detect_deleted_sentences(old_text, new_text) if eff_stage in ("story", "language", "visual") else []
+    if deleted_sents:
+        (errors if require_delete_approval else warnings).append(f"BEHAV-SENTENCE-DELETED: {len(deleted_sents)} sentence(s) deleted without explicit approval ({deleted_sents[0]['sentence'][:90]!r})")
+    return {
+        "passed": not errors, "stage": eff_stage, "errors": errors, "warnings": warnings,
+        "metrics": {
+            "table_rows_old": sum(old_f["table_rows"].values()), "table_rows_new": sum(new_f["table_rows"].values()),
+            "math_blocks_old": sum(old_f["math_blocks"].values()), "math_blocks_new": sum(new_f["math_blocks"].values()),
+            "cites_old": len(old_f["cites"]), "cites_new": len(new_f["cites"]), "unexplained_new_nums": unexplained,
+            "hedge_delta": hedge_delta, "limitations_delta": lim_delta, "page1_math_delta": p1_dm, "page1_parens_delta": p1_dp,
+            "abstract_words_old": old_aw, "abstract_words_new": new_aw, "deleted_sentences": deleted_sents,
+            "changed_files": {k: v for k, v in file_cls.items() if v},
+        },
+    }
+
+
+def compare_git_ref(
+    target: Path, since_ref: str, *, head_ref: str | None = None, stage: str = "language", scope_allowance: int = 0,
+    allow_cite_changes: bool = False, allow_math_changes: bool = False, require_delete_approval: bool = False,
+) -> dict[str, Any]:
+    """Compare manuscript `.tex`/`.md` files under `target` against `since_ref`."""
+    tgt = target.expanduser().resolve()
+    cwd = tgt if tgt.is_dir() else tgt.parent
+    win = {"creationflags": kfs.WIN_NO_WINDOW} if os.name == "nt" else {}
+    _git = lambda args: subprocess.run(["git", "-c", "core.quotepath=false", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, **win)
+    rp = _git(["rev-parse", "--show-toplevel"])
+    if rp.returncode != 0 or not rp.stdout.strip(): raise RuntimeError(f"not inside a git repository: {cwd}")
+    root = Path(rp.stdout.strip()).resolve()
+    rel = tgt.relative_to(root).as_posix()
+    def _tree(ref: str) -> str:
+        ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", ref, *([] if rel in ("", ".") else ["--", rel])], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, **win)
+        if ls.returncode != 0: raise RuntimeError(f"git ls-tree {ref} failed: {ls.stderr.strip()}")
+        chunks = [p.stdout.decode("utf-8-sig", errors="replace") for f in sorted(ln for ln in ls.stdout.splitlines() if ln.lower().endswith((".tex", ".md"))) if (p := subprocess.run(["git", "-c", "core.quotepath=false", "show", f"{ref}:{f}"], cwd=root, capture_output=True, check=False, **win)).returncode == 0]
+        return _FILE_BOUNDARY.join(chunks)
+    p_diff = subprocess.run(["git", "-c", "core.quotepath=false", "diff", "--name-only", f"{since_ref}..{head_ref}" if head_ref else since_ref], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, **win)
+    changed = [ln.strip() for ln in (p_diff.stdout or "").splitlines() if ln.strip()] if p_diff.returncode == 0 else []
+    res = compare_texts(_tree(since_ref), _tree(head_ref) if head_ref else _FILE_BOUNDARY.join(_collect_file_map(tgt).values()), stage=stage, scope_allowance=scope_allowance, changed_files=changed, allow_cite_changes=allow_cite_changes, allow_math_changes=allow_math_changes, require_delete_approval=require_delete_approval)
+    res["since"], res["head"] = since_ref, head_ref or "WORKTREE"
+    return res

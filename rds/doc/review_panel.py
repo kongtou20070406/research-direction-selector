@@ -1,6 +1,6 @@
-"""Unified blind conference review panel & CLI entrypoint (`rds.doc.review_panel`).
+"""Blind conference review panel & CLI entrypoint (`rds.doc.review_panel`).
 
-Orchestrates `review`, `freeze`, `pitch`, `outline`, `code-audit`, `closeread`, `advisor`, `reader`, and `causal`
+Orchestrates `review`, `freeze`, `outline`, `code-audit`, `reader`, and `causal`
 modes with a shared cross-mode `<=2`-round self-review error budget keyed by full `evidence_sha256`.
 """
 
@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from rds.doc import ledger as _ledger
-from rds.doc import review_advisor as _advisor
 from rds.doc import review_core as _core
 from rds.doc import review_modes as _modes
 from rds.doc import review_prefix as _prefix
@@ -39,16 +38,9 @@ split_tex_sections = _core.split_tex_sections
 format_review_compact = _core.format_review_compact
 build_triage = _triage.build_triage
 pairwise_verdict = _triage.pairwise_verdict
-format_stanford_review = _modes.format_stanford_review
-write_stanford_report = _modes.write_stanford_report
-_clean = _modes._clean
-_overall_outlook = _modes._overall_outlook
 _normalize_review = _triage.normalize_review
 _call_reviewer_ex = _core.call_reviewer_text
-build_pitch_prompt = _modes.build_pitch_prompt
-build_compare_prompt = _modes.build_compare_prompt
 build_code_audit_prompt = _core.build_code_audit_prompt
-build_closeread_prompt = _core.build_closeread_prompt
 
 
 def _resolve_archetype(text: str, archetype: str = "auto") -> str:
@@ -94,30 +86,15 @@ def build_prompt(
     )
 
 
-def run_pitch(target: Path, **kw: Any) -> dict[str, Any]:
-    return _modes.run_pitch_impl(target, **kw)
-
-
-def run_compare(candidate: Path, baseline: Path, **kw: Any) -> dict[str, Any]:
-    kw.setdefault("taste_header", _taste_header())
-    return _modes.run_compare_impl(candidate, baseline, **kw)
-
-
 def run_code_audit(code_paths: list[Path], **kw: Any) -> dict[str, Any]:
     return _modes.run_code_audit_impl(code_paths, **kw)
 
 
-def run_closeread(target: Path, **kw: Any) -> dict[str, Any]:
-    return _modes.run_closeread_impl(target, **kw)
-
-
 def run_reader(target: Path, **kw: Any) -> dict[str, Any]:
-    kw.setdefault("report_fn", write_stanford_report)
     return _readers.run_reader_impl(target, **kw)
 
 
 def run_outline(target: Path, **kw: Any) -> dict[str, Any]:
-    kw.setdefault("report_fn", write_stanford_report)
     return _prefix.run_outline_impl(target, **kw)
 
 
@@ -287,9 +264,7 @@ def run_panel(
             }
             prefix_dag = _prefix.scan_causal_prefix_dag(text)
             eff_formative = bool(formative and not freeze)
-            pa_items, pa_text = _ledger.build_prior_art_dossier(ctx["target"], text, live_arxiv=live_prior_art) if with_prior_art else ([], "")
-            if pa_text:
-                (iso_dir / "prior_art_dossier.md").write_text(pa_text + "\n", encoding="utf-8")
+            pa_items, pa_text = [], ""
             l_obj, _, _ = _ledger.load_ledger(ctx["target"])
             claims_txt = _ledger.format_claims_for_prompt(l_obj)
             if dry_run:
@@ -416,7 +391,6 @@ def run_panel(
             res["review_round"], slot_token = committed_rr, ""
             _apply_history_sync(res, triage, sync_meta, committed_rr)
             _attach_critique_pass(ctx["target"], res)
-        res["stanford_report"] = str(write_stanford_report(res, out_dir, raw_text=text))
         _fs.atomic_write_json(out_dir / "panel_summary.json", res)
         return res
     finally:
@@ -429,22 +403,15 @@ def run_panel(
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Unified Gate 1-3 blind conference review & code-audit engine.")
     ap.add_argument("target", nargs="?", type=Path, default=None)
-    ap.add_argument("--mode", choices=("review", "pitch", "outline", "freeze", "code-audit", "closeread", "advisor", "reader", "causal"), default="review")
+    ap.add_argument("--mode", choices=("review", "outline", "freeze", "code-audit", "reader", "causal"), default="review")
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--venue", default="ICML")
     ap.add_argument("--model", default="")
     ap.add_argument("--effort", default="high")
     ap.add_argument("--cross-family", action="store_true")
     ap.add_argument("--cross-model", default="")
-    ap.add_argument("--compare", type=Path, default=None)
-    ap.add_argument("--n", type=int, default=3)
-    ap.add_argument("--max-rounds", type=int, default=5)
-    ap.add_argument("--no-adaptive", action="store_true")
-    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--archetype", choices=("auto", "method", "discovery", "hybrid"), default="auto")
     ap.add_argument("--tier", choices=_triage.REVIEW_TIERS, default="all")
-    ap.add_argument("--rollback", choices=("tier1", "tier2", "method", "novelty"), default="")
-    ap.add_argument("--rollback-reason", default="")
     ap.add_argument("--focus", default="")
     ap.add_argument("--granularity", choices=("section", "coarse"), default="section")
     ap.add_argument("--no-ledger-sync", action="store_true")
@@ -492,12 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     model = _profile.role_model(args.model, skill="paper-write") if args.model else _profile.role_model("independent-reviewer", skill="paper-write")
 
     def _emit(payload: dict[str, Any]) -> None:
-        if args.stanford:
-            print(format_stanford_review(payload, out_dir=out_dir), end="")
-        elif args.compact:
-            print(format_review_compact(payload, out_dir=out_dir), end="")
-        else:
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(format_review_compact(payload, out_dir=out_dir) if args.compact else json.dumps(payload, ensure_ascii=False, indent=2), end="" if args.compact else "\n")
 
     if args.check_rw_reuse is not None:
         if args.target is None:
@@ -521,51 +483,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if eff_dry else (0 if (res.get("clean") if args.require_clean else res.get("ok")) else 1)
     if args.target is None:
         ap.error("target manuscript is required")
-    if args.target.is_file() and args.target.suffix.lower() == ".json" and not args.compare:
-        loaded = _fs.read_json_safe(args.target)
-        if not isinstance(loaded, dict):
-            print(f"review_panel: invalid JSON payload: {args.target}", file=sys.stderr)
-            return 2
-        print(format_stanford_review(loaded, out_dir=args.out_dir or args.target.parent), end="")
-        return 0
-    if args.rollback:
-        rb = _triage.record_manual_rollback(args.target, args.rollback, reason=args.rollback_reason)
-        print(json.dumps(rb, ensure_ascii=False, indent=2))
-        return 0 if rb.get("ok") else int(rb.get("exit_code") or 2)
-    if args.compare:
-        res = run_compare(
-            args.target, args.compare, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort,
-            rounds=args.n, max_rounds=args.max_rounds, adaptive=not args.no_adaptive, seed=args.seed,
-            focus=args.focus, timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry, single_file=args.single_file,
-        )
-        _emit(res)
-        return 1 if (res.get("verdict") in ("revert_soundness_regression", "revert_contribution_dilution", "incomplete") or not res.get("ok", True)) else 0
-    if args.mode == "pitch":
-        res = run_pitch(
-            args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort,
-            timeout=args.timeout, idle_timeout=eff_idle, image=args.image,
-            author_claim=args.author_claim, archetype=args.archetype, dry_run=eff_dry,
-        )
-        _emit(res)
-        return 0 if (eff_dry or res.get("ok")) else 1
-    if args.mode == "advisor":
-        res = _advisor.run_advisor(
-            args.target, out_dir=out_dir, venue=args.venue, model=args.model, cross_family=True,
-            cross_model=args.cross_model, effort=args.effort, focus=args.focus,
-            prior_summary=args.prior_summary, pdf_path=args.pdf, audit_summary=args.audit_summary,
-            timeout=args.timeout, idle_timeout=eff_idle, dry_run=eff_dry,
-            single_file=args.single_file, deadline_freeze=args.deadline,
-        )
-        print(_advisor.format_advisor_compact(res, out_dir=out_dir), end="") if args.compact else _emit(res)
-        return 0 if (eff_dry or res.get("ok")) else 1
-    if args.mode == "closeread":
-        res = run_closeread(
-            args.target, out_dir=out_dir, venue=args.venue, model=model, effort=args.effort,
-            focus=args.focus, pdf_path=args.pdf, timeout=args.timeout, idle_timeout=eff_idle,
-            dry_run=eff_dry, audit_summary=args.audit_summary, single_file=args.single_file,
-        )
-        _emit(res)
-        return 0 if eff_dry else (0 if (res.get("ok") and (res.get("freeze_allowed") or not args.require_clean)) else 1)
     if args.mode == "outline":
         res = run_outline(
             args.target, out_dir=out_dir, model=args.model, effort=args.effort, focus=args.focus,

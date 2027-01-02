@@ -472,8 +472,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if errs else 0
     if args.polish_diff is not None:
         if args.paper_dir is None: ap.error("paper_dir required with --polish-diff")
-        import rds.doc.audit_behavior as audit_behavior
-        res = audit_behavior.compare_git_ref(args.paper_dir, args.polish_diff)
+        res = audit_prose.compare_git_ref(args.paper_dir, args.polish_diff)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("passed") else 1
     if args.check_bundle is not None:

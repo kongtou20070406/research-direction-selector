@@ -12,7 +12,6 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-import rds.kernel.commands as _commands
 import rds.kernel.router as _router
 
 SKILLS_ROOT = Path.home() / ".gemini" / "config" / "skills"
@@ -607,7 +606,6 @@ def main(argv: list[str] | None = None) -> int:
 
     errors: list[str] = []
     infos: list[str] = []
-    errors += _commands.validate_commands(args.source_repo)
     if args.mirror and Path(args.mirror).is_dir():
         l_err, l_info = check_markdown_links(Path(args.mirror))
         errors += l_err

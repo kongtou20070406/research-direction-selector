@@ -24,8 +24,8 @@ from rds.kernel import fs as _fs
 from rds.kernel import profile as _profile
 
 SUPPORTED_HARNESSES: tuple[str, ...] = ("pi", "agy", "codex", "claude", "gemini")
-OPTIONAL_HARNESSES: tuple[str, ...] = ("freehand",)
-ALL_HARNESSES: tuple[str, ...] = (*SUPPORTED_HARNESSES, *OPTIONAL_HARNESSES)
+OPTIONAL_HARNESSES: tuple[str, ...] = ()
+ALL_HARNESSES: tuple[str, ...] = SUPPORTED_HARNESSES
 VALID_HARNESS_OPTS: tuple[str, ...] = ("auto", *ALL_HARNESSES)
 CAPABILITY_TIERS: tuple[str, ...] = ("bulk-free", "workhorse", "flagship", "redteam")
 ESCALATION_LADDER: tuple[str, ...] = ("bulk-free", "workhorse", "flagship")
@@ -37,7 +37,6 @@ _LONG_CTX_ROLE_RE = re.compile(r"(?:^|[-_\s])(long|whole[-_]?repo|full[-_]?repo|
 _FAST_ROLE_RE = re.compile(r"(?:^|[-_\s])(fast|map|quick|cheap|batch|probe|scan|triage)", re.I)
 _REVIEW_ROLE_RE = re.compile(r"(?:^|[-_\s])(arch|review|audit|critic|refactor|design|verify|advisor|editorial)", re.I)
 _LONG_CTX_MODEL_RE = re.compile(r"(?:@(?:256k|500k|1m)|[-_](?:256k|500k|1m|long))\b", re.I)
-_FREEHAND_AUTH_KEYS = ("api_key", "apiKey", "token", "access_token", "accessToken", "provider", "endpoint", "base_url", "baseUrl")
 _SECRET_FIELD_NAMES = frozenset({"api_key", "apikey", "token", "secret", "password", "bearer", "access_token", "auth_token"})
 _CUSTOM_PROTOCOLS = frozenset({"cli", "cli-jsonl", "acp", "openai-compat", "openai_compat"})
 _SAFE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
@@ -49,7 +48,6 @@ _ROLE_AFFINITY: dict[str, list[str]] = {
     "codex": ["coding", "math", "redteam", "implementation", "tests", "fix"],
     "claude": ["architecture", "review", "editorial", "refactor"],
     "gemini": ["research", "long-context", "probe", "compare"],
-    "freehand": ["coding", "math", "long-context", "implementation"],
 }
 _HARNESS_PROVIDER_MAP: dict[str, tuple[str, ...]] = {
     "codex": ("openai", "codex", "chatgpt"),
@@ -57,7 +55,6 @@ _HARNESS_PROVIDER_MAP: dict[str, tuple[str, ...]] = {
     "claude": ("anthropic", "claude"),
     "gemini": ("google", "gemini"),
     "pi": ("stepfun", "stepthesis", "cursor", "workbuddy", "pi"),
-    "freehand": ("openai", "azure", "anthropic", "google", "freehand"),
 }
 _BUCKET_POOL_MAP: dict[str, tuple[str, ...]] = {
     "coding": ("coding",), "math": ("math", "review"), "review": ("review", "math"),
@@ -149,35 +146,6 @@ _INLINE_CRED_RE = re.compile(r"(?:^sk-[A-Za-z0-9_-]{12,}$|^bearer\s+\S+|(?:--api
 def is_disallowed_pi_bridge_model(model: str, *, provider: str = "") -> bool:
     """Block unofficial AGY-bundled Gemini bridge IDs from executing through `pi` (official paths only)."""
     return _exec.is_disallowed_pi_gemini(model, provider=provider)
-
-
-def freehand_unsandboxed_allowed(*, write_enabled: bool = False, allow_unsandboxed: bool = False) -> bool:
-    return write_enabled or allow_unsandboxed or os.environ.get("RDS_FREEHAND_ALLOW_UNSANDBOXED", "").strip() == "1"
-
-
-def guard_freehand_sandbox(*, write_enabled: bool = False, allow_unsandboxed: bool = False) -> None:
-    if not freehand_unsandboxed_allowed(write_enabled=write_enabled, allow_unsandboxed=allow_unsandboxed):
-        raise PermissionError("UNSANDBOXED_HARNESS_REFUSED: freehand has no read-only sandbox; use write_enabled=True or allow_unsandboxed=True")
-
-
-def freehand_executable(*, which_fn=None) -> list[str]:
-    if explicit := os.environ.get("RDS_FREEHAND_BIN", "").strip():
-        return [explicit]
-    return [(which_fn or shutil.which)("freehand") or "freehand"]
-
-
-def probe_freehand_auth(*, home: Path | None = None) -> tuple[bool, str, list[str]]:
-    for env_k in ("OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
-        if os.environ.get(env_k, "").strip():
-            return True, f"env:{env_k}", []
-    h_home = home or Path.home()
-    for rel in ((".freehand", "auth.json"), (".freehand", "config.json"), (".config", "freehand", "auth.json"), (".config", "freehand", "config.json")):
-        cp = h_home.joinpath(*rel)
-        if cp.is_file() and isinstance(cfg := _fs.read_json_safe(cp), dict):
-            if any(bool(str(cfg.get(k) or "").strip()) for k in _FREEHAND_AUTH_KEYS):
-                m = str(cfg.get("model") or "").strip()
-                return True, f"file:{cp.name}", ([m] if m else [])
-    return False, "unconfigured", []
 
 
 def gemini_executable(*, which_fn=None) -> list[str]:
@@ -303,8 +271,6 @@ def harness_executable(harness: str, *, which_fn=None, custom_map: dict[str, dic
         return gemini_executable(which_fn=which_fn)
     if h == "agy":
         return agy_executable(which_fn=which_fn)
-    if h == "freehand":
-        return freehand_executable(which_fn=which_fn)
     env_map = {"pi": "RDS_PI_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN"}
     if h in env_map:
         if (explicit := os.environ.get(env_map[h], "").strip()) and (h != "pi" or which_fn is not None):
@@ -319,7 +285,7 @@ def harness_executable(harness: str, *, which_fn=None, custom_map: dict[str, dic
 
 
 def _binary_present(harness: str, *, which_fn=None) -> str | None:
-    env_map = {"pi": "RDS_PI_BIN", "agy": "RDS_AGY_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN", "gemini": "RDS_GEMINI_BIN", "freehand": "RDS_FREEHAND_BIN"}
+    env_map = {"pi": "RDS_PI_BIN", "agy": "RDS_AGY_BIN", "codex": "RDS_CODEX_BIN", "claude": "RDS_CLAUDE_BIN", "gemini": "RDS_GEMINI_BIN"}
     if explicit := os.environ.get(env_map.get(harness, ""), "").strip():
         return explicit if Path(explicit).is_file() or (which_fn or shutil.which)(explicit) else None
     return (which_fn or shutil.which)(harness)
@@ -444,7 +410,7 @@ def _probe_harness_auth(harness: str, exe: list[str], *, timeout: float = 4.0, r
             return True, "gemini_oauth", []
         return False, "unconfigured", []
 
-    return probe_freehand_auth(home=home) if harness == "freehand" else (False, "unsupported", [])
+    return False, "unsupported", []
 
 
 def probe_harnesses(
@@ -496,7 +462,7 @@ def probe_harnesses(
             "configured_models_count": len(cfg_models), "configured_models": cfg_models[:60],
             "probe_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "supports_resume": True, "supports_stream_json": True, "supports_acp": (h == "agy"),
-            "sandboxed_readonly": (h != "freehand"), "role_affinity": list(_ROLE_AFFINITY[h]), "error": err,
+            "sandboxed_readonly": True, "role_affinity": list(_ROLE_AFFINITY[h]), "error": err,
         }
         if h in SUPPORTED_HARNESSES:
             harnesses[h] = entry
@@ -603,7 +569,7 @@ def infer_harness_for_model(model: str, *, harness_preference: str = "native-fir
 
 def is_model_compatible_with_harness(harness: str, model: str) -> bool:
     h, raw = (harness or "").strip().lower(), (model or "").strip()
-    if not raw or h == "freehand":
+    if not raw:
         return True
     if h == "pi" and is_disallowed_pi_bridge_model(raw):
         return False
@@ -628,7 +594,7 @@ def _default_model_for_harness(harness: str, *, write_enabled: bool = False, buc
             if not c_s or not is_model_compatible_with_harness(harness, c_s):
                 continue
             pref = _model_preferred_harness(c_s)
-            if (harness in ("codex", "claude", "gemini") and pref == harness) or (harness == "agy" and pref in ("agy", "gemini", "claude")) or harness in ("pi", "freehand"):
+            if (harness in ("codex", "claude", "gemini") and pref == harness) or (harness == "agy" and pref in ("agy", "gemini", "claude")) or harness == "pi":
                 return c_s
     models_map = prof.get("models") if isinstance(prof.get("models"), dict) else {}
     for rk in _BUCKET_PROFILE_ROLES.get(eff_bucket, ()):
@@ -642,10 +608,10 @@ def _default_model_for_harness(harness: str, *, write_enabled: bool = False, buc
     if harness == "agy":
         return "claude-sonnet-5-5-high" if write_enabled else "gemini-4-carbon-high"
     w_role = "engineering-worker" if write_enabled else "cross-family-reviewer"
-    role_fb = {"codex": w_role, "claude": "editorial-reviewer", "freehand": w_role}.get(harness)
+    role_fb = {"codex": w_role, "claude": "editorial-reviewer"}.get(harness)
     if role_fb:
         cand = _profile.role_model(role_fb)
-        if cand and not _profile.is_unmapped_role(cand) and (harness == "freehand" or _model_preferred_harness(cand) == harness):
+        if cand and not _profile.is_unmapped_role(cand) and _model_preferred_harness(cand) == harness:
             return cand
     return ""
 
@@ -763,9 +729,7 @@ def select_harness(
     explicit_model = "" if (model or "").strip().lower() == "auto" else (model or "").strip()
 
     if req != "auto":
-        if req == "freehand":
-            guard_freehand_sandbox(write_enabled=write_enabled, allow_unsandboxed=allow_unsandboxed)
-        elif req in cmap and not write_enabled and not allow_unsandboxed and not cmap[req]["sandboxed_readonly"]:
+        if req in cmap and not write_enabled and not allow_unsandboxed and not cmap[req]["sandboxed_readonly"]:
             raise PermissionError(f"UNSANDBOXED_HARNESS_REFUSED: custom harness `{req}` is not sandboxed for read-only mode")
         if req == "pi" and is_disallowed_pi_bridge_model(explicit_model):
             raise PermissionError(f"OFFICIAL_PATH_ONLY: `{explicit_model}` cannot route Gemini through `pi`; use official `agy` or `gemini`")

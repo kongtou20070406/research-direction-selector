@@ -15,8 +15,6 @@ from typing import Any
 sys.dont_write_bytecode = True
 
 import rds.kernel.cli_ops as _cli_ops
-import rds.kernel.command_sync as _command_sync
-import rds.kernel.commands as _commands
 import rds.kernel.doctor as _doctor
 import rds.kernel.fs as _fs
 import rds.kernel.profile as _profile
@@ -33,38 +31,28 @@ rds_workspace = _ws
 
 USAGE = """Usage: rds <command> [args...]
 
-Core 6 Verbs (primary daily workhorses; start here):
-  status [dir] [--ai|--json]          10-second Decision Card pulse: GOAL/program/stall/paper NEXT & next step
+Core Workhorses:
+  status [dir] [--ai|--json]          10-second Decision Card pulse
   ask / swarm [--fast]                Worker (`rds ask`) or multi-harness swarm (`rds swarm`)
-  frontier <align|check|scan|add|…>   External frontier brain (standing-on-shoulders align, scan, anti-reinvention check)
+  memory <wake|trace|graph|consolidate|taste|frontier|kb>  Structured Context Graph, TraceKB & memory
+  frontier <align|check|scan|add|…>   External frontier brain & anti-reinvention check
   verify [target] [flags]             One-shot deterministic audit (program, PaperBasis, manuscript, PDF, --code)
-  review [target] [flags]             Blind review (`--mode pitch|outline|reader|review|freeze|closeread|advisor|causal|method-audit|theory-audit`, `--compare`)
-  ops <subcmd> [args...]              Grouped infra/ops entry (`colab`, `doctor`, `sync`, `resources`, `quota`, `hub`, `sim`, …)
-
-Core Research, Context & Publishing Workhorses:
-  colab <subcmd>                      Pooled Colab GPU dispatch, watch, and fetch
+  review [target] [flags]             Blind review (`--mode review|freeze|outline|reader|code-audit|causal|method-audit|theory-audit`)
   doc <plan|write|rewrite|audit>      Route-B human-readable docs & manuscript publishing
-  memory <wake|trace|graph|consolidate|taste|frontier|recall|kb>  Unified memory, Structured Context Graph, & TraceKB
-  handoff <pack|verify|freeze|status> Handoff v2 artifact packing & verification
+  colab <subcmd>                      Pooled Colab GPU dispatch, watch, and fetch
+  solve <consolidate|program|handoff> Task consolidation, research program DAG, & Handoff v2
+  ops <subcmd> [args...]              Ops entry (`colab`, `doctor`, `sync`, `quota`, `sim`, `install-cli`, …)
 
-v8 Domain Entrypoints (hooks / solve / state):
-  hook <pre-invocation|wake>          Declarative AGY/Claude/Codex hooks
-  solve <consolidate|program|formal|probe|handoff|decide>  Task consolidation, formal checks, & Handoff v2
-  entity <list|promote|probe|tombstone>  Promotion-Only <=4 active slot registry & tombstones
-  track <show|intent|close>           .rds/state.json intent triage & round transitions
-
-Legacy Compatibility Aliases (collapsed; retained for existing scripts/tests):
-  Paper    : paper | paper-audit | issues | pitch | brief | gate | typeset | fig | bib | behavior | bilingual | plain
-             polish-start | polish-check | polish-done | cadence | revision-pdf
-  Research : zero-to-one | program | formal | efficiency | probe | timeline | taste | kb | recall | pin | decide | session
-  Infra    : sim | resources | quota | hub | doctor | check | sync | init | setup | env | update | probe-harnesses
+Domain & Publishing Verbs:
+  hook <pre-invocation|wake> | entity <list|promote|probe|tombstone> | track <show|intent|close>
+  paper | brief | gate | typeset | fig | bib | bilingual | plain | handoff | zero-to-one | program
+  taste | kb | session | pin | sim | quota | init | doctor | check | probe-harnesses | sync
 """
 
 OPS_SUBCOMMANDS = frozenset({
-    "update", "doc", "zero-to-one", "install-cli", "resources", "colab", "hub", "quota",
-    "sync", "doctor", "setup", "env", "init", "check", "kb", "recall", "session", "pin",
-    "decide", "sim", "handoff", "timeline", "taste", "program", "probe", "formal",
-    "efficiency", "probe-harnesses", "memory", "solve", "hook", "entity", "track",
+    "doc", "zero-to-one", "install-cli", "colab", "quota", "sync", "doctor", "init", "check",
+    "kb", "session", "pin", "sim", "handoff", "taste", "program", "probe-harnesses",
+    "memory", "solve", "hook", "entity", "track",
 })
 
 
@@ -94,13 +82,16 @@ def _default_build_graph_wake(project_root: Path, *, max_tokens: int = 450, max_
     for gdir in (root / ".rds" / "context_graph", root / ".rds" / "graph"):
         try:
             np = gdir / "nodes.jsonl"
-            if not np.is_file(): continue
+            if not np.is_file():
+                continue
             raw_lines = [ln for ln in np.read_text(encoding="utf-8").split("\n") if ln.strip()]
             parsed = [json.loads(ln) for ln in raw_lines]
-            if not parsed or not all(isinstance(o, dict) and isinstance(o.get("id"), str) and o["id"].strip() and isinstance(o.get("logical_id"), str) and o["logical_id"].strip() for o in parsed): continue
+            if not parsed or not all(isinstance(o, dict) and isinstance(o.get("id"), str) and o["id"].strip() and isinstance(o.get("logical_id"), str) and o["logical_id"].strip() for o in parsed):
+                continue
             g = cg.ContextGraph(gdir, auto_init=False)
             st = g.stats()
-            if int(st.get("node_count") or 0) <= 0 or g.get_node(parsed[0]["id"]) is None: continue
+            if int(st.get("node_count") or 0) <= 0 or g.get_node(parsed[0]["id"]) is None:
+                continue
             budget = min(450, max(1, int(max_tokens)))
             hdr, ftr = f"[RDS Graph Wake · {root.name}]", "Graph CLI: rds memory graph <context|challenge|analogy|audit|search>"
             pack = cl.build_active_context(g, max_tokens=max(1, budget - _toks(hdr) - _toks(ftr) - 24))
@@ -110,7 +101,8 @@ def _default_build_graph_wake(project_root: Path, *, max_tokens: int = 450, max_
             extras = (["Challenges: " + " | ".join(f"{c.get('kind', '')}: {str(c.get('prompt', ''))[:80]}" for c in chals)] if chals else []) + [ln for ln in str(pack.get("rendered") or "").splitlines() if ln.strip()]
             for cand in extras:
                 trial = "\n".join([*body, cand, ftr])
-                if _toks(trial) <= budget and len(trial) <= max_chars: body.append(cand)
+                if _toks(trial) <= budget and len(trial) <= max_chars:
+                    body.append(cand)
             res = "\n".join([*body, ftr])
             return res if (_toks(res) <= budget and len(res) <= max_chars) else (ftr[:max_chars] if _toks(ftr) <= budget else "")
         except Exception:
@@ -120,7 +112,8 @@ def _default_build_graph_wake(project_root: Path, *, max_tokens: int = 450, max_
 
 def _default_ingest_code_diff(**code_diff: Any) -> Any:
     gdir = Path(str(code_diff.get("repo_root") or "")).expanduser() / ".rds" / "graph"
-    if not (gdir / "nodes.jsonl").is_file(): return None
+    if not (gdir / "nodes.jsonl").is_file():
+        return None
     tid, dsha = str(code_diff.get("task_id") or "worker"), str(code_diff.get("diff_sha256") or "")[:12]
     payload = {"kind": "code_diff", **code_diff}
     raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
@@ -139,7 +132,6 @@ def ensure_hooks_registered() -> None:
         ("dispatch_worker", lambda *a, **kw: _load_domain("rds.compute.dispatch").dispatch_worker(*a, **kw)),
         ("issue_artifact_receipt", lambda *a, **kw: _load_domain("rds.doc.paper_basis").issue_artifact_receipt(*a, **kw)),
         ("call_reviewer_json", lambda *a, **kw: _load_domain("rds.doc.review_core").call_reviewer_json(*a, **kw)),
-        ("probe_proofline_capabilities", lambda *a, **kw: _load_domain("rds.compute.proofline").probe_proofline_capabilities(*a, **kw)),
         ("scan_upstream_drift", lambda *a, **kw: _load_domain("rds.solve.audit").scan_upstream_drift(*a, **kw)),
         ("ingest_code_diff", _default_ingest_code_diff),
         ("build_graph_wake", _default_build_graph_wake),
@@ -189,78 +181,16 @@ def _resolve_paper_dir(target: Path | None) -> tuple[Path, dict]:
     return pdir, ws
 
 
-def _cmd_pitch(rest: list[str]) -> int:
-    if _is_help(rest):
-        return int(_load_domain("rds.doc.review_panel").main(["--help"]) or 0)
-    target, flags = _pop_target(rest)
-    pdir, ws = _resolve_paper_dir(target)
-    eff = target if (target and target.is_file()) else (Path(ws["main_tex"]) if ws["main_tex"] else pdir)
-    out_flags = [] if "--out-dir" in flags else ["--out-dir", str(_ws.make_run_dir(pdir, "pitch"))]
-    return int(_load_domain("rds.doc.review_panel").main([str(eff), "--mode", "pitch", *out_flags, *flags]) or 0)
-
-
 def _cmd_review(rest: list[str]) -> int:
     return _cli_ops.cmd_review(sys.modules[__name__], rest)
-
-
-def _cmd_polish_start(rest: list[str]) -> int:
-    if _is_help(rest):
-        print("Usage: rds polish-start [target] [--allow-with-evidence-blockers]")
-        return 0
-    target, flags = _pop_target(rest)
-    allow_ev = "--allow-with-evidence-blockers" in flags
-    clean_flags = [f for f in flags if f != "--allow-with-evidence-blockers"]
-    pdir, ws = _resolve_paper_dir(target)
-    if not allow_ev and ws.get("latest_panel"):
-        panel_obj = _fs.read_json_safe(Path(ws["latest_panel"]))
-        tri = panel_obj.get("triage") if isinstance(panel_obj, dict) else None
-        if isinstance(tri, dict) and tri.get("recommended_gate") == "return_to_experiment_loop":
-            n_blk = len(tri.get("evidence_blockers") or [])
-            print(f"GATE 2 BLOCK: latest review has {n_blk} open [EVIDENCE] blocker(s). Resolve experiments first or pass `--allow-with-evidence-blockers`.", file=sys.stderr)
-            return 2
-    eff = target if (target and target.is_file()) else pdir
-    snap = str(pdir / ".gate_cache" / "polish_snapshot.json")
-    try:
-        _load_domain("rds.doc.audit_behavior").record_snapshot(pdir, intent="polish-start")
-    except (OSError, ValueError):
-        pass
-    return int(_load_domain("rds.doc.cli").main_polish([str(eff), "--snapshot", snap, *clean_flags]) or 0)
-
-
-def _cmd_polish_done(rest: list[str]) -> int:
-    if _is_help(rest):
-        print("Usage: rds polish-done [target]  (clears active .gate_cache/polish_snapshot.json)")
-        return 0
-    target, _ = _pop_target(rest)
-    snap = _resolve_paper_dir(target)[0] / ".gate_cache" / "polish_snapshot.json"
-    if snap.is_file():
-        snap.unlink()
-        print(f"POLISH SNAPSHOT CLEARED -> {snap}")
-    else:
-        print(f"No active polish snapshot under {snap.parents[1]}")
-    return 0
-
-
-def _cmd_polish_check(rest: list[str]) -> int:
-    return _cli_ops.cmd_polish_check(sys.modules[__name__], rest)
 
 
 def _cmd_gate(rest: list[str]) -> int:
     if _is_help(rest):
         return _run_argv_main(_load_domain("rds.doc.gate"), "rds gate", ["--help"])
     target, flags = _pop_target(rest)
-    pdir, ws = _resolve_paper_dir(target)
+    pdir, _ = _resolve_paper_dir(target)
     eff = target if (target and target.is_file()) else pdir
-    if "--polish" in flags:
-        idx = flags.index("--polish")
-        has_ref = (idx + 1 < len(flags)) and not flags[idx + 1].startswith("-")
-        extra = flags[:idx] + flags[idx + (2 if has_ref else 1) :]
-        dcli = _load_domain("rds.doc.cli")
-        if has_ref:
-            return int(dcli.main_polish([str(eff), "--since", flags[idx + 1], *extra]) or 0)
-        if ws["polish_snapshot"]:
-            return int(dcli.main_polish([str(eff), "--check-snapshot", ws["polish_snapshot"], *extra]) or 0)
-        return int(dcli.main_polish([str(eff), "--since", "HEAD", *extra]) or 0)
     has_mode = any(f in flags for f in ("--milestone", "--polish-diff", "--check-bundle"))
     gate_target = eff.parent if eff.is_file() else eff
     argv = [str(gate_target), *([] if has_mode else ["--milestone"]), *flags]
@@ -277,15 +207,6 @@ def _cmd_typeset(rest: list[str]) -> int:
     flag_map = {"--snapshot": ["--snapshot-prose", snap], "--verify": ["--verify-prose", snap], "--render": ["--render-annotated"]}
     mapped = [item for tok in flags for item in flag_map.get(tok, [tok])]
     return int(_load_domain("rds.doc.cli").main_typeset([str(eff), *mapped]) or 0)
-
-
-def _cmd_cadence(rest: list[str]) -> int:
-    if _is_help(rest):
-        return int(_load_domain("rds.doc.cli").main_cadence(["--help"]) or 0)
-    target, flags = _pop_target(rest)
-    pdir, ws = _resolve_paper_dir(target)
-    eff = target if (target and target.is_file()) else (Path(ws["pdf"]) if ws["pdf"] else (Path(ws["main_tex"]) if ws["main_tex"] else pdir))
-    return int(_load_domain("rds.doc.cli").main_cadence([str(eff), *flags]) or 0)
 
 
 def _cmd_fig(rest: list[str]) -> int:
@@ -338,10 +259,9 @@ def _cmd_kb(rest: list[str]) -> int:
 
 def _cmd_sync(rest: list[str] | None = None) -> int:
     if rest and _is_help(rest):
-        print("Usage: rds sync  (auto-upgrades local profile, syncs slash commands & skills)")
+        print("Usage: rds sync  (auto-upgrades local profile and syncs skills)")
         return 0
     _sync.auto_upgrade_local_profile()
-    _sync.sync_commands_cli()
     if shutil.which("magpie"):
         subprocess.run(["magpie", "library", "sync"], check=False)
     else:
@@ -369,9 +289,9 @@ def _emit_verify_compact(payload: dict, *, base_dir: Path | None = None, want_js
 
 
 def _cmd_memory(rest: list[str]) -> int:
-    """Unified memory entrypoint (`wake | trace | graph | consolidate | taste | frontier | recall | kb`)."""
+    """Unified memory entrypoint (`wake | trace | graph | consolidate | taste | frontier | kb`)."""
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds memory <wake|trace|graph|consolidate|taste|frontier|recall|kb> [args...]")
+        print("Usage: rds memory <wake|trace|graph|consolidate|taste|frontier|kb> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
     if sub == "wake":
@@ -384,8 +304,7 @@ def _cmd_memory(rest: list[str]) -> int:
         return _router.main(["wake", *tail])
     if sub == "trace":
         tkb = _load_domain("rds.memory.tracekb")
-        fn = getattr(tkb, "main_trace", tkb.main)
-        return int(fn(tail) or 0)
+        return int(getattr(tkb, "main_trace", tkb.main)(tail) or 0)
     if sub == "graph":
         return int(_load_domain("rds.memory.ctx_cli").main(tail) or 0)
     if sub == "consolidate":
@@ -394,16 +313,13 @@ def _cmd_memory(rest: list[str]) -> int:
         return int(_load_domain("rds.memory.taste").main(tail) or 0)
     if sub == "frontier":
         return int(_load_domain("rds.memory.frontier_align").main_frontier(tail) or 0)
-    if sub == "recall":
-        return int(_load_domain("rds.memory.telemetry").main(tail) or 0)
     if sub == "kb":
         return _cmd_kb(tail)
-    print(f"rds memory: unknown subcommand {sub!r} (expected wake, trace, graph, consolidate, taste, frontier, recall, or kb)", file=sys.stderr)
+    print(f"rds memory: unknown subcommand {sub!r} (expected wake, trace, graph, consolidate, taste, frontier, or kb)", file=sys.stderr)
     return 2
 
 
 def _cmd_hook(rest: list[str]) -> int:
-    """Declarative host hook dispatcher (`pre-invocation | wake | agy | claude | codex | test`)."""
     if not rest or rest[0] in ("-h", "--help"):
         print("Usage: rds hook <pre-invocation|wake|agy|claude|codex|test> [--client agy|claude|codex] [args...]")
         return 0
@@ -411,7 +327,6 @@ def _cmd_hook(rest: list[str]) -> int:
 
 
 def _cmd_program(rest: list[str]) -> int:
-    """Full research program DAG & run FSM CLI (`rds.solve.program_ops.run_cli`)."""
     prog_mod = _load_domain("rds.solve.program")
     ops_mod = _load_domain("rds.solve.program_ops")
     try:
@@ -421,34 +336,30 @@ def _cmd_program(rest: list[str]) -> int:
 
 
 def _cmd_handoff(rest: list[str]) -> int:
-    """Handoff v2 (`pack | verify | freeze | status`) + program handoff support."""
     if not rest or rest[0] in ("-h", "--help"):
         print("Usage: rds handoff <pack|verify|freeze|status> [args...]")
         return 0
-    sub = rest[0].lower()
-    if sub in ("pack", "verify", "freeze", "status"):
+    if rest[0].lower() in ("pack", "verify", "freeze", "status"):
         return int(_load_domain("rds.solve.program_ops").main_handoff(rest) or 0)
     return _cmd_program(rest)
 
 
 def _cmd_solve(rest: list[str]) -> int:
-    """Unified solve entrypoint (`consolidate | program | formal | probe | handoff | decide`)."""
     if not rest or rest[0] in ("-h", "--help"):
-        print("Usage: rds solve <consolidate|program|formal|probe|handoff|decide> [args...]")
+        print("Usage: rds solve <consolidate|program|handoff> [args...]")
         return 0
     sub, tail = rest[0].lower(), rest[1:]
     if sub == "consolidate":
         return int(_load_domain("rds.solve.zero_to_one").main(["consolidate", *tail]) or 0)
     if sub == "handoff":
         return _cmd_handoff(tail)
-    if sub in ("program", "formal", "probe", "decide"):
-        return _dispatch(sub, tail)
-    print(f"rds solve: unknown subcommand {sub!r} (expected consolidate, program, formal, probe, handoff, or decide)", file=sys.stderr)
+    if sub == "program":
+        return _cmd_program(tail)
+    print(f"rds solve: unknown subcommand {sub!r} (expected consolidate, program, or handoff)", file=sys.stderr)
     return 2
 
 
 def _cmd_entity(rest: list[str]) -> int:
-    """Promotion-Only <=4 active slot registry (`list | promote | probe | tombstone`)."""
     ap = argparse.ArgumentParser(prog="rds entity", description="Promotion-Only <=4 active slot registry & tombstones.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("list", "promote", "probe", "tombstone"):
@@ -457,22 +368,15 @@ def _cmd_entity(rest: list[str]) -> int:
         sp.add_argument("--json", action="store_true")
         if name == "promote":
             sp.add_argument("--tier", required=True, choices=("champion", "baseline", "challenger"))
-            sp.add_argument("--machine-id", required=True)
-            sp.add_argument("--human-name", required=True)
-            sp.add_argument("--evidence-ref", required=True)
-            sp.add_argument("--alias", action="append", default=[])
-            sp.add_argument("--run-id", default="")
-            sp.add_argument("--receipt", default="")
+            sp.add_argument("--machine-id", required=True); sp.add_argument("--human-name", required=True)
+            sp.add_argument("--evidence-ref", required=True); sp.add_argument("--alias", action="append", default=[])
+            sp.add_argument("--run-id", default=""); sp.add_argument("--receipt", default="")
         elif name == "probe":
-            sp.add_argument("--run-id", required=True)
-            sp.add_argument("--diff", required=True)
-            sp.add_argument("--parent-id", default=None)
-            sp.add_argument("--phrase", default="")
-            sp.add_argument("--metric-delta", default="")
-            sp.add_argument("--receipt-ref", default="")
+            sp.add_argument("--run-id", required=True); sp.add_argument("--diff", required=True)
+            sp.add_argument("--parent-id", default=None); sp.add_argument("--phrase", default="")
+            sp.add_argument("--metric-delta", default=""); sp.add_argument("--receipt-ref", default="")
         elif name == "tombstone":
-            sp.add_argument("--mechanism-class", required=True)
-            sp.add_argument("--summary", required=True)
+            sp.add_argument("--mechanism-class", required=True); sp.add_argument("--summary", required=True)
             sp.add_argument("--evidence", action="append", default=[])
     try:
         args = ap.parse_args(rest)
@@ -482,29 +386,13 @@ def _cmd_entity(rest: list[str]) -> int:
     try:
         if args.cmd == "list":
             st = _state.load_state(root)
-            res: dict[str, Any] = {
-                "ok": True,
-                "project_root": str(root),
-                "slots": st.get("slots") or {"champion": None, "baseline": None, "challengers": []},
-                "anonymous_probes": st.get("anonymous_probes") or [],
-                "tombstones": st.get("tombstones") or [],
-            }
+            res: dict[str, Any] = {"ok": True, "project_root": str(root), "slots": st.get("slots") or {"champion": None, "baseline": None, "challengers": []}, "anonymous_probes": st.get("anonymous_probes") or [], "tombstones": st.get("tombstones") or []}
         elif args.cmd == "promote":
-            res = _state.promote_slot(
-                root, tier=args.tier, machine_id=args.machine_id, human_name=args.human_name,
-                evidence_ref=args.evidence_ref, promotion_receipt=args.receipt, aliases=args.alias, run_id=args.run_id,
-            )
+            res = _state.promote_slot(root, tier=args.tier, machine_id=args.machine_id, human_name=args.human_name, evidence_ref=args.evidence_ref, promotion_receipt=args.receipt, aliases=args.alias, run_id=args.run_id)
         elif args.cmd == "probe":
-            rec = _state.register_anonymous_probe(
-                root, run_id=args.run_id, parent_id=args.parent_id, config_diff=args.diff,
-                human_delta_phrase=args.phrase, metric_delta=args.metric_delta, receipt_ref=args.receipt_ref,
-            )
-            res = {"ok": True, "probe": rec}
+            res = {"ok": True, "probe": _state.register_anonymous_probe(root, run_id=args.run_id, parent_id=args.parent_id, config_diff=args.diff, human_delta_phrase=args.phrase, metric_delta=args.metric_delta, receipt_ref=args.receipt_ref)}
         else:
-            rec = _state.record_mechanism_tombstone(
-                root, mechanism_class=args.mechanism_class, human_summary=args.summary, evidence_refs=args.evidence,
-            )
-            res = {"ok": True, "tombstone": rec}
+            res = {"ok": True, "tombstone": _state.record_mechanism_tombstone(root, mechanism_class=args.mechanism_class, human_summary=args.summary, evidence_refs=args.evidence)}
     except (ValueError, PermissionError, OSError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
@@ -513,7 +401,6 @@ def _cmd_entity(rest: list[str]) -> int:
 
 
 def _cmd_track(rest: list[str]) -> int:
-    """Inspect or transition `.rds/state.json` unified project state (`show | status | intent | close`)."""
     ap = argparse.ArgumentParser(prog="rds track", description="Unified .rds/state.json track & intent triage.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("show", "status", "intent", "close"):
@@ -522,12 +409,9 @@ def _cmd_track(rest: list[str]) -> int:
         sp.add_argument("--json", action="store_true")
         if name == "intent":
             sp.add_argument("--action", required=True, choices=("refine-main", "spawn-side-quest", "read-only-chat", "explicit-switch"))
-            sp.add_argument("--title", default="")
-            sp.add_argument("--objective", default="")
-            sp.add_argument("--goal-ref", default="")
-            sp.add_argument("--intent-ref", default="")
-            sp.add_argument("--note", default="")
-            sp.add_argument("--authorized", action="store_true")
+            sp.add_argument("--title", default=""); sp.add_argument("--objective", default="")
+            sp.add_argument("--goal-ref", default=""); sp.add_argument("--intent-ref", default="")
+            sp.add_argument("--note", default=""); sp.add_argument("--authorized", action="store_true")
         elif name == "close":
             sp.add_argument("--round-id", type=int, default=None)
     try:
@@ -539,10 +423,7 @@ def _cmd_track(rest: list[str]) -> int:
         if args.cmd in ("show", "status"):
             res: dict[str, Any] = _state.load_state(root)
         elif args.cmd == "intent":
-            res = _state.apply_intent(
-                root, action=args.action, title=args.title, objective=args.objective,
-                goal_ref=args.goal_ref, intent_ref=args.intent_ref, authorized=False, capability=None, note=args.note,
-            )
+            res = _state.apply_intent(root, action=args.action, title=args.title, objective=args.objective, goal_ref=args.goal_ref, intent_ref=args.intent_ref, authorized=False, capability=None, note=args.note)
         else:
             res = _state.close_round(root, round_id=args.round_id)
     except (ValueError, PermissionError, OSError) as exc:
@@ -553,10 +434,7 @@ def _cmd_track(rest: list[str]) -> int:
 
 
 def _cmd_swarm(rest: list[str]) -> int:
-    """Multi-harness swarm CLI & MCP entrypoint (`rds.compute.swarm_iface`)."""
     mod = _load_domain("rds.compute.swarm_iface")
-    if rest and rest[0].lower() == "mcp":
-        return int(mod.mcp_main(rest[1:]) or 0)
     return int(mod.main(rest) or 0)
 
 
@@ -573,7 +451,7 @@ def _cmd_sim(rest: list[str]) -> int:
         "paper_gate": _load_domain("rds.doc.gate"),
         "narrative": _load_domain("rds.doc.audit_narrative"),
         "plain_check": types.SimpleNamespace(main=dcli.main_plain),
-        "polish_diff": _load_domain("rds.doc.audit_behavior"),
+        "polish_diff": _load_domain("rds.doc.audit_prose"),
         "causal_prefix": _load_domain("rds.doc.audit_prefix"),
         "human_doc": _load_domain("rds.doc.audit_prose"),
         "paper_cockpit": _load_domain("rds.doc.paper_basis"),
@@ -615,52 +493,31 @@ _ROUTES: dict[str, tuple] = {
     "verify": ("fn", _cmd_verify),
     "review": ("fn", _cmd_review),
     "ops": ("fn", _cmd_ops),
-    "paper-audit": ("domain", "rds.doc.cli", "main_paper_audit", (), None),
-    "issues": ("domain", "rds.doc.cli", "main_issues", (), None),
-    "pitch": ("fn", _cmd_pitch),
     "brief": ("domain", "rds.doc.review_readers", "main_brief", (), None),
-    "polish-start": ("fn", _cmd_polish_start),
-    "polish-check": ("fn", _cmd_polish_check),
-    "polish-done": ("fn", _cmd_polish_done),
     "gate": ("fn", _cmd_gate),
     "typeset": ("fn", _cmd_typeset),
     "fig": ("fn", _cmd_fig),
     "bib": ("fn", _cmd_bib),
-    "behavior": ("domain", "rds.doc.cli", "main_behavior", (), None),
-    "cadence": ("fn", _cmd_cadence),
     "bilingual": ("domain", "rds.doc.cli", "main_bilingual", (), None),
-    "revision-pdf": ("domain", "rds.doc.cli", "main_revision_pdf", (), None),
     "plain": ("domain", "rds.doc.cli", "main_plain", (), None),
     "program": ("fn", _cmd_program),
-    "formal": ("domain", "rds.solve.formal", "main", (), None),
-    "efficiency": ("domain", "rds.solve.formal", "main", (), None),
-    "probe": ("domain", "rds.solve.symbolic", "main_probe", (), None),
-    "timeline": ("domain", "rds.memory.frontier", "main_timeline", (), None),
-    "resources": ("domain", "rds.compute.fleet", "main", (), None),
     "taste": ("domain", "rds.memory.taste", "main", (), None),
     "kb": ("fn", _cmd_kb),
-    "recall": ("domain", "rds.memory.telemetry", "main", (), None),
     "session": ("kernel", _state, "main_session", (), None),
     "pin": ("kernel", _status, "main_pin", (), None),
-    "decide": ("domain", "rds.solve.supervisor", "main", (), None),
     "sim": ("fn", _cmd_sim),
     "handoff": ("fn", _cmd_handoff),
     "colab": ("domain", "extras.ops.colab.cli", "main", (), ["status"]),
     "quota": ("domain", "rds.compute.quota", "main", (), None),
-    "hub": ("domain", "extras.ops.hub.collector", "main", (), None),
-    "setup": ("kernel", _setup, "main", ("setup",), None),
-    "env": ("kernel", _setup, "main", ("setup", "--report-json"), None),
     "init": ("fn", _cmd_init),
     "doctor": ("kernel", _doctor, "main", (), None),
     "check": ("kernel", _routes_check, "main", (), ["--repo-only"]),
     "probe-harnesses": ("domain", "rds.compute.harness", "main", ("probe",), None),
-    "update": ("domain", "rds.kernel.update", "main", (), None),
     "sync": ("fn", _cmd_sync),
 }
 
 _KERNEL_MODULES = (
-    _fs, _ws, _profile, _state, _status, _commands, _command_sync, _sync,
-    _router, _routes_check, _setup, _doctor, _cli_ops,
+    _fs, _ws, _profile, _state, _status, _sync, _router, _routes_check, _setup, _doctor, _cli_ops,
 )
 
 
@@ -676,9 +533,7 @@ def _dispatch(cmd: str, rest: list[str]) -> int:
         return int(getattr(mod, attr)([*prefix, *eff_rest]) or 0)
     _, mod_name, attr, prefix, default_args = spec
     eff_rest = rest or (default_args if default_args is not None else [])
-    mod = _load_domain(mod_name)
-    fn = getattr(mod, attr)
-    return int(fn([*prefix, *eff_rest]) or 0)
+    return int(getattr(_load_domain(mod_name), attr)([*prefix, *eff_rest]) or 0)
 
 
 def main(argv: list[str] | None = None) -> int:

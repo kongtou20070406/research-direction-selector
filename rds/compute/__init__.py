@@ -9,7 +9,6 @@ sys.dont_write_bytecode = True
 __all__ = [
     "dispatch",
     "exec",
-    "fleet",
     "hardware",
     "harness",
     "harness_route",

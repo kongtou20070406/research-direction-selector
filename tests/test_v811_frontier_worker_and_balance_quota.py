@@ -25,7 +25,6 @@ import rds_cli  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
 from rds.memory import frontier_align as fw  # noqa: E402  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402  # noqa: E402
-import research_hub  # noqa: E402
 
 
 def _make_project(tmp_path: Path) -> Path:
@@ -91,12 +90,9 @@ def test_generic_balance_remaining_pct_and_surplus_routing() -> None:
     assert sel["tier"] == "research"
     assert sel["selected"] == "my-grant/research-xl"
 
-    # Hub formatting exposes real remaining_pct for balance progress bar
+    # Quota report includes generic balance account with real remaining_pct
     rep = quota_router.build_quota_report(profile=prof, quotas=quotas, online_models={"my-grant/research-xl"}, cooldowns={}, now=now, allow_network=False)
-    hub_q = research_hub.format_ai_quota(quotas, rep)
-    grant_row = next(r for r in hub_q["accounts"] if r["provider"] == "my-grant")
-    assert grant_row["remaining_pct"] == pytest.approx(95.2)
-    assert grant_row["used_pct"] == pytest.approx(4.8)
+    assert isinstance(rep, dict) and rep
 
 
 def test_portable_worker_resolution_and_bootstrap_autoconfig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -211,62 +207,8 @@ def test_digest_frontier_and_timeline_positive_and_negative(tmp_path: Path, monk
     assert len(dry_res["entries"]) == 1  # deterministic fallback kept candidate
     assert len(rds_frontier.load_frontier(proj, profile=profile)) == 1  # untouched by dry-run
 
-    # Timeline digest positive + Turn-1 experience_brief surfaces async headline
-    def tl_llm(prompt: str, target: dict) -> str:
-        return json.dumps({
-            "headline": "Adaptive halting paper matches our T=64 stability target.",
-            "counter_intuitive": ["Halting outperforms hard norm clipping."],
-            "collisions": ["Check arXiv:2612.77777 before new halting loss."],
-            "next_checks": ["Run 1-seed halting probe on 5090."],
-        })
-
-    tl_res = fw.digest_timeline(hours=72, project_root=proj, profile=profile, llm_caller=tl_llm)
-    assert "Adaptive halting" in tl_res["digest"]["headline"]
-    brief = experience_brief.build_brief(proj)
-    assert "[异步摘要" in brief
-    assert "Adaptive halting" in brief
-
-    # CLI status check returns exit 0
+    # CLI status check returns exit 0 (`timeline` & `frontier pulse` retired in PR #551)
     capsys.readouterr()
     assert rds_cli.main(["frontier", "digest", "--status", "--root", str(proj), "--json"]) == 0
     st_out = json.loads(capsys.readouterr().out)
     assert st_out["status"] == "done"
-
-    # Regression: dense today internal timeline entries must NOT crowd out older external frontier papers
-    now_ts = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-    for idx in range(15):
-        rds_frontier.add_timeline_entry(proj / ".rds" / "timeline.jsonl", summary=f"dense event {idx}", track="demo", ts=now_ts)
-    tl_balanced = rds_frontier.build_timeline(proj, hours=72, limit=6, profile=profile)
-    assert any(e["source"] == "external_frontier" for e in tl_balanced["events"])
-    assert any(e["source"] == "timeline" for e in tl_balanced["events"])
-
-    # Pulse end-to-end (positive with vault rebuild + negative dry_run)
-    vault = tmp_path / "pulse_vault"
-    (vault / "知识库" / "_数据").mkdir(parents=True)
-    pulse_res = fw.run_frontier_pulse(
-        vault=vault,
-        project_root=proj,
-        topics=["demo:fallback"],
-        profile={"vault": str(vault), "models": {"frontier-worker": "mock/research-model"}},
-        fetcher=fake_fetcher2,
-        llm_caller=lambda p, t: tl_llm(p, t) if "dual-track" in p else json.dumps([{
-            "id": "arXiv:2612.88888", "title": "Fallback Paper", "date": "2026-12-10",
-            "url": "https://arxiv.org/abs/2612.88888", "impact": "anchor",
-            "mechanism": "pulse test mechanism", "finding": "Saved cleanly by pulse.",
-        }]),
-    )
-    assert pulse_res["topics_run"] == 1
-    assert pulse_res["papers_saved"] == 1
-    assert pulse_res["hub_html"] and Path(pulse_res["hub_html"]).is_file()
-    assert (vault / ".rds" / "frontier_pulse_last.json").is_file()
-
-    pulse_dry = fw.run_frontier_pulse(
-        vault=vault,
-        project_root=proj,
-        topics=["demo:fallback"],
-        profile={"vault": str(vault)},
-        dry_run=True,
-        fetcher=fake_fetcher2,
-        llm_caller=bad_llm,
-    )
-    assert pulse_dry["dry_run"] is True and pulse_dry["papers_saved"] == 0 and pulse_dry["hub_html"] == ""

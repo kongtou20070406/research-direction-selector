@@ -11,7 +11,7 @@ RDS works standalone out of the box with zero mandatory background hooks. Use th
 | Python | 3.11+ | Core scripts and deterministic gates (pure stdlib; `pytest` for test suite) |
 | Agent / Model backend | `codex` CLI, `claude` CLI, `OPENAI_API_KEY`, or `magpie` | Auto-detected by `rds_profile.py` for worker dispatch and blind review panels |
 | `paper` Python extras (optional) | `pymupdf`, `matplotlib`, `pillow` | `paper_gate.py --layout-check --render-pages`, `layout_audit.py`, and `audit_figure_taste.py` |
-| `formal` Python extras (optional) | `z3-solver`, `sympy`, `hypothesis`, `numpy` | `formal_check.py`, `manuscript_formal.py`, and `data_shortcut_probe.py` |
+| `formal` Python extras (optional) | `z3-solver`, `sympy`, `hypothesis`, `numpy` | `rds/solve/formal.py`, `rds/doc/audit_claims.py`, and `rds/solve/symbolic.py` |
 | TeX Live / XeLaTeX (optional) | `xelatex`, `latexmk`, `pdftoppm` | Full LaTeX PDF compilation and page PNG rendering |
 | Companion tools (optional) | [Proofline](https://github.com/kongtou20070406/proofline) (`pip`), [Obelisk](https://github.com/tommy0103/obelisk) (`@obelisk-apps/cli` on Node >=22.13), [HoloCadence-1D](https://github.com/chengqing198-lang/paper-ai-detector) (`pip`) | Zero-GPU Roofline+Z3+Lean4 bounds, cross-session SQLite recall, and pure-CPU non-blocking paragraph cadence advisory |
 
@@ -20,26 +20,20 @@ RDS works standalone out of the box with zero mandatory background hooks. Use th
 ## 2. Agent-Guided & Terminal First-Time Setup
 
 > **For Coding Agents (Claude Code, Codex, Antigravity, Cursor, Gemini CLI):** Never block on interactive `stdin` prompts when installing RDS for a user. Follow this 3-step non-interactive flow:
-> 1. Run `python scripts/bootstrap.py setup --report-json` to inspect `detected_provider`, `missing_extras`, `missing_companions`, and `agent_dirs` without modifying the machine.
-> 2. Ask the user **once** which missing Python extras (`paper`, `formal`, `all`) and companion tools (`proofline`, `obelisk`, `all`) they want installed, plus any optional `--vault` or `--init-project` path.
-> 3. Execute `python scripts/bootstrap.py setup --yes [--extras ...] [--install-companions ...] [--provider ...] [--vault ...]` and verify with `python scripts/doctor.py --env --no-tasks`.
+> 1. Run `python scripts/doctor.py --env --no-tasks` to inspect Python, agent tools, and companion availability without modifying the machine.
+> 2. Ask the user **once** for any optional `--vault` or `--init-project` path.
+> 3. Execute `python scripts/bootstrap.py --apply` and `rds ops install-cli`, then verify with `python scripts/doctor.py --env --no-tasks`.
 
 ```bash
 git clone https://github.com/kongtou20070406/research-direction-selector.git <path/to/rds>
 cd <path/to/rds>
 
-# Interactive terminal wizard (asks preset, missing extras/companions, optional vault & worker model)
-python scripts/bootstrap.py setup
+# Link agent skills, install hooks, and expose the global `rds` CLI shim
+python scripts/bootstrap.py --apply
+rds ops install-cli
 
-# Non-interactive setup with Python extras + companion packages
-python scripts/bootstrap.py setup --yes --extras paper,formal --install-companions proofline,obelisk
-
-# Optional editable install to expose the `rds` CLI (`rds setup`, `rds env`, `rds init`, `rds doctor`, `rds ops update`)
+# Optional editable install
 pip install -e ".[all]"
-
-# Distributed updates across RDS + companion tools declared in `companions.json`
-rds ops update --check --online          # Read-only status: versions, commits behind, native rebuild needs, skill links
-rds ops update --apply                   # Fast-forward clean checkouts, rebuild native extensions (e.g. Proofline C++23), and re-sync skills
 ```
 
 ### Multi-Backend Worker & Reviewer Routing
@@ -51,7 +45,7 @@ rds ops update --apply                   # Fast-forward clean checkouts, rebuild
 4. Headless `claude` CLI (`claude -p`) when `claude` is installed and `codex` is absent.
 5. Zero-dependency `openai-http` (`/v1/chat/completions` via `OPENAI_API_KEY` and optional `OPENAI_BASE_URL` / `OPENAI_MODEL` in environment or `~/.env`) for read-only review and audit gates.
 
-`bootstrap.py setup` writes `~/.config/rds/profile.json` + `~/.config/rds/profile_path` without overwriting an existing profile (pass `--force-profile` to replace). Run `python scripts/doctor.py --env --no-tasks` anytime to verify your stack.
+`bootstrap.py --apply` links agent skills and installs git hooks cleanly. Run `python scripts/doctor.py --env --no-tasks` anytime to verify your stack.
 
 ---
 
@@ -75,8 +69,8 @@ Validate anytime with:
 
 ```bash
 python <path/to/rds>/scripts/experience_brief.py --cwd <path/to/project>
-python <path/to/rds>/scripts/doctor.py --hygiene --project <path/to/project>
-python <path/to/rds>/scripts/doctor.py --project <path/to/project> --retro --no-tasks
+python <path/to/rds>/scripts/doctor.py --env --no-tasks
+rds ops sim --strict
 python -B -m pytest -p no:cacheprovider -q tests
 ```
 
