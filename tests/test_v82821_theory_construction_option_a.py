@@ -34,7 +34,7 @@ def test_scientific_taste_theory_anchors_and_clinical_core_budget() -> None:
     assert Counter(q["author"] for q in theory_quotes) == Counter(expected_authors)
 
     # Raw Section 5 Markdown bullets must each hold exactly one verbatim italicized quote (no `"* / *"`)
-    sec5 = text.split("## 5. Theory Construction & Anti-Degeneration", 1)[1].strip()
+    sec5 = text.split("## 5. Theory Construction & Anti-Degeneration", 1)[1].split("\n## ", 1)[0].strip()
     sec5_bullets = [ln.strip() for ln in sec5.splitlines() if ln.strip().startswith("- **")]
     assert len(sec5_bullets) == len(expected_authors)
     for bullet in sec5_bullets:
