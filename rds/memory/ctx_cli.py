@@ -2,27 +2,18 @@
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
-import sqlite3
-import sys
+import argparse, hashlib, json, math, os, sqlite3, subprocess, sys, time
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
 
-from rds.kernel import profile as _profile
-from rds.kernel import workspace as _ws
-from rds.memory import ctx_adapters as _ca
-from rds.memory import ctx_analogy as _can
-from rds.memory import ctx_graph as _cg
-from rds.memory import ctx_ingest as _ci
-from rds.memory import ctx_labels as _clb
-from rds.memory import ctx_lenses as _cl
-from rds.memory import ctx_stats as _cs
+from rds.kernel import profile as _profile, workspace as _ws
+from rds.memory import (
+    ctx_adapters as _ca, ctx_analogy as _can, ctx_graph as _cg, ctx_ingest as _ci,
+    ctx_labels as _clb, ctx_lenses as _cl, ctx_line as _cline, ctx_stats as _cs,
+)
 
 _EXPORT_FORMATS = {
     "prov-json": _ca.export_prov_json,
@@ -33,7 +24,7 @@ _EXPORT_FORMATS = {
 _RECORD_KINDS = ("claim", "dead_end", "decision", "assumption", "pivot", "open_gap", "heuristic", "hard_core")
 _RECORD_STATUSES = ("verified", "refuted", "open", "unverified")
 _DEFAULT_RECORD_STATUS = {"dead_end": "refuted", "assumption": "unverified", "open_gap": "unverified"}
-_READONLY_CMDS = frozenset({"stats", "blast", "context", "audit", "challenge", "programme", "search", "verify", "export", "analogy"})
+_READONLY_CMDS = frozenset({"stats", "blast", "context", "pack", "audit", "challenge", "programme", "search", "verify", "export", "analogy"})
 
 
 def _safe_resolve(raw: Path | str) -> Path | None:
@@ -140,38 +131,28 @@ class _JsonArgumentParser(argparse.ArgumentParser):
 
 
 def _resolve_existing_node_id(graph: _cg.ContextGraph, ref: str, snapshot: str | None = None) -> str | None:
-    """Resolve an exact node SHA-256 ID or logical_id to an existing node ID, or None if blank/missing."""
-    cleaned = str(ref or "").strip()
+    """Resolve an exact node SHA-256 ID, logical_id, or unique >=8-char hex prefix (optional leading `@`)."""
+    cleaned = str(ref or "").strip().lstrip("@")
     if not cleaned:
         return None
     if graph.get_node(cleaned, snapshot=snapshot) is not None:
         return cleaned
-    by_lid = graph.get_nodes_by_logical_id(cleaned, snapshot=snapshot)
-    if by_lid:
+    if by_lid := graph.get_nodes_by_logical_id(cleaned, snapshot=snapshot):
         return by_lid[-1].id
+    if len(cleaned) >= 8 and all(c in "0123456789abcdefABCDEF" for c in cleaned):
+        n_cut = graph.snapshot_cut(snapshot)[0]
+        cut_sql, tail = (" AND seq <= ?", (n_cut,)) if n_cut is not None else ("", ())
+        with graph._conn_ctx() as conn:  # noqa: SLF001
+            rows = conn.execute(f"SELECT id FROM nodes WHERE id LIKE ?{cut_sql} LIMIT 2", (cleaned.lower() + "%", *tail)).fetchall()
+        if len(rows) == 1:
+            return str(rows[0][0])
     return None
 
 
 def _resolve_node_ref(graph: _cg.ContextGraph, ref: str, snapshot: str | None = None) -> str:
-    """Resolve either an exact node SHA-256 ID or a unique logical_id to a node ID."""
+    """Resolve either an exact node SHA-256 ID, unique hex prefix, or logical_id to a node ID."""
     found = _resolve_existing_node_id(graph, ref, snapshot=snapshot)
     return found if found is not None else ref
-
-
-def _discover_assessments(graph: _cg.ContextGraph, snapshot: str | None = None) -> list[str]:
-    seen: list[str] = []
-    seen_set: set[str] = set()
-    for nd in graph.list_nodes(snapshot=snapshot):
-        p = nd.payload if isinstance(nd.payload, dict) else {}
-        if "assessment" in nd.tags or str(p.get("kind") or "").lower() == "assessment":
-            if nd.id not in seen_set:
-                seen_set.add(nd.id)
-                seen.append(nd.id)
-    for edge in graph.find_edges(kind="used", role="target", snapshot=snapshot):
-        if edge.src not in seen_set:
-            seen_set.add(edge.src)
-            seen.append(edge.src)
-    return seen
 
 
 def _extract_leading_graph(argv: list[str]) -> tuple[str | None, list[str]]:
@@ -332,6 +313,32 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_ctx.add_argument("--goal", default="", help="Optional goal logical_id or node ID")
     sp_ctx.add_argument("--max-tokens", type=int, default=1000, help="Hard token budget (fail-closed on overflow)")
 
+    sp_pack = sub.add_parser("pack", help="Compile 0-LLM task-scoped `rds.ctx_line.v1` working-context pack.")
+    _add_common_flags(sp_pack)
+    sp_pack.add_argument("--task", default="", help="Optional task query for 2-hop indexed subgraph selection")
+    sp_pack.add_argument("--budget", type=int, default=450, help="Hard token budget (default: 450)")
+    sp_pack.add_argument("--client", default="plain", choices=("plain", "agy", "claude", "codex", "pi"), help="Target harness wrapper")
+
+    sp_app = sub.add_parser("apply", help="Atomically apply `rds.ctx_line.v1` text from stdin (-), file, or inline string.")
+    _add_common_flags(sp_app, with_snapshot=False)
+    sp_app.add_argument("source", nargs="?", default="-", help="Inline ctx_line text, file path, or '-' for stdin")
+    sp_app.add_argument("--project", default="", help="Project name (default: active workspace name)")
+    sp_app.add_argument("--mirror-global", action="store_true", help="Also mirror into global TraceKB graph")
+
+    sp_grun = sub.add_parser("run", help="Run a command or ingest a JSON receipt, wire explicit verdict & update TMS.")
+    _add_common_flags(sp_grun, with_snapshot=False)
+    sp_grun.add_argument("--claim", default="", help="Optional target claim node ID, @prefix, or logical_id")
+    sp_grun.add_argument("--depends", action="append", default=[], help="Repeatable dependency node ID, @prefix, or logical_id")
+    sp_grun.add_argument("--spec", default="", help="Optional protocol spec node ID, @prefix, or logical_id")
+    sp_grun.add_argument("--project", default="", help="Project name (default: active workspace name)")
+    sp_grun.add_argument("--cmd", dest="run_cmd", default="", help="Shell command string to execute")
+    sp_grun.add_argument("--argv", nargs=argparse.REMAINDER, default=None, help="Direct argv tokens (no shell interpolation)")
+    sp_grun.add_argument("--receipt", type=Path, default=None, help="Ingest a structured JSON receipt instead of running a command")
+    sp_grun.add_argument("--verdict", default="", choices=("", "pass", "support", "fail", "reject", "refute", "inconclusive"), help="Explicit scientific verdict (used only when rc==0)")
+    sp_grun.add_argument("--timeout", type=int, default=300, help="Wall-clock timeout in seconds")
+    sp_grun.add_argument("--split-hash", default="", help="Optional split_hash protocol tag")
+    sp_grun.add_argument("--budget", default="", help="Optional budget protocol tag")
+
     sp_exp = sub.add_parser("export", help="Run a fail-closed export adapter with semantic-loss manifest.")
     _add_common_flags(sp_exp)
     sp_exp.add_argument("--format", "-f", required=True, choices=sorted(_EXPORT_FORMATS))
@@ -453,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
             }, err=True)
             return 2
         write_cmds = (
-            "init", "record", "add-node", "add-edge", "import-tracekb", "capture-link",
+            "init", "record", "apply", "run", "add-node", "add-edge", "import-tracekb", "capture-link",
             "ingest-run", "scan-project", "ingest-obelisk", "ingest-math-catalog",
         )
         graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in write_cmds), read_only=is_readonly)
@@ -746,6 +753,156 @@ def main(argv: list[str] | None = None) -> int:
             res = _cl.build_active_context(graph, snapshot=snap, goal_id=gid, max_tokens=args.max_tokens)
             _emit({"ok": True, **res}, text_cmd=text_cmd)
             return 0
+        if args.cmd == "pack":
+            if int(args.budget) < 1:
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--budget must be >= 1"}, err=True)
+                return 2
+            res = _cl.compile_working_context_pack(graph, task=args.task, budget=int(args.budget), snapshot=snap)
+            if args.json:
+                _emit({"ok": True, "graph_root": str(gdir), "client": args.client, **res})
+            elif args.client == "agy":
+                print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": res["rendered"]}}]} if res["rendered"] else {}, ensure_ascii=False))
+            elif args.client == "claude":
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": res["rendered"]}} if res["rendered"] else {}, ensure_ascii=False))
+            else:
+                sys.stdout.write(res["rendered"])
+            return 0
+        if args.cmd == "apply":
+            src_arg = str(args.source if args.source is not None else "-")
+            if src_arg == "-":
+                raw_txt = sys.stdin.read()
+            else:
+                try:
+                    sp = Path(src_arg).expanduser() if ("\n" not in src_arg and '"' not in src_arg) else None
+                    raw_txt = sp.read_text(encoding="utf-8-sig") if (sp is not None and sp.is_file()) else src_arg
+                except OSError:
+                    raw_txt = src_arg
+            proj_name = str(args.project or "").strip() or (Path(_ws.discover_workspace()["project_root"]).name or "global")
+            want_mirror = bool(args.mirror_global) or (os.environ.get("RDS_GRAPH_MIRROR_GLOBAL", "").strip().lower() in ("1", "true", "yes"))
+            _emit({"graph_root": str(gdir), **_cline.apply_ctx_lines(graph, raw_txt, project=proj_name, mirror_global=want_mirror)})
+            return 0
+        if args.cmd == "run":
+            has_cmd, has_argv, has_rcpt = bool(str(args.run_cmd or "").strip()), bool(args.argv), (args.receipt is not None)
+            if sum((has_cmd, has_argv, has_rcpt)) != 1:
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "run requires exactly one of --cmd, --argv, or --receipt"}, err=True)
+                return 2
+            rcpt_obj: dict[str, Any] = {}
+            if has_rcpt:
+                if not isinstance(raw_rcpt := json.loads(args.receipt.expanduser().read_text(encoding="utf-8-sig")), dict):
+                    _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "--receipt must decode to a JSON object"}, err=True)
+                    return 2
+                rcpt_obj = raw_rcpt
+            claim_ref, spec_ref = str(args.claim or rcpt_obj.get("claim_id") or "").strip(), str(args.spec or rcpt_obj.get("spec_id") or "").strip()
+            if not (claim_ref or args.depends or spec_ref):
+                _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "run requires at least one of --claim, --depends, or --spec"}, err=True)
+                return 2
+            cid, dep_ids, spec_id, missing_r = "", [], "", []
+            if claim_ref:
+                if (cid_r := _resolve_existing_node_id(graph, claim_ref)) is None:
+                    missing_r.append(claim_ref)
+                elif _clb.FastLabeler(graph).describe(cid_r).get("untrusted"):
+                    _emit({"ok": False, "error": "UNTRUSTED_CLAIM_FORBIDDEN", "claim_id": cid_r}, err=True)
+                    return 2
+                else:
+                    cid = cid_r
+            for dref in args.depends:
+                (dep_ids.append(did) if (did := _resolve_existing_node_id(graph, dref)) is not None else missing_r.append(dref))
+            if spec_ref:
+                if (sid := _resolve_existing_node_id(graph, spec_ref)) is None:
+                    missing_r.append(spec_ref)
+                else:
+                    spec_id = sid
+            if missing_r:
+                _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": missing_r}, err=True)
+                return 2
+            proj_name = str(args.project or rcpt_obj.get("project") or "").strip() or (Path(_ws.discover_workspace()["project_root"]).name or "global")
+            git_head = str(rcpt_obj.get("git_head") or rcpt_obj.get("commit_sha") or "").strip()[:40]
+            if not git_head:
+                try:
+                    gp = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+                    git_head = gp.stdout.strip()[:40] if gp.returncode == 0 else ""
+                except OSError:
+                    pass
+            def _np(v: Any, *, num: bool = False) -> str:
+                if v is None: return ""
+                if num and not isinstance(v, bool):
+                    try:
+                        if math.isfinite(fv := float(str(v).strip())): return str(int(fv)) if fv.is_integer() else str(fv)
+                    except ValueError: pass
+                return str(v).strip()
+            def _clean_m(src: dict[str, Any]) -> dict[str, Any]:
+                return {str(k): v for k, v in src.items() if str(k) not in ("untrusted_data", "external_status") and not (isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)))}
+            metrics, out_txt, err_txt = {}, "", ""
+            if has_rcpt:
+                rc, elapsed_ms = int(rcpt_obj.get("returncode", 0)), float(rcpt_obj.get("elapsed_ms", 0.0))
+                cmd_disp = str(rcpt_obj.get("cmd") or f"receipt:{args.receipt.name}")
+                nest = rcpt_obj["metrics"] if isinstance(rcpt_obj.get("metrics"), dict) else None
+                metrics = _clean_m(nest if nest is not None else rcpt_obj)
+                for pk in ("split_hash", "budget"):
+                    is_n = (pk == "budget")
+                    tv, nv = _np(rcpt_obj.get(pk), num=is_n), (_np(nest.get(pk), num=is_n) if nest is not None else "")
+                    if tv and nv and tv != nv:
+                        _emit({"ok": False, "error": "PROTOCOL_FIELD_CONFLICT", "detail": f"top-level {pk} conflicts with metrics.{pk}"}, err=True)
+                        return 2
+                    if tv and not nv:
+                        metrics[pk] = rcpt_obj[pk]
+                for pk in ("verdict", "outcome", "passed"):
+                    if pk in rcpt_obj and pk not in metrics:
+                        metrics[pk] = rcpt_obj[pk]
+            else:
+                cmd_disp, t0 = (" ".join(args.argv) if has_argv else str(args.run_cmd).strip()), time.perf_counter()
+                try:
+                    proc = subprocess.run(args.argv if has_argv else str(args.run_cmd), shell=not has_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=max(1, int(args.timeout)))
+                    rc, out_txt, err_txt = int(proc.returncode), proc.stdout or "", proc.stderr or ""
+                except subprocess.TimeoutExpired:
+                    rc, out_txt, err_txt = 124, "", f"TIMEOUT_EXPIRED:{args.timeout}s"
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if non_empty := [ln.strip() for ln in out_txt.splitlines() if ln.strip()]:
+                    try:
+                        if isinstance(last_obj := json.loads(non_empty[-1]), dict):
+                            metrics = _clean_m(last_obj)
+                    except ValueError:
+                        pass
+            obs_sh, obs_bg = _np(metrics.get("split_hash")), _np(metrics.get("budget"), num=True)
+            cli_sh, cli_bg = _np(args.split_hash), _np(args.budget, num=True)
+            if (cli_sh and obs_sh and cli_sh != obs_sh) or (cli_bg and obs_bg and cli_bg != obs_bg):
+                _emit({"ok": False, "error": "PROTOCOL_FIELD_CONFLICT", "detail": "CLI --split-hash/--budget conflicts with observed metrics"}, err=True)
+                return 2
+            sh_val, bg_val, rel_role = (cli_sh or obs_sh), (cli_bg or obs_bg), ""
+            if rc == 0:
+                v_raw = str(args.verdict or metrics.get("verdict") or metrics.get("outcome") or "").strip().lower()
+                if v_raw in ("pass", "passed", "support", "supported", "confirm", "confirmed") or (not v_raw and metrics.get("passed") is True):
+                    rel_role = "supports"
+                elif v_raw in ("fail", "failed", "reject", "rejected", "refute", "refuted") or (not v_raw and metrics.get("passed") is False):
+                    rel_role = "refutes"
+            r_pay: dict[str, Any] = {
+                "kind": "run", "status": ("pass" if (rc == 0 and rel_role) else "open"), "project": proj_name,
+                "text": f"run({rel_role or ('ERR rc=' + str(rc) if rc else 'unvoted')}) {cmd_disp[:80]}",
+                "cmd": cmd_disp[:240], "returncode": rc, "elapsed_ms": elapsed_ms, "git_head": git_head,
+                **({"metrics": metrics} if metrics else {}), **({"split_hash": sh_val} if sh_val else {}), **({"budget": bg_val} if bg_val else {}),
+            }
+            with graph.batch():
+                rnd = graph.add_node(logical_id=f"run:{proj_name}:{hashlib.sha256(f'{cid}:{cmd_disp}:{time.time_ns()}'.encode()).hexdigest()[:12]}", payload=r_pay, tags=("run", f"project:{proj_name}"))
+                if cid:
+                    graph.add_edge(rnd.id, cid, "derived_from" if rel_role else "used", role=rel_role or "target")
+                for did in dict.fromkeys(dep_ids):
+                    graph.add_edge(rnd.id, did, "used", role="depends_on")
+                if spec_id:
+                    graph.add_edge(rnd.id, spec_id, "used", role="spec")
+            eff_map = graph.effective_state_map([rnd.id, *([cid] if cid else []), *dep_ids])
+            run_eff, claim_eff = (eff_map.get(rnd.id) or ("VALID", ""))[0], ((eff_map.get(cid) or ("", ""))[0] if cid else "")
+            if args.json:
+                _emit({
+                    "ok": rc == 0, "graph_root": str(gdir), "run_id": rnd.id, "claim_id": cid, "relation": rel_role or "unvoted",
+                    "returncode": rc, "elapsed_ms": elapsed_ms, "git_head": git_head, "metrics": metrics,
+                    "run_effective_state": run_eff, "claim_effective_state": claim_eff, "claim_taint_root": (eff_map.get(cid) or ("", ""))[1] if cid else "",
+                    "stdout_tail": out_txt.strip()[-400:], "stderr_tail": err_txt.strip()[-240:],
+                })
+            else:
+                if out_txt: sys.stdout.write(out_txt if out_txt.endswith("\n") else out_txt + "\n")
+                if err_txt: sys.stderr.write(err_txt if err_txt.endswith("\n") else err_txt + "\n")
+                print(f"[graph run @{rnd.id[:8]} -> {rel_role or 'unvoted'} @{cid[:8] if cid else 'none'} | run={run_eff} claim={claim_eff or 'n/a'}]")
+            return 0 if rc == 0 else (rc if 1 <= rc <= 125 else 1)
         if args.cmd == "export":
             res = _EXPORT_FORMATS[args.format](graph, snapshot=snap)
             overall = str((res.get("manifest") or {}).get("overall") or "")

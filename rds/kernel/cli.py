@@ -84,27 +84,33 @@ def _default_build_graph_wake(project_root: Path, *, max_tokens: int = 450, max_
             np = gdir / "nodes.jsonl"
             if not np.is_file():
                 continue
-            raw_lines = [ln for ln in np.read_text(encoding="utf-8").split("\n") if ln.strip()]
-            parsed = [json.loads(ln) for ln in raw_lines]
-            if not parsed or not all(isinstance(o, dict) and isinstance(o.get("id"), str) and o["id"].strip() and isinstance(o.get("logical_id"), str) and o["logical_id"].strip() for o in parsed):
+            first_obj: Any = None
+            with np.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                for raw_ln in fh:
+                    if raw_ln.strip():
+                        first_obj = json.loads(raw_ln)
+                        break
+            if not (isinstance(first_obj, dict) and isinstance(first_obj.get("id"), str) and first_obj["id"].strip() and isinstance(first_obj.get("logical_id"), str) and first_obj["logical_id"].strip()):
                 continue
-            g = cg.ContextGraph(gdir, auto_init=False)
-            st = g.stats()
-            if int(st.get("node_count") or 0) <= 0 or g.get_node(parsed[0]["id"]) is None:
-                continue
-            budget = min(450, max(1, int(max_tokens)))
-            hdr, ftr = f"[RDS Graph Wake · {root.name}]", "Graph CLI: rds memory graph <context|challenge|analogy|audit|search>"
-            pack = cl.build_active_context(g, max_tokens=max(1, budget - _toks(hdr) - _toks(ftr) - 24))
-            stat_ln = f"Graph: nodes={st.get('node_count', 0)} edges={st.get('edge_count', 0)} coverage={pack.get('coverage', 'unknown')} decision_allowed={pack.get('decision_allowed', False)}"
-            body = [hdr, stat_ln] if (_toks(f"{hdr}\n{stat_ln}\n{ftr}") <= budget and len(hdr) + len(stat_ln) + len(ftr) + 2 <= max_chars) else [hdr]
-            chals = list(pack.get("challenges") or [])[:2]
-            extras = (["Challenges: " + " | ".join(f"{c.get('kind', '')}: {str(c.get('prompt', ''))[:80]}" for c in chals)] if chals else []) + [ln for ln in str(pack.get("rendered") or "").splitlines() if ln.strip()]
-            for cand in extras:
-                trial = "\n".join([*body, cand, ftr])
-                if _toks(trial) <= budget and len(trial) <= max_chars:
-                    body.append(cand)
-            res = "\n".join([*body, ftr])
-            return res if (_toks(res) <= budget and len(res) <= max_chars) else (ftr[:max_chars] if _toks(ftr) <= budget else "")
+            g = cg.ContextGraph(gdir, auto_init=False, read_only=True)
+            try:
+                st = g.stats()
+                if int(st.get("node_count") or 0) <= 0 or g.get_node(first_obj["id"]) is None:
+                    continue
+                budget = min(450, max(1, int(max_tokens)))
+                hdr, ftr = f"[RDS Graph Wake · {root.name}]", "Graph CLI: rds memory graph <pack|apply|run|challenge|analogy|audit|search>"
+                pack_budget = max(1, budget - _toks(hdr) - _toks(ftr) - 24)
+                pack = cl.compile_working_context_pack(g, task="", budget=pack_budget)
+                stat_ln = f"Graph: nodes={st.get('node_count', 0)} edges={st.get('edge_count', 0)} pack_nodes={pack.get('node_count', 0)}"
+                body = [hdr, stat_ln] if (_toks(f"{hdr}\n{stat_ln}\n{ftr}") <= budget and len(hdr) + len(stat_ln) + len(ftr) + 2 <= max_chars) else [hdr]
+                for cand in [ln for ln in str(pack.get("rendered") or "").splitlines() if ln.strip()]:
+                    trial = "\n".join([*body, cand, ftr])
+                    if _toks(trial) <= budget and len(trial) <= max_chars:
+                        body.append(cand)
+                res = "\n".join([*body, ftr])
+                return res if (_toks(res) <= budget and len(res) <= max_chars) else (ftr[:max_chars] if _toks(ftr) <= budget else "")
+            finally:
+                g.close()
         except Exception:
             continue
     return ""
@@ -122,6 +128,40 @@ def _default_ingest_code_diff(**code_diff: Any) -> Any:
     )
 
 
+def _default_capture_ctx_fences(repo_root: Path, reply_text: str, *, apply: bool = False) -> dict[str, Any]:
+    cln = _load_domain("rds.memory.ctx_line")
+    blocks = cln.extract_ctx_fences(reply_text)
+    if not blocks or not apply:
+        return {"proposals": blocks, "captured": [], "errors": []}
+    for sub in ("context_graph", "graph"):
+        gdir = Path(repo_root).expanduser() / ".rds" / sub
+        if (gdir / "nodes.jsonl").is_file():
+            try:
+                parsed_blocks = [(b, cln.parse_ctx_lines(b)) for b in blocks]
+                safe_blocks = [b for b, items in parsed_blocks if items and all(not it["supports"] and not it["refutes"] and it["status"] not in ("pass", "refuted") for it in items)]
+                if not safe_blocks:
+                    return {"proposals": blocks, "captured": [], "errors": []}
+                g = _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False)
+                return {"proposals": blocks, "captured": [cln.apply_ctx_lines(g, "\n".join(safe_blocks), project=Path(repo_root).name)], "errors": []}
+            except Exception as exc:
+                return {"proposals": blocks, "captured": [], "errors": [f"{type(exc).__name__}:{exc}"]}
+    return {"proposals": blocks, "captured": [], "errors": []}
+
+
+def _default_build_worker_ctx_hint(repo_root: Path, task_query: str = "") -> str:
+    for sub in ("context_graph", "graph"):
+        gdir = Path(repo_root).expanduser() / ".rds" / sub
+        if (gdir / "nodes.jsonl").is_file():
+            g = _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False, read_only=True)
+            try:
+                pk = _load_domain("rds.memory.ctx_lenses").compile_working_context_pack(g, task=task_query[:120], budget=180)
+                if body := str(pk.get("rendered") or "").strip():
+                    return f"Context graph (`rds.ctx_line.v1`; optionally emit a ```ctx block referencing @<id8> handles):\n{body}"
+            finally:
+                g.close()
+    return ""
+
+
 def ensure_hooks_registered() -> None:
     """Idempotently register all cross-layer composition-root hooks on `DEFAULT_REGISTRAR`."""
     reg = _state.DEFAULT_REGISTRAR
@@ -134,6 +174,8 @@ def ensure_hooks_registered() -> None:
         ("call_reviewer_json", lambda *a, **kw: _load_domain("rds.doc.review_core").call_reviewer_json(*a, **kw)),
         ("scan_upstream_drift", lambda *a, **kw: _load_domain("rds.solve.audit").scan_upstream_drift(*a, **kw)),
         ("ingest_code_diff", _default_ingest_code_diff),
+        ("capture_ctx_fences", _default_capture_ctx_fences),
+        ("build_worker_ctx_hint", _default_build_worker_ctx_hint),
         ("build_graph_wake", _default_build_graph_wake),
     )
     for name, fn in hooks:
