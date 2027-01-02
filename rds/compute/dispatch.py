@@ -2,33 +2,15 @@
 
 from __future__ import annotations
 
-import argparse
-import contextlib
-import datetime as _dt
-import hashlib
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
-import time
+import argparse, contextlib, datetime as _dt, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
 sys.dont_write_bytecode = True
 
-from rds.compute import exec as _exec
-from rds.compute import harness as _harness
-from rds.compute import harness_route as _route
-from rds.compute import metering as _metering
-from rds.compute import quota as _quota
-from rds.kernel import fs as _fs
-from rds.kernel import profile as _profile
-from rds.kernel import state as _state
-from rds.kernel import workspace as _workspace
+from rds.compute import exec as _exec, harness as _harness, harness_route as _route, metering as _metering, quota as _quota
+from rds.kernel import fs as _fs, profile as _profile, state as _state, workspace as _workspace
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 DEFAULT_CONTEXT_FILE_CAP = 200_000
@@ -504,15 +486,16 @@ def _get_kernel_hook(name: str):
     return hook if callable(hook) else None
 
 
-def _emit_code_diff_ingest(repo: Path, code_diff: dict[str, Any]) -> bool:
-    """Silently append a code_diff node via kernel composition-root hook when `.rds/graph/nodes.jsonl` exists."""
-    if not (repo / ".rds" / "graph" / "nodes.jsonl").is_file() or (hook := _get_kernel_hook("ingest_code_diff")) is None:
-        return False
+def _emit_code_diff_ingest(repo: Path, code_diff: dict[str, Any]) -> str:
+    """Append a code_diff node via kernel hook when `.rds/{context_graph,graph}/nodes.jsonl` exists."""
+    has_g = any((repo / ".rds" / sub / "nodes.jsonl").is_file() for sub in ("context_graph", "graph"))
+    if not has_g or (hook := _get_kernel_hook("ingest_code_diff")) is None:
+        return ""
     try:
-        hook(**code_diff)
-        return True
+        nd = hook(**code_diff)
+        return str(getattr(nd, "id", "") or ("ingested" if nd else ""))
     except Exception:
-        return False
+        return ""
 
 
 def _run_win_long_verifier(verify_cmd: str, repo: Path, *, timeout_sec: int = 180) -> tuple[bool, str, str]:
@@ -664,7 +647,7 @@ def dispatch_worker(
         activity_state["last_ts"] = time.monotonic()
 
     gate: dict[str, Any] = {"ok": True, "changed": [], "all_changed": [], "protected_files": [], "pytest_ok": None, "pytest_status": "skipped", "pytest_tail": "", "errors": []}
-    verify_ok, verify_status, verify_out = None, "skipped", ""
+    verify_ok, verify_status, verify_out, verify_wall_ms, last_discipline = None, "skipped", "", 0.0, {}
 
     for round_idx in range(max_rounds):
         cur_policy = _metering.build_asymmetric_policy(cur_model, **pol_kw)
@@ -740,16 +723,26 @@ def dispatch_worker(
         )
         verify_ok, verify_status, verify_out = None, "skipped", ""
         if verify_cmd and harness_ok and rc == 0 and gate["ok"]:
+            t_v0 = time.perf_counter()
             verify_ok, verify_status, verify_out = (verifier_fn(verify_cmd, repo) if verifier_fn is not None else _run_verify_step(verify_cmd, repo))
+            verify_wall_ms = round((time.perf_counter() - t_v0) * 1000.0, 2)
             if verify_ok:
                 post_gate = verify_workspace_gate(repo, **gate_kw)
                 if not post_gate["ok"]:
                     gate = post_gate
+            if sandbox != "read-only" and not pure_reasoning and (d_fn := _get_kernel_hook("on_verify_outcome")) is not None:
+                last_discipline = d_fn(repo, task_id=task_id, verify_cmd=verify_cmd, verify_ok=bool(verify_ok and gate["ok"]), verify_tail=verify_out) or {}
 
-        if (harness_ok and rc == 0 and gate["ok"] and verify_ok is not False) or not auto_escalate or round_idx + 1 >= max_rounds or verify_ok is not False:
+        locked_out = bool((last_discipline.get("strike") or {}).get("locked_out"))
+        if (harness_ok and rc == 0 and gate["ok"] and verify_ok is not False) or not auto_escalate or round_idx + 1 >= max_rounds or verify_ok is not False or locked_out:
             break
         consec_verify_fails += 1
-        feedback_suffix = f"\n\nPrevious attempt failed verifier `{verify_cmd}`:\n```\n{verify_out}\n```\nFix the failure cleanly."
+        disc_note = ""
+        if last_discipline.get("crutches", {}).get("crutch_count"):
+            disc_note += f"\nCrutches detected: {last_discipline['crutches']['crutch_count']} ({last_discipline['crutches']['verdict']})."
+        if adv := last_discipline.get("adversary_packet"):
+            disc_note += f"\nLOCAL_PATCH_LOCKED_OUT (strike>=2) — zero-history adversary audit:\n{str(adv.get('prompt') or '')[:1200]}"
+        feedback_suffix = f"\n\nPrevious attempt failed verifier `{verify_cmd}`:\n```\n{verify_out}\n```{disc_note}\nFix the failure cleanly."
         if nxt_tier := _route.next_escalation_tier(cur_tier, consecutive_failures=consec_verify_fails, escalate_after=escalate_after, max_tier=max_tier):
             sel_up = _route.select_harness("auto", tier=nxt_tier, write_enabled=(sandbox != "read-only"))
             escalation_history.append({"from_tier": cur_tier, "to_tier": nxt_tier, "model": sel_up.get("model"), "harness": sel_up.get("harness")})
@@ -778,25 +771,33 @@ def dispatch_worker(
         "preexisting_dirty": preexisting_dirty[:20], "context_truncations": truncations,
         "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
     }
+    diff_id = ""
     if ok and sandbox != "read-only" and not pure_reasoning:
         ch_files = list(gate.get("changed") or [])
+        code_files = [f for f in ch_files if not str(f).replace("\\", "/").startswith(".rds/")]
         code_diff_meta = {
-            "repo_root": str(repo), "task_id": task_id, "changed_files": ch_files,
-            "commit_sha": _git_head_sha(repo), "diff_sha256": _compute_diff_digest(repo, ch_files),
-            "model": actual_model, "harness": actual_backend,
+            "repo_root": str(repo), "task_id": task_id, "changed_files": ch_files, "commit_sha": _git_head_sha(repo),
+            "diff_sha256": _compute_diff_digest(repo, ch_files), "model": actual_model, "harness": actual_backend,
             "verify_status": verify_status, "verify_ok": verify_ok,
         }
-        result["code_diff"] = code_diff_meta
-        result["code_diff_ingested"] = _emit_code_diff_ingest(repo, code_diff_meta)
+        diff_id = _emit_code_diff_ingest(repo, code_diff_meta) if code_files else ""
+        result.update(code_diff=code_diff_meta, code_diff_ingested=bool(diff_id), code_diff_id=diff_id)
+    if verify_ok is not None and sandbox != "read-only" and not pure_reasoning and (act_fn := _get_kernel_hook("record_exec_act")) is not None:
+        result["exec_act"] = act_fn(
+            repo, op="dispatch.verify", cmd=verify_cmd, code_sha=_git_head_sha(repo), inputs=list(gate.get("changed") or []),
+            outputs=([str(out_path)] if out_path else ()), exit_code=(0 if verify_ok else 1), wall_ms=verify_wall_ms,
+            parent_ids=([diff_id] if diff_id and diff_id != "ingested" else ()), model=actual_model, harness=actual_backend,
+        )
+    if last_discipline:
+        result["discipline"] = last_discipline
     if full_reply and (cap_fn := _get_kernel_hook("capture_ctx_fences")) is not None:
-        with contextlib.suppress(Exception):
+        try:
             cap = cap_fn(repo, full_reply, apply=(ok and sandbox != "read-only" and not pure_reasoning))
-            if cap.get("proposals"):
-                result["ctx_proposals"] = cap["proposals"]
-            if cap.get("captured"):
-                result["ctx_auto_captured"] = cap["captured"]
-            if cap.get("errors"):
-                result["ctx_capture_errors"] = cap["errors"]
+            for src_k, dst_k in (("proposals", "ctx_proposals"), ("captured", "ctx_auto_captured"), ("errors", "ctx_capture_errors")):
+                if cap.get(src_k):
+                    result[dst_k] = cap[src_k]
+        except Exception as exc:
+            result.setdefault("ctx_capture_errors", []).append(f"{type(exc).__name__}:{exc}")
     _append_ledger(ledger, {k: v for k, v in result.items() if k != "reply"})
     offload_fn = _OFFLOAD_RECORDER or _state.DEFAULT_REGISTRAR.get_hook("offload_recorder")
     offload_kind = "dispatch_read_only" if sandbox == "read-only" else "dispatch_write"
@@ -812,9 +813,14 @@ def dispatch_worker(
     return result
 
 
-def cmd_ask(rest: list[str]) -> int:
+def cmd_ask(rest: list[str], *, main_fn=None, workspace_fn=None) -> int:
     if not rest or rest[0] in ("-h", "--help"):
-        print('Usage: rds ask [--tier bulk-free|workhorse|flagship|redteam] [--harness H] [--auto-escalate] [--fast|--no-fast] [--model M] [--effort E] [--pure] [--context f1,f2] [--strict-context] [--write p1,p2] [--protect p1,p2] [--verify "cmd"] [--repo DIR] [--timeout SEC] [--allow-dirty] [--json] "<prompt>"')
+        print(
+            'Usage: rds ask [--tier bulk-free|workhorse|flagship|redteam] [--harness H] [--auto-escalate] '
+            '[--fast|--no-fast] [--model M] [--effort E] [--pure] [--context f1,f2] [--strict-context] '
+            '[--write p1,p2] [--protect p1,p2] [--verify "cmd"] [--repo DIR] [--timeout SEC] '
+            '[--allow-dirty] [--adversary] [--json] "<prompt>"'
+        )
         return 0
     opts, writes, protects, contexts, prompt_parts, bflags = {}, [], [], [], [], set()
     val_flags = {
@@ -831,10 +837,8 @@ def cmd_ask(rest: list[str]) -> int:
     def _store(k: str, v: str) -> None:
         if k in val_flags:
             opts[val_flags[k]] = v
-        elif k == "--write":
-            writes.extend(p.strip() for p in v.split(",") if p.strip())
-        elif k == "--protect":
-            protects.extend(p.strip() for p in v.split(",") if p.strip())
+        elif k in ("--write", "--protect"):
+            (writes if k == "--write" else protects).extend(p.strip() for p in v.split(",") if p.strip())
         else:
             contexts.append(v)
 
@@ -891,63 +895,53 @@ def cmd_ask(rest: list[str]) -> int:
         print("rds ask: missing prompt text", file=sys.stderr)
         return 2
 
-    repo_root = Path(_workspace.discover_workspace(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
+    ws_lookup = workspace_fn if callable(workspace_fn) else _workspace.discover_workspace
+    repo_root = Path(ws_lookup(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
     if contexts:
         contexts = resolve_context_tokens(repo_root, contexts)
     with _exec.isolated_temp_dir(prefix="rds_ask_") as td:
         (Path(td) / "prompt.md").write_text(prompt_text + "\n", encoding="utf-8")
-        argv = ["--repo", str(repo_root), "--task-id", f"ask-{Path(td).name[-6:]}", "--prompt-file", str(Path(td) / "prompt.md"), "--sandbox", "workspace-write" if writes else "read-only"]
+        argv = [
+            "--repo", str(repo_root), "--task-id", f"ask-{Path(td).name[-6:]}",
+            "--prompt-file", str(Path(td) / "prompt.md"), "--sandbox", "workspace-write" if writes else "read-only",
+        ]
         for flag, vals in (("--allow", writes), ("--protect", protects), ("--context", contexts)):
-            for v in vals:
-                argv.extend([flag, v])
+            argv.extend(x for v in vals for x in (flag, v))
         fwd_bools = ("--strict-context", "--enforce-tier-guardrails", "--allow-dirty", "--json", "--fast", "--no-fast", "--auto-escalate")
-        for on, fl in ((pure_mode, "--pure"), *[(f in bflags, f) for f in fwd_bools]):
-            if on:
-                argv.append(fl)
+        argv.extend(fl for on, fl in ((pure_mode, "--pure"), *[(f in bflags, f) for f in fwd_bools]) if on)
         fwd_opts = (
             ("model", "--model"), ("tier", "--tier"), ("harness", "--harness"), ("author_model", "--author-model"),
             ("effort", "--effort"), ("out", "--out"), ("verify", "--verify-cmd"), ("timeout", "--timeout"),
-            ("idle_timeout", "--idle-timeout"), ("max_context_file_chars", "--max-context-file-chars"),
-            ("max_context_chars", "--max-context-chars"),
+            ("idle_timeout", "--idle-timeout"), ("max_context_file_chars", "--max-context-file-chars"), ("max_context_chars", "--max-context-chars"),
         )
-        for k, fl in fwd_opts:
-            if opts.get(k) not in (None, ""):
-                argv.extend([fl, opts[k]])
-        return main(argv)
+        argv.extend(x for k, fl in fwd_opts if opts.get(k) not in (None, "") for x in (fl, opts[k]))
+        return int((main_fn if callable(main_fn) else main)(argv) or 0)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Dispatch one isolated worker and independently verify workspace edits.")
-    ap.add_argument("--repo", type=Path, default=Path("."))
-    ap.add_argument("--task-id", default="task")
-    ap.add_argument("--prompt-file", type=Path, default=None)
-    ap.add_argument("--prompt", default="")
-    ap.add_argument("--model", default="")
-    ap.add_argument("--tier", choices=("", *_route.CAPABILITY_TIERS), default="")
-    ap.add_argument("--harness", default="")
-    ap.add_argument("--author-model", default="")
-    ap.add_argument("--auto-escalate", action="store_true")
-    ap.add_argument("--effort", default="high")
+    for fl, kw in (
+        ("--repo", {"type": Path, "default": Path(".")}), ("--task-id", {"default": "task"}),
+        ("--prompt-file", {"type": Path, "default": None}), ("--prompt", {"default": ""}),
+        ("--model", {"default": ""}), ("--tier", {"choices": ("", *_route.CAPABILITY_TIERS), "default": ""}),
+        ("--harness", {"default": ""}), ("--author-model", {"default": ""}),
+        ("--auto-escalate", {"action": "store_true"}), ("--effort", {"default": "high"}),
+        ("--sandbox", {"choices": ("read-only", "workspace-write"), "default": "workspace-write"}),
+        ("--allow", {"action": "append", "default": []}), ("--protect", {"action": "append", "default": []}),
+        ("--context", {"action": "append", "type": str, "default": []}),
+        ("--max-context-file-chars", {"type": int, "default": DEFAULT_CONTEXT_FILE_CAP}),
+        ("--max-context-chars", {"type": int, "default": DEFAULT_CONTEXT_TOTAL_CAP}),
+        ("--strict-context", {"action": "store_true"}), ("--enforce-tier-guardrails", {"action": "store_true"}),
+        ("--pytest-target", {"action": "append", "default": []}), ("--verify-cmd", {"default": ""}),
+        ("--timeout", {"type": int, "default": _exec.DEFAULT_EXEC_TIMEOUT}), ("--idle-timeout", {"type": int, "default": None}),
+        ("--allow-dirty", {"action": "store_true"}), ("--out", {"type": Path, "default": None}),
+        ("--ledger", {"type": Path, "default": None}), ("--json", {"action": "store_true"}),
+    ):
+        ap.add_argument(fl, **kw)
+    ap.add_argument("--pure", "--no-browse", dest="pure", action="store_true")
     fast_grp = ap.add_mutually_exclusive_group()
     fast_grp.add_argument("--fast", dest="fast", action="store_true", default=None)
     fast_grp.add_argument("--no-fast", dest="fast", action="store_false", default=None)
-    ap.add_argument("--sandbox", choices=("read-only", "workspace-write"), default="workspace-write")
-    ap.add_argument("--allow", action="append", default=[])
-    ap.add_argument("--protect", action="append", default=[])
-    ap.add_argument("--context", action="append", type=str, default=[])
-    ap.add_argument("--max-context-file-chars", type=int, default=DEFAULT_CONTEXT_FILE_CAP)
-    ap.add_argument("--max-context-chars", type=int, default=DEFAULT_CONTEXT_TOTAL_CAP)
-    ap.add_argument("--strict-context", action="store_true")
-    ap.add_argument("--enforce-tier-guardrails", action="store_true")
-    ap.add_argument("--pure", "--no-browse", dest="pure", action="store_true")
-    ap.add_argument("--pytest-target", action="append", default=[])
-    ap.add_argument("--verify-cmd", default="")
-    ap.add_argument("--timeout", type=int, default=_exec.DEFAULT_EXEC_TIMEOUT)
-    ap.add_argument("--idle-timeout", type=int, default=None)
-    ap.add_argument("--allow-dirty", action="store_true")
-    ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--ledger", type=Path, default=None)
-    ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
     if args.prompt_file:

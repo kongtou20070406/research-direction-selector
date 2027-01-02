@@ -91,9 +91,10 @@ def test_p0_5_sim_consolidate_receipt_schema_and_protected_casing() -> None:
     sim_res = sim.run_historical_simulation()
     receipt = sim.emit_simulation_receipt(sim_res)
     dec = cons.assess_improver(
-        candidate={"id": "c1", "domains": ["proj-alpha", "proj-beta"], "loc": 100},
+        candidate={"id": "c1", "domains": ["proj-alpha", "proj-beta"], "loc": 100, "changed_paths": ["rds/memory/ctx_sig.py"]},
         receipt=receipt,
         offspring={"v_cand": 0.9, "q_cand": 0.8, "v_cur": 0.8, "q_cur": 0.7, "loc_cur": 100},
+        charter={"frozen_suite_digest": str(receipt.get("suite_digest") or "")},
     )
     assert dec["accepted"] is True, f"Valid sim.py receipt rejected by consolidate.py: {receipt} -> {dec}"
 
@@ -429,9 +430,10 @@ def test_phase4c_redteam_closures(tmp_path: Path, monkeypatch) -> None:
         )
         assert dec["accepted"] is False, (bad_rec, dec)
     dec_ok = cons.assess_improver(
-        candidate={"id": "c5_ok", "domains": ["d1", "d2"], "loc": 100},
+        candidate={"id": "c5_ok", "domains": ["d1", "d2"], "loc": 100, "changed_paths": ["rds/memory/ctx_sig.py"]},
         receipt=valid_rec,
         offspring={"v_cand": 0.9, "q_cand": 0.8, "v_cur": 0.8, "q_cur": 0.7, "loc_cur": 100},
+        charter={"frozen_suite_digest": str(valid_rec.get("suite_digest") or "")},
     )
     assert dec_ok["accepted"] is True
 

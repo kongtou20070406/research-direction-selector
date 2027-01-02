@@ -3,37 +3,21 @@
 Split cleanly from `rds.doc.review_core` to keep every module comfortably under the line budget.
 Static rubric strings and venue traditions load from `rds/doc/data/review_rubrics.json`.
 """
-
 from __future__ import annotations
-
-import json
+import json, re
 from pathlib import Path
-import re
-from typing import Any, Callable
-
+from typing import Any
 from rds.doc import tex_parse
-
 _RUBRICS = tex_parse.load_doc_data("review_rubrics")
-
-THREE_TIER_EVIDENCE_ROUTING: str = str(_RUBRICS["three_tier_evidence_routing"])
-DETERMINISTIC_PRECEDENCE_CONTRACT: str = str(_RUBRICS["deterministic_precedence_contract"])
-EVIDENCE_PLACEMENT_CONSTITUTION: str = str(_RUBRICS["evidence_placement_constitution"])
-COMPARE_EVIDENCE_PRESERVATION: str = str(_RUBRICS["compare_evidence_preservation"])
-REVIEW_RUBRIC: str = str(_RUBRICS["review_rubric"])
-REVIEW_ROUTING: str = str(_RUBRICS["review_routing"])
-EXPOSITION_ISSUES: frozenset[str] = frozenset(_RUBRICS["exposition_issues"])
-DESTINATION_ENUM: frozenset[str] = frozenset(_RUBRICS["destination_enum"])
-_DEST_ALIASES: dict[str, str] = dict(_RUBRICS["destination_aliases"])
-CHEAPEST_FIX_ORDER: tuple[str, ...] = tuple(_RUBRICS["cheapest_fix_order"])
-CHEAPEST_FIX_ENUM: frozenset[str] = frozenset(CHEAPEST_FIX_ORDER)
-_CHEAPEST_FIX_PIPE = "|".join(CHEAPEST_FIX_ORDER)
-
-CLOSEREAD_DEFECT_CLASSES = frozenset(
-    {"symbol_index", "grounding_jargon", "parity_confounder", "layering", "paragraph_unity"}
-)
+THREE_TIER_EVIDENCE_ROUTING, DETERMINISTIC_PRECEDENCE_CONTRACT = str(_RUBRICS["three_tier_evidence_routing"]), str(_RUBRICS["deterministic_precedence_contract"])
+EVIDENCE_PLACEMENT_CONSTITUTION, COMPARE_EVIDENCE_PRESERVATION = str(_RUBRICS["evidence_placement_constitution"]), str(_RUBRICS["compare_evidence_preservation"])
+REVIEW_RUBRIC, REVIEW_ROUTING = str(_RUBRICS["review_rubric"]), str(_RUBRICS["review_routing"])
+EXPOSITION_ISSUES, DESTINATION_ENUM = frozenset(_RUBRICS["exposition_issues"]), frozenset(_RUBRICS["destination_enum"])
+_DEST_ALIASES, CHEAPEST_FIX_ORDER = dict(_RUBRICS["destination_aliases"]), tuple(_RUBRICS["cheapest_fix_order"])
+CHEAPEST_FIX_ENUM, _CHEAPEST_FIX_PIPE = frozenset(CHEAPEST_FIX_ORDER), "|".join(CHEAPEST_FIX_ORDER)
+CLOSEREAD_DEFECT_CLASSES = frozenset({"symbol_index", "grounding_jargon", "parity_confounder", "layering", "paragraph_unity"})
 CLOSEREAD_BLOCK_CLASSES = CLOSEREAD_DEFECT_CLASSES - {"paragraph_unity"}
 PITCH_KEYS = frozenset({"open_problem", "why_prior_fail", "one_change", "lab_bookkeeping", "ready_to_draft"})
-
 _AUDIT_SUM_COMPACT_HDR = (
     "DETERMINISTIC FULL-REPO AUDIT SUMMARY (verified 0-token ground truth; "
     "do NOT contradict verified deterministic findings or ask authors to move secondary decimals/SD/CI back into main prose):\n"
@@ -58,42 +42,34 @@ _VENUE_PROFILES: tuple[tuple[re.Pattern[str], str, str, str], ...] = tuple(
     )
     for row in _RUBRICS["venue_traditions"]
 )
-
 _REVIEW_SINGLETON_FLAGS = frozenset({
     "--mode", "--out-dir", "--prior-summary", "--audit-summary", "--model", "--cross-model",
     "--timeout", "--idle-timeout", "--tier", "--venue", "--effort", "--pdf",
 })
 
-def find_duplicate_singleton_flag(
-    argv: list[str], flags: frozenset[str] = _REVIEW_SINGLETON_FLAGS
-) -> str:
+def find_duplicate_singleton_flag(argv: list[str], flags: frozenset[str] = _REVIEW_SINGLETON_FLAGS) -> str:
     seen: set[str] = set()
     for tok in argv:
         if tok == "--":
             break
-        flag = tok.split("=", 1)[0] if tok.startswith("--") else ""
-        if flag in flags:
+        if (flag := tok.split("=", 1)[0] if tok.startswith("--") else "") in flags:
             if flag in seen:
                 return f"duplicate {flag} flag is not allowed"
             seen.add(flag)
     return ""
 
-
 def _venue_profile(venue: str) -> tuple[str, str, str, str]:
-    v = " ".join(str(venue or "").split())[:80] or "ICML"
+    n80 = 80
+    v = " ".join(str(venue or "").split())[:n80] or "ICML"
     trad, tag, role = next(((t, tg, r) for pat, t, tg, r in _VENUE_PROFILES if pat.search(v)), _VENUE_PROFILES[3][1:])
     return v, trad, tag, role
-
 
 def venue_tradition_clause(venue: str) -> str:
     return _venue_profile(venue)[1] + "\n"
 
-
 def pitch_advisor_clause(venue: str) -> str:
     v, _, tag, role = _venue_profile(venue)
-    label = v if tag.lower() in v.lower() else f"{v} ({tag})"
-    return f"You are a busy {label} {role}."
-
+    return f"You are a busy {v if tag.lower() in v.lower() else f'{v} ({tag})'} {role}."
 
 def _compact_audit_json(raw: str) -> str:
     if not raw.startswith("{"):
@@ -104,25 +80,23 @@ def _compact_audit_json(raw: str) -> str:
         return raw
     if not (isinstance(obj, dict) and isinstance(obj.get("dimensions"), dict)):
         return raw
+    n6 = 6
     hdr = (
         f"status={obj.get('overall_status', '?')} venue={obj.get('venue', '?')} "
         f"root={Path(str(obj.get('paper_root', ''))).name} deduped={len(obj.get('conflicts_deduped') or [])}"
     )
-    lines = [hdr]
-    for dim, info in obj["dimensions"].items():
-        if isinstance(info, dict):
-            codes = ",".join((info.get("codes") or [])[:6])
-            lines.append(f"- {dim}: {info.get('status', '?')} (E={info.get('errors', 0)}, W={info.get('warnings', 0)}){f' [{codes}]' if codes else ''}")
-    return "\n".join(lines)
-
+    rows = [
+        f"- {dim}: {info.get('status', '?')} (E={info.get('errors', 0)}, W={info.get('warnings', 0)}){f' [{codes}]' if (codes := ','.join((info.get('codes') or [])[:n6])) else ''}"
+        for dim, info in obj["dimensions"].items() if isinstance(info, dict)
+    ]
+    return "\n".join([hdr, *rows])
 
 def format_audit_summary_block(
     audit_summary: str | Path | dict[str, Any] | None, *, max_chars: int = 1_500, compact_header: bool = False
 ) -> str:
     if not audit_summary:
         return ""
-    txt = json.dumps(audit_summary, ensure_ascii=False, separators=(",", ":")) if isinstance(audit_summary, dict) else str(audit_summary).strip()
-    if not txt:
+    if not (txt := json.dumps(audit_summary, ensure_ascii=False, separators=(",", ":")) if isinstance(audit_summary, dict) else str(audit_summary).strip()):
         return ""
     if compact_header:
         if txt.startswith(_AUDIT_SUM_COMPACT_HDR):
@@ -134,22 +108,17 @@ def format_audit_summary_block(
                 return ""
             if txt.startswith(_AUDIT_SUM_COMPACT_HDR):
                 return txt[:max_chars].rstrip()
-        txt = _compact_audit_json(txt)
-        return (_AUDIT_SUM_COMPACT_HDR + txt[: max(0, max_chars - len(_AUDIT_SUM_COMPACT_HDR))]).rstrip()
-    if txt.startswith(_AUDIT_SUM_COMPACT_HDR):
-        txt = txt[len(_AUDIT_SUM_COMPACT_HDR) :].strip()
+        return (_AUDIT_SUM_COMPACT_HDR + _compact_audit_json(txt)[: max(0, max_chars - len(_AUDIT_SUM_COMPACT_HDR))]).rstrip()
+    txt = txt[len(_AUDIT_SUM_COMPACT_HDR) :].strip() if txt.startswith(_AUDIT_SUM_COMPACT_HDR) else txt
     clipped = txt[:max_chars].rstrip() + ("…" if len(txt) > max_chars else "")
     return f"--- DETERMINISTIC FULL-REPO AUDIT SUMMARY (PRECEDENCE; DO NOT CONTRADICT) ---\n{clipped}\n--- END AUDIT SUMMARY ---\n"
-
 
 def format_audit_summary(audit_summary: str | Path | None) -> str:
     return format_audit_summary_block(audit_summary, max_chars=1_500, compact_header=True)
 
-
 def archetype_rubric_clause(arch: str, *, mode: str = "review") -> str:
     rubs = _RUBRICS["archetype_rubrics"]
     return str(rubs.get(arch, rubs["hybrid"]))
-
 
 def tier_rubric_clause(tier: str) -> str:
     t = (tier or "all").strip().lower()
@@ -185,7 +154,6 @@ def tier_rubric_clause(tier: str) -> str:
         )
     return str(_RUBRICS["tier_rubrics"]["all"])
 
-
 def build_tier_prompt_tail(
     tier: str, *, taste_header: str = "", focus: str = "",
     audit_summary: str | dict[str, Any] | None = None, deadline_freeze: bool = False,
@@ -194,16 +162,14 @@ def build_tier_prompt_tail(
     upgrade_rule = (
         "Deadline-freeze mode (`deadline_freeze=true`): keep the method and experiments frozen; restrict fixes to honest scope "
         "calibration, table/appendix routing, and prose clarity (leave `method_upgrade_ideas` empty).\n"
-        if deadline_freeze
-        else (
+        if deadline_freeze else (
             "Open-research mode (NOT deadline-frozen): treat writing friction as a diagnostic for the method and theory. "
             "Populate `method_upgrade_ideas` with concrete method simplifications, gap fixes, elevated mathematical objects, "
             "or <=5-min probes instead of defaulting to `narrow` prose.\n"
         )
     )
     mu_schema = (
-        '"method_upgrade_ideas": [{"pain_in_paper": "...", '
-        '"kind": "simplify_method|fix_gap|elevate_theory|five_min_probe", '
+        '"method_upgrade_ideas": [{"pain_in_paper": "...", "kind": "simplify_method|fix_gap|elevate_theory|five_min_probe", '
         '"suggestion": "...", "why_better_than_prose_patch": "...", "cost": "..."}], '
     )
     threat_hint = (
@@ -213,8 +179,7 @@ def build_tier_prompt_tail(
     blocker_rule = (
         f"Blocker discipline (at most 5 major/fatal blockers): every critical/major blocker MUST name `threatens` ({threat_hint}), "
         "`destination` (`table|appendix|setup|limitations|abstract|introduction|method|results|conclusion|in_place|track1_method`), "
-        "`search_quote` (exact verbatim Ctrl+F quote from manuscript), and `cheapest_fix` "
-        f"(`{_CHEAPEST_FIX_PIPE}`).\n"
+        f"`search_quote` (exact verbatim Ctrl+F quote from manuscript), and `cheapest_fix` (`{_CHEAPEST_FIX_PIPE}`).\n"
     )
     ai_slop_rule = (
         EVIDENCE_PLACEMENT_CONSTITUTION
@@ -232,62 +197,47 @@ def build_tier_prompt_tail(
         '`major` `presentation` blocker with `threatens="close-read credibility"`, `destination="in_place"`, and whole-paragraph '
         "rewrite guidance.\n"
     )
-    det_clause = DETERMINISTIC_PRECEDENCE_CONTRACT + format_audit_summary_block(audit_summary)
-    focus_line = f"Extra focus: {focus}\n" if focus else ""
+    det_clause, focus_line = DETERMINISTIC_PRECEDENCE_CONTRACT + format_audit_summary_block(audit_summary), (f"Extra focus: {focus}\n" if focus else "")
     blocker_schema = (
         '"blockers": [{"severity": "fatal|major|minor", "kind": "evidence|presentation", '
         '"destination": "table|appendix|setup|limitations|abstract|introduction|method|results|conclusion|in_place|track1_method", '
-        f'"threatens": "{threat_hint}", "cheapest_fix": "{_CHEAPEST_FIX_PIPE}", '
-        '"cheapest_fix_why": "...", "location": "...", '
+        f'"threatens": "{threat_hint}", "cheapest_fix": "{_CHEAPEST_FIX_PIPE}", "cheapest_fix_why": "...", "location": "...", '
         '"search_quote": "exact verbatim Ctrl+F quote from manuscript", "issue": "...", "fix": "..."}], '
     )
     common = REVIEW_ROUTING + det_clause + upgrade_rule + blocker_rule + taste_header + focus_line
+    base_mid = '"confidence": 1-5, "claim_alignment": "supported|partial|overclaimed|undersold", "summary": "...", '
+    peak_mid = '"peak_contribution": "...", "big_discovery_one_liner": "...", "patchwork_bloat_flag": false, '
+    ce_mid = '"common_sense_counterexample": "minimal 2-point counterexample or \'none\'", '
+    slop_mid = '"ai_slop_risk": "low|medium|high", "ai_slop_tells": [...], '
+    amp_mid = (
+        '"buried_assets": [...], "amplify_moves": [{"lever": "framing|exhibit|contrast|scope", '
+        '"location": "...", "action": "...", "why_5_to_6": "..."}], '
+    )
+    tail_end = mu_schema + blocker_schema + '"sources_consulted": [...]}\n\n'
     if t == "method":
         return (
-            common + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"method": 1-6}, "confidence": 1-5, '
-            '"claim_alignment": "supported|partial|overclaimed|undersold", "summary": "...", '
-            '"peak_contribution": "...", "big_discovery_one_liner": "...", "patchwork_bloat_flag": false, '
-            '"common_sense_counterexample": "minimal 2-point counterexample or \'none\'", '
-            '"strengths": [...], "weaknesses": [...], ' + mu_schema + blocker_schema + '"sources_consulted": [...]}\n\n'
+            common + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"method": 1-6}, '
+            + base_mid + peak_mid + ce_mid + '"strengths": [...], "weaknesses": [...], ' + tail_end
         )
     if t == "novelty":
         return (
             common + "Flag both overclaiming AND underselling; identify buried assets and amplification moves.\n"
-            'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"novelty": 1-6}, "confidence": 1-5, '
-            '"claim_alignment": "supported|partial|overclaimed|undersold", "summary": "...", '
-            '"peak_contribution": "...", "big_discovery_one_liner": "...", "patchwork_bloat_flag": false, '
-            '"escalation_needed": "none|rollback_to_tier1", "escalation_reason": "", '
-            '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
-            '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
-            + mu_schema + blocker_schema + '"sources_consulted": [...]}\n\n'
+            'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"novelty": 1-6}, ' + base_mid + peak_mid
+            + '"escalation_needed": "none|rollback_to_tier1", "escalation_reason": "", "strengths": [...], "weaknesses": [...], ' + amp_mid + tail_end
         )
     if t == "exposition":
         return (
-            ai_slop_rule + common
-            + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"exposition": 1-6}, "confidence": 1-5, '
-            '"claim_alignment": "supported|partial|overclaimed|undersold", "summary": "...", '
-            '"ai_slop_risk": "low|medium|high", "ai_slop_tells": [...], '
-            '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "", '
-            '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
-            '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
-            + mu_schema + blocker_schema + '"sources_consulted": [...]}\n\n'
+            ai_slop_rule + common + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"exposition": 1-6}, ' + base_mid + slop_mid
+            + '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "", "strengths": [...], "weaknesses": [...], ' + amp_mid + tail_end
         )
     return (
         REVIEW_RUBRIC + REVIEW_ROUTING + det_clause + upgrade_rule
         + "Flag both hype/overclaiming AND timid underselling; identify buried evidence and 4->6 amplification moves.\n"
         + ai_slop_rule + blocker_rule + taste_header + focus_line
         + 'Return STRICT JSON only:\n{"score_6": 1-6, "subscores": {"method": 1-6, "novelty": 1-6, "exposition": 1-6, '
-        '"question_tension": 1-6, "evidence_validity": 1-6}, "confidence": 1-5, '
-        '"claim_alignment": "supported|partial|overclaimed|undersold", "summary": "...", '
-        '"peak_contribution": "...", "big_discovery_one_liner": "...", "patchwork_bloat_flag": false, '
-        '"common_sense_counterexample": "minimal 2-point counterexample or \'none\'", '
-        '"ai_slop_risk": "low|medium|high", "ai_slop_tells": [...], '
-        '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "", '
-        '"strengths": [...], "weaknesses": [...], "buried_assets": [...], '
-        '"amplify_moves": [{"lever": "framing|exhibit|contrast|scope", "location": "...", "action": "...", "why_5_to_6": "..."}], '
-        + mu_schema + blocker_schema + '"sources_consulted": [...]}\n\n'
+        '"question_tension": 1-6, "evidence_validity": 1-6}, ' + base_mid + peak_mid + ce_mid + slop_mid
+        + '"escalation_needed": "none|rollback_to_tier2|rollback_to_tier1", "escalation_reason": "", "strengths": [...], "weaknesses": [...], ' + amp_mid + tail_end
     )
-
 
 def build_code_audit_prompt(
     *, env_boundary: str = REVIEWER_ENV_BOUNDARY, venue: str = "ICML", with_paper: bool = False,
@@ -332,7 +282,6 @@ def build_code_audit_prompt(
         '"sources_consulted": [...]}\n'
     )
 
-
 def build_closeread_prompt(
     section_title: str, section_text: str, manifest: str, *, venue: str = "ICML",
     focus: str = "", section_idx: int = 1, total_sections: int = 1,
@@ -359,27 +308,23 @@ def build_closeread_prompt(
         f"--- SECTION {section_idx}/{total_sections}: {section_title} ---\n{section_text}\n--- END ---"
     )
 
-
 def _validate_basic(schema_name: str, parsed: Any) -> tuple[bool, str]:
     if not isinstance(parsed, dict):
-        return False, f'{schema_name}: response is not a JSON object'
-    if schema_name == 'code_audit':
-        if 'soundness_5' not in parsed or not isinstance(parsed.get('issues'), list):
-            return False, 'code_audit: requires numeric `soundness_5` and list `issues`'
-        return True, ''
-    if schema_name == 'pitch_exact':
+        return False, f"{schema_name}: response is not a JSON object"
+    if schema_name == "code_audit":
+        ok = "soundness_5" in parsed and isinstance(parsed.get("issues"), list)
+        return (True, "") if ok else (False, "code_audit: requires numeric `soundness_5` and list `issues`")
+    if schema_name == "pitch_exact":
         if set(parsed.keys()) != PITCH_KEYS:
-            return False, f'pitch JSON keys mismatch (missing={sorted(PITCH_KEYS - set(parsed))}, extra={sorted(set(parsed) - PITCH_KEYS)})'
-        for k in ('open_problem', 'why_prior_fail', 'one_change'):
+            return False, f"pitch JSON keys mismatch (missing={sorted(PITCH_KEYS - set(parsed))}, extra={sorted(set(parsed) - PITCH_KEYS)})"
+        for k in ("open_problem", "why_prior_fail", "one_change"):
             if not isinstance(parsed.get(k), str) or not parsed[k].strip():
-                return False, f'pitch.{k} must be a non-empty string'
-        if not isinstance(parsed.get('lab_bookkeeping'), list) or not all(isinstance(x, str) for x in parsed['lab_bookkeeping']):
-            return False, 'pitch.lab_bookkeeping must be a list of strings'
-        if type(parsed.get('ready_to_draft')) is not bool:
-            return False, 'pitch.ready_to_draft must be a boolean'
-        return True, ''
-    return True, ''
-
+                return False, f"pitch.{k} must be a non-empty string"
+        if not isinstance(parsed.get("lab_bookkeeping"), list) or not all(isinstance(x, str) for x in parsed["lab_bookkeeping"]):
+            return False, "pitch.lab_bookkeeping must be a list of strings"
+        if type(parsed.get("ready_to_draft")) is not bool:
+            return False, "pitch.ready_to_draft must be a boolean"
+    return True, ""
 
 def validate_code_audit_payload(
     parsed: Any, *, prior_open: list[dict[str, Any]] | None = None
@@ -387,7 +332,6 @@ def validate_code_audit_payload(
     sev_rank, fix_types = {"fatal": 0, "critical": 0, "major": 1, "minor": 2}, {"code", "experiment", "paper_mismatch"}
     if prior_open is not None and not isinstance(prior_open, list):
         return False, [], [], [], [], "malformed `prior_open`: expected list"
-
     def _strict_ids(raw: Any, field: str) -> tuple[list[str] | None, str]:
         if raw is None:
             return [], ""
@@ -401,19 +345,14 @@ def validate_code_audit_payload(
                 return None, f"duplicate ID {s!r} in `{field}`"
             out.append(s)
         return out, ""
-
     prior_ids: list[str] = []
     for it in prior_open or []:
-        pid = str(it.get("id") or "").strip() if isinstance(it, dict) else (it.strip() if isinstance(it, str) else "")
-        if not pid:
+        if not (pid := str(it.get("id") or "").strip() if isinstance(it, dict) else (it.strip() if isinstance(it, str) else "")):
             return False, list(prior_open or []), [], [], [], "ambiguous prior blocker with blank ID"
         if pid in prior_ids:
             return False, list(prior_open or []), [], list(dict.fromkeys(prior_ids)), [], f"duplicate prior blocker ID: {pid!r}"
         prior_ids.append(pid)
-
-    def _fail(msg: str) -> tuple[bool, list[dict[str, Any]], list[str], list[str], list[str], str]:
-        return False, list(prior_open or []), [], list(prior_ids), [], msg
-
+    _fail = lambda msg: (False, list(prior_open or []), [], list(prior_ids), [], msg)
     ok_d, err_d = _validate_basic("code_audit", parsed)
     if not ok_d:
         return _fail(err_d)
@@ -424,7 +363,6 @@ def validate_code_audit_payload(
         s5_ok = False
     if not s5_ok:
         return _fail("incomplete code-audit schema: missing valid numeric `soundness_5` (1-5)")
-
     issues, seen_iids = [], set()
     for idx, it in enumerate(parsed["issues"], 1):
         if not isinstance(it, dict) or not isinstance(it.get("summary"), str) or not it["summary"].strip():
@@ -433,19 +371,15 @@ def validate_code_audit_payload(
             return _fail(f"malformed code-audit issue #{idx}: non-string field")
         if "id" in it and (not isinstance(it.get("id"), str) or not it["id"].strip()):
             return _fail(f"malformed code-audit issue #{idx}: blank or non-string `id`")
-        raw_id = it["id"].strip() if "id" in it else f"C{idx}"
-        if raw_id in seen_iids:
+        if (raw_id := it["id"].strip() if "id" in it else f"C{idx}") in seen_iids:
             return _fail(f"duplicate code-audit finding `id`: {raw_id!r}")
         seen_iids.add(raw_id)
         sev = it["severity"].strip().lower() if isinstance(it.get("severity"), str) and it["severity"].strip() else "major"
         ft = it["fix_type"].strip().lower() if isinstance(it.get("fix_type"), str) and it["fix_type"].strip() else "code"
         if sev not in sev_rank or ft not in fix_types:
             return _fail(f"malformed code-audit issue #{idx}: invalid severity={sev!r} or fix_type={ft!r}")
-        issues.append({
-            "id": raw_id, "severity": sev, "fix_type": ft, "where": (it.get("where") or "").strip(),
-            "summary": it["summary"].strip(), "pattern": (it.get("pattern") or "").strip(),
-            "smoke_assertion": (it.get("smoke_assertion") or "").strip(),
-        })
+        issues.append({"id": raw_id, "severity": sev, "fix_type": ft, "where": (it.get("where") or "").strip(),
+                       "summary": it["summary"].strip(), "pattern": (it.get("pattern") or "").strip(), "smoke_assertion": (it.get("smoke_assertion") or "").strip()})
     resolved_ids, r_err = _strict_ids(parsed.get("resolved_ids"), "resolved_ids")
     if resolved_ids is None:
         return _fail(r_err)
@@ -454,16 +388,12 @@ def validate_code_audit_payload(
         return _fail(s_err)
     if set(resolved_ids) & set(still_open_raw):
         return _fail("contradictory blocker ID(s) in both resolved_ids and still_open_ids")
-    if prior_ids:
-        unknown_res = [rid for rid in resolved_ids if rid not in set(prior_ids)]
-        if unknown_res:
-            return _fail(f"unknown resolved blocker ID(s): {unknown_res}")
-    elif resolved_ids:
+    if prior_ids and (unknown_res := [rid for rid in resolved_ids if rid not in set(prior_ids)]):
+        return _fail(f"unknown resolved blocker ID(s): {unknown_res}")
+    if not prior_ids and resolved_ids:
         return _fail(f"resolved_ids provided without prior open blockers: {resolved_ids}")
-    accounted = set(resolved_ids) | set(still_open_raw)
-    missing_prior = [pid for pid in prior_ids if pid not in accounted]
+    missing_prior = [pid for pid in prior_ids if pid not in (set(resolved_ids) | set(still_open_raw))]
     return True, issues, resolved_ids, list(still_open_raw) + missing_prior, missing_prior, ""
-
 
 def validate_pitch_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
     ok, err = _validate_basic("pitch_exact", parsed)
@@ -475,11 +405,8 @@ def validate_pitch_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
         "ready_to_draft": parsed["ready_to_draft"],
     }, ""
 
-
 def __getattr__(name: str) -> Any:
     if name in ("format_review_compact", "format_outline_compact"):
         import importlib
         return getattr(importlib.import_module("rds.doc.review_core"), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-

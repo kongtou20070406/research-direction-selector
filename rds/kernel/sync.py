@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as _dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
+from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
 
@@ -351,29 +355,215 @@ def install_hook(repo: Path = REPO) -> int:
     return 0
 
 
+_CLIENT_CHOICES = ("agy", "claude", "codex", "pi")
+_BACKUP_DIR_NAME = ".skill-link-backups"
+
+
+def _backup_before_edit(src: Path, home: Path, *, dry_run: bool) -> str:
+    if not src.is_file():
+        return ""
+    bdir = home / _BACKUP_DIR_NAME / _dt.date.today().isoformat() / "hooks"
+    slug = "__".join(p.strip(":\\/") for p in src.parts[-3:])
+    dst = bdir / f"{slug}.bak"
+    if not dry_run and not dst.exists():
+        bdir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    return str(dst)
+
+
+def _has_cmd_in_entries(entries: list[Any], needle: str) -> bool:
+    for item in entries:
+        if isinstance(item, dict):
+            if needle in str(item.get("command") or ""):
+                return True
+            if any(isinstance(s, dict) and needle in str(s.get("command") or "") for s in (item.get("hooks") or [])):
+                return True
+    return False
+
+
+def _sync_claude_hooks(home: Path, *, dry_run: bool) -> dict[str, Any]:
+    cfg_p = home / ".claude" / "settings.json"
+    if not cfg_p.is_file() and not cfg_p.parent.is_dir():
+        return {"client": "claude", "status": "skipped", "reason": "not_installed", "changed": False}
+    data = json.loads(cfg_p.read_text(encoding="utf-8-sig")) if cfg_p.is_file() else {}
+    if not isinstance(data, dict):
+        return {"client": "claude", "status": "error", "reason": "invalid_json_object", "changed": False}
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    changed, actions, wake_cmd, pre_cmd = False, [], "rds memory wake --client claude --format hook", "rds hook pre-invocation --client claude"
+    ss = list(hooks.get("SessionStart") or []) if isinstance(hooks.get("SessionStart"), list) else []
+    if not _has_cmd_in_entries(ss, "rds memory wake"):
+        ss.append({"hooks": [{"type": "command", "command": wake_cmd, "timeout": 5}]})
+        hooks["SessionStart"], changed = ss, True
+        actions.append("added_SessionStart_wake")
+    ups = list(hooks.get("UserPromptSubmit") or []) if isinstance(hooks.get("UserPromptSubmit"), list) else []
+    upgraded = False
+    for entry in ups:
+        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+            for h in entry["hooks"]:
+                if isinstance(h, dict) and "skill_router.py" in str(h.get("command") or ""):
+                    h["command"], h["timeout"], upgraded = pre_cmd, 5, True
+    if upgraded:
+        hooks["UserPromptSubmit"], changed = ups, True
+        actions.append("upgraded_UserPromptSubmit_router")
+    elif not _has_cmd_in_entries(ups, "rds hook pre-invocation"):
+        ups.append({"hooks": [{"type": "command", "command": pre_cmd, "timeout": 5}]})
+        hooks["UserPromptSubmit"], changed = ups, True
+        actions.append("added_UserPromptSubmit_pre_invocation")
+    backup = ""
+    if changed:
+        data["hooks"] = hooks
+        backup = _backup_before_edit(cfg_p, home, dry_run=dry_run)
+        if not dry_run:
+            _fs.atomic_write_json(cfg_p, data, indent=2)
+    return {"client": "claude", "path": str(cfg_p), "status": "ok", "changed": changed, "actions": actions, "backup": backup}
+
+
+def _toml_bracket_delta(line: str) -> int:
+    depth, in_q, esc = 0, "", False
+    for ch in line:
+        if esc: esc = False
+        elif in_q:
+            if ch == "\\" and in_q == '"': esc = True
+            elif ch == in_q: in_q = ""
+        elif ch in ('"', "'"): in_q = ch
+        elif ch == "#": break
+        elif ch in "[]": depth += (1 if ch == "[" else -1)
+    return depth
+
+
+def _repair_codex_mcp_toml(toml_text: str) -> tuple[str, bool]:
+    """Surgically repair ONLY `[mcp_servers.rds_swarm]` dead `rds_swarm_mcp.py` with `tomllib` verification."""
+    try: orig_obj = tomllib.loads(toml_text)
+    except ValueError: return toml_text, False
+    srv = (orig_obj.get("mcp_servers") or {}).get("rds_swarm") if isinstance(orig_obj.get("mcp_servers"), dict) else None
+    if not isinstance(srv, dict) or not any("rds_swarm_mcp.py" in str(a) for a in (srv.get("args") or [])):
+        return toml_text, False
+    lines, in_sec, sec_start, sec_end = toml_text.splitlines(keepends=True), False, -1, 0
+    sec_end = len(lines)
+    for idx, ln in enumerate(lines):
+        if (st := ln.strip()).startswith("["):
+            if in_sec:
+                sec_end = idx
+                break
+            if st == "[mcp_servers.rds_swarm]":
+                in_sec, sec_start = True, idx
+    if not in_sec: return toml_text, False
+    nl, rebuilt, saw_cmd, saw_args, skip_depth = ("\r\n" if "\r\n" in toml_text else "\n"), [], False, False, 0
+    for ln in lines[sec_start:sec_end]:
+        if skip_depth > 0:
+            skip_depth = max(0, skip_depth + _toml_bracket_delta(ln))
+            continue
+        st = ln.strip()
+        if re.match(r"^command\s*=", st):
+            rebuilt.append(f'command = "rds"{nl}')
+            saw_cmd = True
+        elif re.match(r"^args\s*=", st):
+            rebuilt.append(f'args = ["swarm", "mcp", "--slim"]{nl}')
+            saw_args, skip_depth = True, max(0, _toml_bracket_delta(st.split("=", 1)[1]))
+        else: rebuilt.append(ln)
+    if not saw_cmd: rebuilt.insert(1, f'command = "rds"{nl}')
+    if not saw_args: rebuilt.insert(2 if saw_cmd else 1, f'args = ["swarm", "mcp", "--slim"]{nl}')
+    new_text = "".join([*lines[:sec_start], *rebuilt, *lines[sec_end:]])
+    try: new_obj = tomllib.loads(new_text)
+    except ValueError: return toml_text, False
+    expected = copy.deepcopy(orig_obj)
+    expected["mcp_servers"]["rds_swarm"]["command"] = "rds"
+    expected["mcp_servers"]["rds_swarm"]["args"] = ["swarm", "mcp", "--slim"]
+    return (new_text, True) if (new_obj == expected and new_text != toml_text) else (toml_text, False)
+
+
+def _sync_codex_hooks(home: Path, *, dry_run: bool) -> dict[str, Any]:
+    cdir = home / ".codex"
+    if not cdir.is_dir():
+        return {"client": "codex", "status": "skipped", "reason": "not_installed", "changed": False}
+    changed, actions, backups, hp = False, [], [], cdir / "hooks.json"
+    hdata = json.loads(hp.read_text(encoding="utf-8-sig")) if hp.is_file() else {"hooks": {}}
+    if isinstance(hdata, dict):
+        hooks = hdata.get("hooks") if isinstance(hdata.get("hooks"), dict) else {}
+        ss = list(hooks.get("SessionStart") or []) if isinstance(hooks.get("SessionStart"), list) else []
+        if not _has_cmd_in_entries(ss, "rds memory wake"):
+            ss.append({"matcher": "^(startup|resume|clear|compact)$", "hooks": [{"type": "command", "command": "rds memory wake --client codex --format hook", "timeout": 5}]})
+            hooks["SessionStart"], hdata["hooks"], changed = ss, hooks, True
+            actions.append("added_SessionStart_wake")
+            if b := _backup_before_edit(hp, home, dry_run=dry_run):
+                backups.append(b)
+            if not dry_run:
+                _fs.atomic_write_json(hp, hdata, indent=2)
+    tp = cdir / "config.toml"
+    if tp.is_file():
+        fixed_toml, toml_changed = _repair_codex_mcp_toml(tp.read_text(encoding="utf-8-sig"))
+        if toml_changed:
+            changed = True
+            actions.append("repaired_rds_swarm_mcp")
+            if b := _backup_before_edit(tp, home, dry_run=dry_run):
+                backups.append(b)
+            if not dry_run:
+                _fs.atomic_write_text(tp, fixed_toml)
+    return {"client": "codex", "path": str(cdir), "status": "ok", "changed": changed, "actions": actions, "backups": backups}
+
+
+def _sync_pi_hooks(home: Path, repo: Path, *, dry_run: bool) -> dict[str, Any]:
+    src, ext_root = repo / "extras" / "pi" / "extensions" / "swarm" / "index.ts", home / ".pi" / "agent" / "extensions"
+    if not src.is_file() or not ext_root.is_dir():
+        return {"client": "pi", "status": "skipped", "reason": "not_installed", "changed": False}
+    dst = ext_root / "swarm" / "index.ts"
+    if dst.is_file() and dst.read_bytes().replace(b"\r\n", b"\n") == src.read_bytes().replace(b"\r\n", b"\n"):
+        return {"client": "pi", "path": str(dst), "status": "ok", "changed": False, "actions": []}
+    backup = _backup_before_edit(dst, home, dry_run=dry_run)
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        _fs.atomic_write_text(dst, src.read_text(encoding="utf-8"))
+    return {"client": "pi", "path": str(dst), "status": "ok", "changed": True, "actions": ["synced_swarm_extension"], "backup": backup}
+
+
+def _sync_agy_hooks(repo: Path) -> dict[str, Any]:
+    hp = repo / "plugins" / "rds" / "hooks.json"
+    if not hp.is_file():
+        return {"client": "agy", "status": "missing", "path": str(hp), "changed": False}
+    txt = hp.read_text(encoding="utf-8-sig")
+    ok = ("rds memory wake" in txt) and ("rds hook pre-invocation" in txt)
+    return {"client": "agy", "path": str(hp), "status": "ok" if ok else "incomplete", "changed": False, "actions": []}
+
+
+def install_client_hooks(
+    *, home: Path | None = None, repo: Path = REPO, clients: Sequence[str] = _CLIENT_CHOICES, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently install/repair RDS wake + delta hooks across agy/claude/codex/pi without touching secrets."""
+    base_home = (home or Path.home()).expanduser()
+    req = _CLIENT_CHOICES if ("all" in clients or not clients) else tuple(dict.fromkeys(c.lower() for c in clients))
+    handlers = {
+        "agy": lambda: _sync_agy_hooks(repo),
+        "claude": lambda: _sync_claude_hooks(base_home, dry_run=dry_run),
+        "codex": lambda: _sync_codex_hooks(base_home, dry_run=dry_run),
+        "pi": lambda: _sync_pi_hooks(base_home, repo, dry_run=dry_run),
+    }
+    results = [handlers[cl]() for cl in req if cl in handlers]
+    return {"ok": all(r.get("status") != "error" for r in results), "dry_run": bool(dry_run), "changed": any(r.get("changed") for r in results), "clients": results}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument(
-        "command",
-        nargs="?",
-        default="status",
-        choices=["status", "link", "hook", "pre-sync", "auto-upgrade", "sync-copies"],
-    )
+    ap.add_argument("command", nargs="?", default="status", choices=["status", "link", "hook", "install-hooks", "pre-sync", "auto-upgrade", "sync-copies"])
     ap.add_argument("--fetch", action="store_true", help="git fetch before reporting ahead/behind")
+    ap.add_argument("--install-hooks", action="store_true", help="Install/repair client hooks across agy/claude/codex/pi")
+    ap.add_argument("--client", default="all", choices=("all", *_CLIENT_CHOICES), help="Target client for --install-hooks")
+    ap.add_argument("--dry-run", action="store_true", help="Preview hook changes without writing files")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)
-    if args.command == "link":
-        return link_all()
-    if args.command == "hook":
-        return install_hook()
-    if args.command == "pre-sync":
-        backup_drifted_copies()
-        return 0
-    if args.command == "auto-upgrade":
-        return auto_upgrade_local_profile()
-    if args.command == "sync-copies":
-        sync_copies()
-        return 0
-    return status(fetch=args.fetch)
+    if args.install_hooks or args.command == "install-hooks":
+        res = install_client_hooks(clients=(args.client,), dry_run=bool(args.dry_run))
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            for item in res["clients"]:
+                act = ",".join(item.get("actions") or []) or item.get("reason") or "in_sync"
+                print(f"[{item['client']}] status={item['status']} changed={item['changed']} ({act})")
+        return 0 if res["ok"] else 1
+    dispatch = {
+        "link": link_all, "hook": install_hook, "auto-upgrade": auto_upgrade_local_profile,
+        "pre-sync": lambda: (backup_drifted_copies(), 0)[1], "sync-copies": lambda: (sync_copies(), 0)[1],
+    }
+    return int(dispatch[args.command]() or 0) if args.command in dispatch else status(fetch=args.fetch)
 
 
 if __name__ == "__main__":

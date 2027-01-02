@@ -1,4 +1,4 @@
-"""CLI entrypoint for `rds memory graph <init|record|add-node|add-edge|import-tracekb|capture-link|ingest-run|scan-project|ingest-obelisk|ingest-math-catalog|analogy|stats|blast|context|export|audit|challenge|programme|search|pin|verify>`."""
+"""CLI entrypoint for `rds memory graph` (`init|record|apply|run|pack|commit|merge|since|checkpoint|audit|...`)."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ sys.dont_write_bytecode = True
 
 from rds.kernel import profile as _profile, workspace as _ws
 from rds.memory import (
-    ctx_adapters as _ca, ctx_analogy as _can, ctx_graph as _cg, ctx_ingest as _ci,
-    ctx_labels as _clb, ctx_lenses as _cl, ctx_line as _cline, ctx_stats as _cs,
+    ctx_adapters as _ca, ctx_analogy as _can, ctx_bus as _cbus, ctx_graph as _cg,
+    ctx_ingest as _ci, ctx_labels as _clb, ctx_lenses as _cl, ctx_line as _cline, ctx_stats as _cs,
 )
 
 _EXPORT_FORMATS = {
@@ -24,23 +24,21 @@ _EXPORT_FORMATS = {
 _RECORD_KINDS = ("claim", "dead_end", "decision", "assumption", "pivot", "open_gap", "heuristic", "hard_core")
 _RECORD_STATUSES = ("verified", "refuted", "open", "unverified")
 _DEFAULT_RECORD_STATUS = {"dead_end": "refuted", "assumption": "unverified", "open_gap": "unverified"}
-_READONLY_CMDS = frozenset({"stats", "blast", "context", "pack", "audit", "challenge", "programme", "search", "verify", "export", "analogy"})
+_BUS_READONLY_CMDS = frozenset({"since", "since-commit", "checkpoint-load"})
+_BUS_WRITE_CMDS = frozenset({"commit", "merge", "checkpoint-save", "checkpoint"})
+_BUS_CMDS = _BUS_READONLY_CMDS | _BUS_WRITE_CMDS
+_READONLY_CMDS = frozenset({"stats", "blast", "context", "pack", "audit", "challenge", "programme", "search", "verify", "export", "analogy"}) | _BUS_READONLY_CMDS
 
 
 def _safe_resolve(raw: Path | str) -> Path | None:
-    try:
-        return Path(raw).expanduser().resolve()
-    except OSError:
-        return None
+    try: return Path(raw).expanduser().resolve()
+    except OSError: return None
 
 
 def _has_graph_files(p: Path | None) -> bool:
-    if p is None:
-        return False
-    try:
-        return p.is_dir() and any((p / f).is_file() for f in ("nodes.jsonl", "graph.sqlite"))
-    except OSError:
-        return False
+    if p is None: return False
+    try: return p.is_dir() and any((p / f).is_file() for f in ("nodes.jsonl", "graph.sqlite"))
+    except OSError: return False
 
 
 def _default_graph_dir(*, readonly: bool = False) -> Path | None:
@@ -82,36 +80,23 @@ def _profile_tracekb_root() -> str | None:
 
 
 def _parse_json_or_str(raw: str | None) -> Any:
-    if raw is None:
-        return None
-    txt = str(raw).strip()
-    if not txt:
-        return None
-    try:
-        return json.loads(txt)
-    except ValueError:
-        return txt
+    if raw is None or not (txt := str(raw).strip()): return None
+    try: return json.loads(txt)
+    except ValueError: return txt
 
 
 def _parse_json_dict(raw: str | None, *, flag: str) -> dict[str, Any] | None:
-    if raw is None or not str(raw).strip():
-        return None
+    if raw is None or not str(raw).strip(): return None
     obj = json.loads(raw)
-    if not isinstance(obj, dict):
-        raise ValueError(f"{flag} must decode to a JSON object")
+    if not isinstance(obj, dict): raise ValueError(f"{flag} must decode to a JSON object")
     return obj
 
 
 def _json_safe(obj: Any) -> Any:
-    if hasattr(obj, "to_dict") and callable(obj.to_dict):
-        return _json_safe(obj.to_dict())
-    if isinstance(obj, dict):
-        return {str(k): _json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    if isinstance(obj, Path):
-        return str(obj)
-    return obj
+    if hasattr(obj, "to_dict") and callable(obj.to_dict): return _json_safe(obj.to_dict())
+    if isinstance(obj, dict): return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)): return [_json_safe(v) for v in obj]
+    return str(obj) if isinstance(obj, Path) else obj
 
 
 def _emit(payload: dict[str, Any], *, err: bool = False, text_cmd: str = "") -> None:
@@ -196,73 +181,62 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp_rec = sub.add_parser("record", help="Record a structured claim/dead_end/decision/assumption/pivot/open_gap/heuristic/hard_core.")
     _add_common_flags(sp_rec, with_snapshot=False)
-    sp_rec.add_argument("--kind", required=True, choices=_RECORD_KINDS, help="Item kind")
-    sp_rec.add_argument("--text", required=True, help="Core statement or finding")
-    sp_rec.add_argument("--status", default=None, choices=_RECORD_STATUSES, help="Epistemic status")
-    sp_rec.add_argument("--assumption", action="append", default=[], help="Repeatable background assumption")
-    sp_rec.add_argument("--project", default="", help="Project name (defaults to workspace root name)")
-    sp_rec.add_argument("--evidence", action="append", default=[], help="Repeatable evidence node ID or local file path")
-    sp_rec.add_argument("--refutes", action="append", default=[], help="Repeatable target node ID/logical_id refuted by this record (wires linked REJECT assessment)")
-    sp_rec.add_argument("--depends-on", dest="depends_on", action="append", default=[], help="Repeatable target/assumption node ID/logical_id this record depends on")
-    sp_rec.add_argument("--programme", default=None, help="Programme node ID/logical_id (wires hard_core for --kind hard_core)")
-    sp_rec.add_argument("--source-url", default=None, help="External URL (enforces zero-trust EXTERNAL_CLAIM & forbids verified)")
-    sp_rec.add_argument("--strict-edges", action="store_true", help="Reject ungrounded diary claims/dead_ends lacking causal edges")
-    sp_rec.add_argument("--root-observation", action="store_true", help="Exempt a root observation from --strict-edges causal-edge gate")
-    sp_rec.add_argument("--mirror-global", action="store_true", help="Also mirror into configured cross-project TraceKB graph")
+    for fl, kw in (
+        ("--kind", {"required": True, "choices": _RECORD_KINDS}), ("--text", {"required": True}),
+        ("--status", {"default": None, "choices": _RECORD_STATUSES}), ("--assumption", {"action": "append", "default": []}),
+        ("--project", {"default": ""}), ("--evidence", {"action": "append", "default": []}),
+        ("--refutes", {"action": "append", "default": []}), ("--depends-on", {"dest": "depends_on", "action": "append", "default": []}),
+        ("--programme", {"default": None}), ("--source-url", {"default": None}),
+        ("--strict-edges", {"action": "store_true"}), ("--root-observation", {"action": "store_true"}),
+        ("--mirror-global", {"action": "store_true"}),
+    ):
+        sp_rec.add_argument(fl, **kw)
 
     sp_node = sub.add_parser("add-node", help="Append an immutable content-addressed node.")
     _add_common_flags(sp_node, with_snapshot=False)
-    sp_node.add_argument("--logical-id", default="", help="Optional logical identifier")
-    sp_node.add_argument("--valid-time", default="", help="Optional valid-time ISO string")
-    sp_node.add_argument("--media-type", default="application/json", help="Payload/blob media type")
-    sp_node.add_argument("--payload", default=None, help="JSON or plain string payload")
-    sp_node.add_argument("--payload-file", type=Path, default=None, help="Read JSON payload from file")
-    sp_node.add_argument("--text", default=None, help="Store raw UTF-8 text bytes losslessly")
-    sp_node.add_argument("--file", dest="raw_file", type=Path, default=None, help="Store raw file bytes losslessly")
-    sp_node.add_argument("--tag", action="append", default=[], help="Repeatable node tag")
-    sp_node.add_argument("--span", nargs=2, type=int, metavar=("START", "END"), default=None, help="Byte span [start, end)")
-    sp_node.add_argument("--attrs", default=None, help="Optional JSON object for attrs")
+    for fl, kw in (
+        ("--logical-id", {"default": ""}), ("--valid-time", {"default": ""}), ("--media-type", {"default": "application/json"}),
+        ("--payload", {"default": None}), ("--payload-file", {"type": Path, "default": None}), ("--text", {"default": None}),
+        ("--file", {"dest": "raw_file", "type": Path, "default": None}), ("--tag", {"action": "append", "default": []}),
+        ("--attrs", {"default": None}),
+    ):
+        sp_node.add_argument(fl, **kw)
+    sp_node.add_argument("--span", nargs=2, type=int, metavar=("START", "END"), default=None)
 
     sp_edge = sub.add_parser("add-edge", help="Append an immutable directed edge.")
     _add_common_flags(sp_edge, with_snapshot=False)
-    sp_edge.add_argument("--src", required=True, help="Source node ID or logical_id")
-    sp_edge.add_argument("--dst", required=True, help="Destination node ID or logical_id")
-    sp_edge.add_argument("--kind", required=True, choices=sorted(_cg.VALID_EDGE_KINDS))
-    sp_edge.add_argument("--role", default="", help="Optional inferential/provenance role")
-    sp_edge.add_argument("--scope", default=None, help="Optional JSON object or string scope")
-    sp_edge.add_argument("--revision", default="1", help="Revision label or integer")
-    sp_edge.add_argument("--qualifiers", default=None, help="Optional JSON object of qualifiers")
+    for fl, kw in (
+        ("--src", {"required": True}), ("--dst", {"required": True}), ("--kind", {"required": True, "choices": sorted(_cg.VALID_EDGE_KINDS)}),
+        ("--role", {"default": ""}), ("--scope", {"default": None}), ("--revision", {"default": "1"}), ("--qualifiers", {"default": None}),
+    ):
+        sp_edge.add_argument(fl, **kw)
 
     sp_imp = sub.add_parser("import-tracekb", help="Losslessly import a TraceKB directory into the graph.")
     _add_common_flags(sp_imp, with_snapshot=False)
     sp_imp.add_argument("source", nargs="?", default=None, help="TraceKB root directory")
     sp_imp.add_argument("--source", dest="source_opt", default=None, help="TraceKB root directory (flag form)")
 
-    sp_link = sub.add_parser("capture-link", help="Losslessly capture an external hyperlink under zero-trust EXTERNAL_CLAIM.")
+    sp_link = sub.add_parser("capture-link", help="Capture external hyperlink under zero-trust EXTERNAL_CLAIM.")
     _add_common_flags(sp_link, with_snapshot=False)
-    sp_link.add_argument("--uri", required=True, help="External URI (URL/arXiv/DOI)")
-    sp_link.add_argument("--file", dest="raw_file", type=Path, default=None, help="Raw downloaded bytes file")
-    sp_link.add_argument("--text", default=None, help="Raw UTF-8 snapshot text")
-    sp_link.add_argument("--retrieved-at", default=None, help="Optional ISO retrieval timestamp")
-    sp_link.add_argument("--link-kind", default="external_web", help="Link kind (external_web|external_paper|...)")
-    sp_link.add_argument("--etag", default="", help="Optional HTTP ETag")
-    sp_link.add_argument("--commit-sha", default="", help="Optional upstream commit SHA")
-    sp_link.add_argument("--version", default="", help="Optional version label")
-    sp_link.add_argument("--span", nargs=2, type=int, metavar=("START", "END"), default=None, help="Byte span [start, end)")
-    sp_link.add_argument("--derived-from", action="append", default=[], help="Repeatable parent external node ID")
-    sp_link.add_argument("--title", default="", help="Optional document title")
-    sp_link.add_argument("--tag", action="append", default=[], help="Repeatable tag")
+    for fl, kw in (
+        ("--uri", {"required": True}), ("--retrieved-at", {"default": None}), ("--link-kind", {"default": "external_web"}),
+        ("--etag", {"default": ""}), ("--commit-sha", {"default": ""}), ("--version", {"default": ""}),
+        ("--text", {"default": None}), ("--title", {"default": ""}),
+        ("--derived-from", {"action": "append", "default": []}), ("--tag", {"action": "append", "default": []}),
+    ):
+        sp_link.add_argument(fl, **kw)
+    sp_link.add_argument("--file", dest="raw_file", type=Path, default=None)
+    sp_link.add_argument("--span", nargs=2, type=int, metavar=("START", "END"), default=None)
 
     sp_run = sub.add_parser("ingest-run", help="Deterministically ingest a run_meta/RESULTS/Lean artifact.")
     _add_common_flags(sp_run, with_snapshot=False)
-    sp_run.add_argument("--repo-root", type=Path, default=None, help="Project/repo root (default: active workspace)")
-    sp_run.add_argument("--run-meta", type=Path, default=None, help="Path to run_meta.json")
-    sp_run.add_argument("--results", type=Path, default=None, help="Path to RESULTS.json")
-    sp_run.add_argument("--mode", default="exploratory", help="Execution mode (exploratory|confirmatory)")
-    sp_run.add_argument("--data-ref", action="append", default=[], help="Repeatable data input node ID/logical_id")
-    sp_run.add_argument("--commit-sha", default="", help="Optional git commit SHA")
-    sp_run.add_argument("--lean-receipt", default=None, help="Path to Lean receipt JSON or inline JSON object")
-    sp_run.add_argument("--logical-prefix", default="", help="Optional logical_id prefix")
+    for fl, kw in (
+        ("--repo-root", {"type": Path, "default": None}), ("--run-meta", {"type": Path, "default": None}),
+        ("--results", {"type": Path, "default": None}), ("--mode", {"default": "exploratory"}),
+        ("--data-ref", {"action": "append", "default": []}), ("--commit-sha", {"default": ""}),
+        ("--lean-receipt", {"default": None}), ("--logical-prefix", {"default": ""}),
+    ):
+        sp_run.add_argument(fl, **kw)
 
     sp_scan = sub.add_parser("scan-project", help="Idempotently scan a project root for first-hand docs (opt-in --include-fingerprints for runs/lean/git).")
     _add_common_flags(sp_scan, with_snapshot=False)
@@ -329,17 +303,36 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp_grun = sub.add_parser("run", help="Run a command or ingest a JSON receipt, wire explicit verdict & update TMS.")
     _add_common_flags(sp_grun, with_snapshot=False)
-    sp_grun.add_argument("--claim", default="", help="Optional target claim node ID, @prefix, or logical_id")
-    sp_grun.add_argument("--depends", action="append", default=[], help="Repeatable dependency node ID, @prefix, or logical_id")
-    sp_grun.add_argument("--spec", default="", help="Optional protocol spec node ID, @prefix, or logical_id")
-    sp_grun.add_argument("--project", default="", help="Project name (default: active workspace name)")
-    sp_grun.add_argument("--cmd", dest="run_cmd", default="", help="Shell command string to execute")
-    sp_grun.add_argument("--argv", nargs=argparse.REMAINDER, default=None, help="Direct argv tokens (no shell interpolation)")
-    sp_grun.add_argument("--receipt", type=Path, default=None, help="Ingest a structured JSON receipt instead of running a command")
-    sp_grun.add_argument("--verdict", default="", choices=("", "pass", "support", "fail", "reject", "refute", "inconclusive"), help="Explicit scientific verdict (used only when rc==0)")
-    sp_grun.add_argument("--timeout", type=int, default=300, help="Wall-clock timeout in seconds")
-    sp_grun.add_argument("--split-hash", default="", help="Optional split_hash protocol tag")
-    sp_grun.add_argument("--budget", default="", help="Optional budget protocol tag")
+    for fl, kw in (
+        ("--claim", {"default": ""}), ("--depends", {"action": "append", "default": []}), ("--spec", {"default": ""}),
+        ("--project", {"default": ""}), ("--receipt", {"type": Path, "default": None}),
+        ("--verdict", {"default": "", "choices": ("", "pass", "support", "fail", "reject", "refute", "inconclusive")}),
+        ("--timeout", {"type": int, "default": 300}), ("--split-hash", {"default": ""}), ("--budget", {"default": ""}),
+        ("--require-parent", {"action": "store_true"}),
+    ):
+        sp_grun.add_argument(fl, **kw)
+    sp_grun.add_argument("--cmd", dest="run_cmd", default="")
+    sp_grun.add_argument("--argv", nargs=argparse.REMAINDER, default=None)
+
+    _cp_common = (
+        ("--pinned", {"action": "append", "default": []}), ("--frontier", {"action": "append", "default": []}),
+        ("--obligations", {"action": "append", "default": []}), ("--residual", {"default": ""}),
+        ("--reopen-if", {"default": ""}), ("--actor", {"default": "agent"}), ("--branch", {"default": "main"}),
+    )
+    _since_args = (("base_commit", {}), ("--branch", {"default": "main"}), ("--max-tokens", {"type": int, "default": 300}))
+    for bname, bargs in (
+        ("commit", (("--branch", {"default": "main"}), ("--actor", {"default": "agent"}), ("--message", {"default": ""}),
+                    ("--nodes", {"action": "append", "default": []}), ("--edges", {"action": "append", "default": []}))),
+        ("merge", (("source_branch", {}), ("--target-branch", {"default": "main"}), ("--actor", {"default": "coordinator"}), ("--message", {"default": ""}))),
+        ("since", _since_args), ("since-commit", _since_args),
+        ("checkpoint-save", (("--goal", {"required": True}), *_cp_common)),
+        ("checkpoint-load", (("--checkpoint-id", {"default": ""}), ("--branch", {"default": "main"}), ("--budget", {"type": int, "default": 450}))),
+        ("checkpoint", (("--goal", {"default": ""}), ("--checkpoint-id", {"default": ""}), ("--budget", {"type": int, "default": 450}), *_cp_common)),
+    ):
+        sp_b = sub.add_parser(bname, help=f"Epistemic bus `{bname}` operation.")
+        _add_common_flags(sp_b, with_snapshot=False)
+        for fl, kw in bargs:
+            sp_b.add_argument(fl, **kw)
 
     sp_exp = sub.add_parser("export", help="Run a fail-closed export adapter with semantic-loss manifest.")
     _add_common_flags(sp_exp)
@@ -401,7 +394,10 @@ def main(argv: list[str] | None = None) -> int:
                 project_root=proj, explicit=explicit_g, profile_store_root=_profile_tracekb_root(), include_local=True,
             )
             if not gdirs:
-                _emit({"ok": False, "error": "GRAPH_NOT_FOUND", "detail": "No context graph found (set --graph, RDS_TRACEKB_GRAPH, RDS_TRACEKB_ROOT, or initialize .rds/context_graph)"}, err=True)
+                _emit({
+                    "ok": False, "error": "GRAPH_NOT_FOUND",
+                    "detail": "No context graph found (set --graph, RDS_TRACEKB_GRAPH, RDS_TRACEKB_ROOT, or init .rds/context_graph)",
+                }, err=True)
                 return 2
             merged: list[dict[str, Any]] = []
             seen_keys: set[tuple[str, str]] = set()
@@ -463,9 +459,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         write_cmds = (
             "init", "record", "apply", "run", "add-node", "add-edge", "import-tracekb", "capture-link",
-            "ingest-run", "scan-project", "ingest-obelisk", "ingest-math-catalog",
+            "ingest-run", "scan-project", "ingest-obelisk", "ingest-math-catalog", *_BUS_WRITE_CMDS,
         )
         graph = _cg.ContextGraph(gdir, auto_init=(args.cmd in write_cmds), read_only=is_readonly)
+        if args.cmd in _BUS_CMDS:
+            is_cp = args.cmd == "checkpoint"
+            args.bus_cmd = ("checkpoint-save" if (is_cp and getattr(args, "goal", "")) else ("checkpoint-load" if is_cp else args.cmd))
+            _emit({"graph_root": str(gdir), **_cbus.handle_bus_cli(args, graph)})
+            return 0
         if args.cmd == "init":
             info = graph.init()
             _emit({"ok": True, "root": str(gdir), "init": info, "stats": graph.stats()})
@@ -629,21 +630,14 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"ok": True, "graph_root": str(gdir), **res})
             return 0
         if args.cmd == "capture-link":
-            if args.raw_file is not None:
-                raw_bytes = args.raw_file.read_bytes()
-            elif args.text is not None:
-                raw_bytes = args.text.encode("utf-8")
+            if args.raw_file is not None: raw_bytes = args.raw_file.read_bytes()
+            elif args.text is not None: raw_bytes = args.text.encode("utf-8")
             else:
                 _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "capture-link requires --file or --text"}, err=True)
                 return 2
-            derived_ids: list[str] = []
-            missing_der: list[str] = []
+            derived_ids, missing_der = [], []
             for dref in args.derived_from:
-                rid = _resolve_existing_node_id(graph, dref)
-                if rid is None:
-                    missing_der.append(dref)
-                else:
-                    derived_ids.append(rid)
+                (derived_ids.append(rid) if (rid := _resolve_existing_node_id(graph, dref)) is not None else missing_der.append(dref))
             if missing_der:
                 _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": missing_der}, err=True)
                 return 2
@@ -685,42 +679,32 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"ok": True, "graph_root": str(gdir), **res})
             return 0
         if args.cmd == "ingest-obelisk":
-            sessions: list[dict[str, Any]] = []
             if args.sessions_json is not None:
                 decoded = json.loads(args.sessions_json)
-                sessions = decoded if isinstance(decoded, list) else ([decoded] if isinstance(decoded, dict) else [])
             else:
-                src_p = args.source_file or (Path(args.source) if args.source else None)
-                if src_p is None:
+                if (src_p := args.source_file or (Path(args.source) if args.source else None)) is None:
                     _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "ingest-obelisk requires <source>, --file, or --sessions-json"}, err=True)
                     return 2
                 raw_txt = src_p.expanduser().resolve().read_text(encoding="utf-8-sig").strip()
-                if raw_txt.startswith("[") or raw_txt.startswith("{"):
-                    try:
-                        decoded = json.loads(raw_txt)
-                        sessions = decoded if isinstance(decoded, list) else ([decoded] if isinstance(decoded, dict) else [])
-                    except json.JSONDecodeError:
-                        sessions = [json.loads(ln) for ln in raw_txt.split("\n") if ln.strip()]
-                else:
-                    sessions = [json.loads(ln) for ln in raw_txt.split("\n") if ln.strip()]
-            res = _ci.ingest_obelisk_sessions(graph, sessions)
-            _emit({"ok": True, "graph_root": str(gdir), **res})
+                try:
+                    decoded = json.loads(raw_txt) if raw_txt.startswith(("[", "{")) else [json.loads(ln) for ln in raw_txt.split("\n") if ln.strip()]
+                except json.JSONDecodeError:
+                    decoded = [json.loads(ln) for ln in raw_txt.split("\n") if ln.strip()]
+            sessions = decoded if isinstance(decoded, list) else ([decoded] if isinstance(decoded, dict) else [])
+            _emit({"ok": True, "graph_root": str(gdir), **_ci.ingest_obelisk_sessions(graph, sessions)})
             return 0
         if args.cmd == "challenge":
             items = _cl.generate_challenge_prompts(graph, snapshot=snap)
             _emit({"ok": True, "graph_root": str(gdir), "snapshot": snap, "count": len(items), "challenges": items}, text_cmd=text_cmd)
             return 0
         if args.cmd == "programme":
-            prog_raw = args.programme if args.programme is not None else args.programme_opt
-            if prog_raw is None:
+            if (prog_raw := args.programme if args.programme is not None else args.programme_opt) is None:
                 _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "programme requires <programme_node_id> or --node <id>"}, err=True)
                 return 2
-            pid = _resolve_existing_node_id(graph, prog_raw, snapshot=snap)
-            if pid is None:
+            if (pid := _resolve_existing_node_id(graph, prog_raw, snapshot=snap)) is None:
                 _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": [prog_raw]}, err=True)
                 return 2
-            res = _cl.evaluate_programme_health(graph, pid, snapshot=snap)
-            _emit({"ok": True, **res}, text_cmd=text_cmd)
+            _emit({"ok": True, **_cl.evaluate_programme_health(graph, pid, snapshot=snap)}, text_cmd=text_cmd)
             return 0
         if args.cmd == "ingest-math-catalog":
             res = _can.ingest_math_tool_catalog(graph, Path(args.catalog).expanduser().resolve(), catalog_tag=args.tag)
@@ -767,7 +751,8 @@ def main(argv: list[str] | None = None) -> int:
             elif args.client == "agy":
                 print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": res["rendered"]}}]} if res["rendered"] else {}, ensure_ascii=False))
             elif args.client == "claude":
-                print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": res["rendered"]}} if res["rendered"] else {}, ensure_ascii=False))
+                hook_out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": res["rendered"]}} if res["rendered"] else {}
+                print(json.dumps(hook_out, ensure_ascii=False))
             else:
                 sys.stdout.write(res["rendered"])
             return 0
@@ -800,15 +785,19 @@ def main(argv: list[str] | None = None) -> int:
             if not (claim_ref or args.depends or spec_ref):
                 _emit({"ok": False, "error": "CLI_USAGE_ERROR", "detail": "run requires at least one of --claim, --depends, or --spec"}, err=True)
                 return 2
-            cid, dep_ids, spec_id, missing_r = "", [], "", []
+            cid, dep_ids, spec_id, missing_r, inline_claim_txt, claim_created = "", [], "", [], "", False
             if claim_ref:
-                if (cid_r := _resolve_existing_node_id(graph, claim_ref)) is None:
-                    missing_r.append(claim_ref)
-                elif _clb.FastLabeler(graph).describe(cid_r).get("untrusted"):
-                    _emit({"ok": False, "error": "UNTRUSTED_CLAIM_FORBIDDEN", "claim_id": cid_r}, err=True)
-                    return 2
-                else:
+                if (cid_r := _resolve_existing_node_id(graph, claim_ref)) is not None:
+                    if _clb.FastLabeler(graph).describe(cid_r).get("untrusted"):
+                        _emit({"ok": False, "error": "UNTRUSTED_CLAIM_FORBIDDEN", "claim_id": cid_r}, err=True)
+                        return 2
                     cid = cid_r
+                elif not claim_ref.startswith("@") and (" " in claim_ref or claim_ref.lower().startswith("new:")):
+                    inline_claim_txt = claim_ref[4:].strip() if claim_ref.lower().startswith("new:") else claim_ref
+                    if not inline_claim_txt:
+                        missing_r.append(claim_ref)
+                else:
+                    missing_r.append(claim_ref)
             for dref in args.depends:
                 (dep_ids.append(did) if (did := _resolve_existing_node_id(graph, dref)) is not None else missing_r.append(dref))
             if spec_ref:
@@ -818,6 +807,10 @@ def main(argv: list[str] | None = None) -> int:
                     spec_id = sid
             if missing_r:
                 _emit({"ok": False, "error": "NODE_NOT_FOUND", "missing": missing_r}, err=True)
+                return 2
+            req_par = bool(args.require_parent) or (os.environ.get("RDS_GRAPH_REQUIRE_PARENT", "").strip().lower() in ("1", "true", "yes"))
+            if req_par and not (cid or dep_ids or spec_id):
+                _emit({"ok": False, "error": "RUN_MISSING_PARENT_EDGE", "detail": "--require-parent requires an existing --claim, --depends, or --spec node"}, err=True)
                 return 2
             proj_name = str(args.project or rcpt_obj.get("project") or "").strip() or (Path(_ws.discover_workspace()["project_root"]).name or "global")
             git_head = str(rcpt_obj.get("git_head") or rcpt_obj.get("commit_sha") or "").strip()[:40]
@@ -835,7 +828,11 @@ def main(argv: list[str] | None = None) -> int:
                     except ValueError: pass
                 return str(v).strip()
             def _clean_m(src: dict[str, Any]) -> dict[str, Any]:
-                return {str(k): v for k, v in src.items() if str(k) not in ("untrusted_data", "external_status") and not (isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)))}
+                return {
+                    str(k): v for k, v in src.items()
+                    if str(k) not in ("untrusted_data", "external_status")
+                    and not (isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)))
+                }
             metrics, out_txt, err_txt = {}, "", ""
             if has_rcpt:
                 rc, elapsed_ms = int(rcpt_obj.get("returncode", 0)), float(rcpt_obj.get("elapsed_ms", 0.0))
@@ -856,7 +853,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 cmd_disp, t0 = (" ".join(args.argv) if has_argv else str(args.run_cmd).strip()), time.perf_counter()
                 try:
-                    proc = subprocess.run(args.argv if has_argv else str(args.run_cmd), shell=not has_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=max(1, int(args.timeout)))
+                    proc = subprocess.run(
+                        args.argv if has_argv else str(args.run_cmd), shell=not has_argv, capture_output=True,
+                        text=True, encoding="utf-8", errors="replace", timeout=max(1, int(args.timeout)),
+                    )
                     rc, out_txt, err_txt = int(proc.returncode), proc.stdout or "", proc.stderr or ""
                 except subprocess.TimeoutExpired:
                     rc, out_txt, err_txt = 124, "", f"TIMEOUT_EXPIRED:{args.timeout}s"
@@ -879,14 +879,25 @@ def main(argv: list[str] | None = None) -> int:
                     rel_role = "supports"
                 elif v_raw in ("fail", "failed", "reject", "rejected", "refute", "refuted") or (not v_raw and metrics.get("passed") is False):
                     rel_role = "refutes"
+            env_sha = hashlib.sha256(f"{sys.version_info[:3]}|{sys.platform}|{Path.cwd()}".encode("utf-8", errors="replace")).hexdigest()[:16]
             r_pay: dict[str, Any] = {
                 "kind": "run", "status": ("pass" if (rc == 0 and rel_role) else "open"), "project": proj_name,
                 "text": f"run({rel_role or ('ERR rc=' + str(rc) if rc else 'unvoted')}) {cmd_disp[:80]}",
                 "cmd": cmd_disp[:240], "returncode": rc, "elapsed_ms": elapsed_ms, "git_head": git_head,
+                "op": "graph.run", "code_sha": git_head, "env_sha": env_sha, "wall_ms": elapsed_ms, "exit": rc,
                 **({"metrics": metrics} if metrics else {}), **({"split_hash": sh_val} if sh_val else {}), **({"budget": bg_val} if bg_val else {}),
             }
             with graph.batch():
-                rnd = graph.add_node(logical_id=f"run:{proj_name}:{hashlib.sha256(f'{cid}:{cmd_disp}:{time.time_ns()}'.encode()).hexdigest()[:12]}", payload=r_pay, tags=("run", f"project:{proj_name}"))
+                if inline_claim_txt and not cid:
+                    clid = f"claim:{proj_name}:{hashlib.sha256(inline_claim_txt.encode('utf-8')).hexdigest()[:12]}"
+                    if prev_c := graph.get_nodes_by_logical_id(clid):
+                        cid = prev_c[-1].id
+                    else:
+                        cpay = {"kind": "claim", "status": "open", "text": inline_claim_txt, "title": inline_claim_txt[:90], "project": proj_name}
+                        cid = graph.add_node(logical_id=clid, payload=cpay, tags=("claim", f"project:{proj_name}")).id
+                        claim_created = True
+                r_lid = f"run:{proj_name}:{hashlib.sha256(f'{cid}:{cmd_disp}:{time.time_ns()}'.encode()).hexdigest()[:12]}"
+                rnd = graph.add_node(logical_id=r_lid, payload=r_pay, tags=("run", f"project:{proj_name}"))
                 if cid:
                     graph.add_edge(rnd.id, cid, "derived_from" if rel_role else "used", role=rel_role or "target")
                 for did in dict.fromkeys(dep_ids):
@@ -897,9 +908,10 @@ def main(argv: list[str] | None = None) -> int:
             run_eff, claim_eff = (eff_map.get(rnd.id) or ("VALID", ""))[0], ((eff_map.get(cid) or ("", ""))[0] if cid else "")
             if args.json:
                 _emit({
-                    "ok": rc == 0, "graph_root": str(gdir), "run_id": rnd.id, "claim_id": cid, "relation": rel_role or "unvoted",
-                    "returncode": rc, "elapsed_ms": elapsed_ms, "git_head": git_head, "metrics": metrics,
-                    "run_effective_state": run_eff, "claim_effective_state": claim_eff, "claim_taint_root": (eff_map.get(cid) or ("", ""))[1] if cid else "",
+                    "ok": rc == 0, "graph_root": str(gdir), "run_id": rnd.id, "claim_id": cid, "claim_created": claim_created,
+                    "relation": rel_role or "unvoted", "returncode": rc, "elapsed_ms": elapsed_ms, "git_head": git_head,
+                    "metrics": metrics, "run_effective_state": run_eff, "claim_effective_state": claim_eff,
+                    "claim_taint_root": (eff_map.get(cid) or ("", ""))[1] if cid else "",
                     "stdout_tail": out_txt.strip()[-400:], "stderr_tail": err_txt.strip()[-240:],
                 })
             else:
@@ -921,14 +933,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "audit":
             explicit_a = bool(args.assessment)
             if explicit_a:
-                resolved_aids: list[str] = []
-                missing_aids: list[str] = []
+                resolved_aids, missing_aids = [], []
                 for a in args.assessment:
-                    rid = _resolve_existing_node_id(graph, a, snapshot=snap)
-                    if rid is None:
-                        missing_aids.append(a)
-                    else:
-                        resolved_aids.append(rid)
+                    (resolved_aids.append(rid) if (rid := _resolve_existing_node_id(graph, a, snapshot=snap)) is not None else missing_aids.append(a))
                 if missing_aids:
                     _emit({"ok": False, "error": "ASSESSMENT_NOT_FOUND", "missing": missing_aids}, err=True)
                     return 2
@@ -939,11 +946,10 @@ def main(argv: list[str] | None = None) -> int:
             unlinked = [e for e in all_evals if e["status"] == "UNLINKED_STUB"]
             linked = [e for e in all_evals if e["status"] != "UNLINKED_STUB"]
             shown = all_evals if (explicit_a or args.include_unlinked) else linked
-            counts = Counter(e["status"] for e in shown)
             _emit({
                 "ok": True, "graph_root": str(gdir), "snapshot": snap,
                 "assessment_count": len(shown), "linked_assessment_count": len(linked),
-                "unlinked_stub_count": len(unlinked), "status_counts": dict(sorted(counts.items())),
+                "unlinked_stub_count": len(unlinked), "status_counts": dict(sorted(Counter(e["status"] for e in shown).items())),
                 "failed_assessment_ids": failed_ids, "hitting_sets": hitting, "assessments": shown,
             }, text_cmd=text_cmd)
             return 0
@@ -952,12 +958,7 @@ def main(argv: list[str] | None = None) -> int:
             lbl = _clb.FastLabeler(graph, snapshot=snap)
             hit_dicts = [dict(h.to_dict() if hasattr(h, "to_dict") else h) for h in hits]
             lbl.prefetch([str(hd.get("id") or "") for hd in hit_dicts])
-            ser: list[dict[str, Any]] = []
-            for hd in hit_dicts:
-                desc = lbl.describe(str(hd.get("id") or ""))
-                hd["label"] = desc["label"]
-                hd["untrusted"] = desc["untrusted"]
-                ser.append(hd)
+            ser = [{**hd, "label": (d := lbl.describe(str(hd.get("id") or "")))["label"], "untrusted": d["untrusted"]} for hd in hit_dicts]
             _emit({"ok": True, "query": args.query, "count": len(ser), "hits": ser}, text_cmd=text_cmd)
             return 0
         if args.cmd == "pin":
@@ -968,8 +969,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"ok": bool(res.get("ok")), **res}, text_cmd=text_cmd)
             return 0 if res.get("ok") else 1
         if args.cmd == "rebuild-index":
-            res = graph.rebuild_index()
-            _emit({"ok": True, "graph_root": str(gdir), "rebuilt": res})
+            _emit({"ok": True, "graph_root": str(gdir), "rebuilt": graph.rebuild_index()})
             return 0
     except (PermissionError, FileNotFoundError, OSError, sqlite3.OperationalError) as exc:
         if is_readonly and (

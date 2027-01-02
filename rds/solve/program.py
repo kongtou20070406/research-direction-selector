@@ -278,14 +278,11 @@ def resolve_spec_metadata(run_spec: Path | str | dict | None, *, verify_fn: Call
                 return False, {"errors": list(ver.get("errors") or ["run_spec verification failed"])}
             spec_payload = ver.get("payload") if isinstance(ver.get("payload"), dict) else {}
         elif isinstance(run_spec, dict):
-            if "ok" in run_spec:
-                if run_spec.get("ok") is not True or not isinstance(run_spec.get("payload"), dict):
-                    return False, {"errors": list(run_spec.get("errors") or ["invalid run_spec envelope"])}
-                spec_payload = run_spec["payload"]
-            elif "payload" in run_spec and not isinstance(run_spec.get("payload"), dict):
-                return False, {"errors": ["invalid run_spec payload (must be dict)"]}
-            else:
-                spec_payload = run_spec.get("payload") if ("payload" in run_spec and "schema" not in run_spec and "degraded_from" not in run_spec and "stage" not in run_spec and isinstance(run_spec.get("payload"), dict)) else run_spec
+            if "ok" not in run_spec:
+                return False, {"errors": ["unsealed_run_spec_dict_forbidden"]}
+            if run_spec.get("ok") is not True or not isinstance(run_spec.get("payload"), dict):
+                return False, {"errors": list(run_spec.get("errors") or ["invalid run_spec envelope"])}
+            spec_payload = run_spec["payload"]
         else:
             raise ValueError("run_spec must be Path, dict, or None")
     rt_stage, sp_stage = normalize_eval_stage(stage), normalize_eval_stage(spec_payload.get("stage"))
@@ -312,15 +309,15 @@ def _emit_program_graph_event(
     status: str = "open",
     outcome: str = "",
     spec_path: Path | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Fail-open 0-LLM hook: append 1 thin semantic edge ONLY when `<repo_root>/.rds/context_graph/nodes.jsonl` exists."""
     if not repo_root or not str(proposition or "").strip():
-        return
+        return {"ok": True, "skipped": True}
     try:
         root = Path(repo_root).expanduser().resolve()
         gdir = next((cand for cand in (root / ".rds" / "context_graph", root / ".rds" / "graph") if (cand / "nodes.jsonl").is_file()), None)
         if gdir is None:
-            return
+            return {"ok": True, "skipped": True}
         from rds.memory import ctx_graph as _cg
         from rds.memory import ctx_ingest as _ci
 
@@ -360,8 +357,9 @@ def _emit_program_graph_event(
                     tags=("assessment", f"project:{proj_name}"),
                 )
                 _ci._add_edge_once(graph, a_node.id, prop_node.id, "used", role="target")  # noqa: SLF001
-    except Exception:
-        return
+        return {"ok": True}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"}
 
 
 def calibrate_result(
@@ -388,16 +386,36 @@ def calibrate_result(
     if unmatched_stabilizers:
         return _out("unproven", met_pass_line is True, "unmatched_stabilizers", "confounded_stabilizers_no_causal_verdict", "align_unrelated_stabilizers_before_judging")
     if hit_falsify_line:
-        res_f = _out("falsified", False, None, "isolated_mechanism_falsified" if meta["stage"] == "mechanism_isolation" else "falsified_record_dead_end", "diagnose_mechanism_or_split_leaf" if meta["stage"] == "mechanism_isolation" else "prune_and_split_alternative")
-        _emit_program_graph_event(meta.get("repo_root"), event="calibrate", proposition=meta.get("proposition", ""), run_id=meta.get("run_id", ""), status="falsified", outcome="REJECT", text=f"Program falsified {meta.get('proposition', '')} ({res_f['claim_ceiling']})")
+        res_f = _out(
+            "falsified", False, None,
+            "isolated_mechanism_falsified" if meta["stage"] == "mechanism_isolation" else "falsified_record_dead_end",
+            "diagnose_mechanism_or_split_leaf" if meta["stage"] == "mechanism_isolation" else "prune_and_split_alternative",
+        )
+        ev_f = _emit_program_graph_event(
+            meta.get("repo_root"), event="calibrate", proposition=meta.get("proposition", ""),
+            run_id=meta.get("run_id", ""), status="falsified", outcome="REJECT",
+            text=f"Program falsified {meta.get('proposition', '')} ({res_f['claim_ceiling']})",
+        )
+        if not ev_f.get("ok"):
+            res_f["graph_event_error"] = ev_f.get("error", "unknown")
         return res_f
     if met_pass_line is None:
         return _out("unproven", False, "untested", "inconclusive_no_verdict", "run_minimal_diagnostic_probe")
     if met_pass_line is True:
         if missing_diag:
             return _out("unproven", True, "untested", "preliminary_signal_pending_attribution", "run_minimal_diagnostic_probe")
-        res_c = _out("confirmed", True, None, "mechanism_bottleneck_broken_pending_integration" if meta["stage"] == "mechanism_isolation" else "full_causal_claim", "proceed_to_system_integration" if meta["stage"] == "mechanism_isolation" else "lock_asset_and_rollup", diag=[])
-        _emit_program_graph_event(meta.get("repo_root"), event="calibrate", proposition=meta.get("proposition", ""), run_id=meta.get("run_id", ""), status="confirmed", outcome="SUPPORT", text=f"Program confirmed {meta.get('proposition', '')} ({res_c['claim_ceiling']})")
+        res_c = _out(
+            "confirmed", True, None,
+            "mechanism_bottleneck_broken_pending_integration" if meta["stage"] == "mechanism_isolation" else "full_causal_claim",
+            "proceed_to_system_integration" if meta["stage"] == "mechanism_isolation" else "lock_asset_and_rollup", diag=[],
+        )
+        ev_c = _emit_program_graph_event(
+            meta.get("repo_root"), event="calibrate", proposition=meta.get("proposition", ""),
+            run_id=meta.get("run_id", ""), status="confirmed", outcome="SUPPORT",
+            text=f"Program confirmed {meta.get('proposition', '')} ({res_c['claim_ceiling']})",
+        )
+        if not ev_c.get("ok"):
+            res_c["graph_event_error"] = ev_c.get("error", "unknown")
         return res_c
     return _out("unproven", False, "neither_pass_nor_falsify_line_crossed", "no_directional_claim", "run_minimal_diagnostic_probe")
 
@@ -469,12 +487,15 @@ def seal_run_spec(
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(blob)
     sha_path.write_text(digest + "\n", encoding="utf-8", newline="\n")
-    _emit_program_graph_event(
+    ev_s = _emit_program_graph_event(
         root, event="seal_run", proposition=proposition, run_id=run_id,
         text=f"[{proposition}] {run_id}: pass={pass_line.strip()} | falsify={falsify_line.strip()}",
         spec_path=spec_path,
     )
-    return {"ok": True, "spec": str(spec_path), "sha256": digest, "payload": payload}
+    out_s: dict[str, Any] = {"ok": True, "spec": str(spec_path), "sha256": digest, "payload": payload}
+    if not ev_s.get("ok"):
+        out_s["graph_event_error"] = ev_s.get("error", "unknown")
+    return out_s
 
 
 def _locate_eval_file(rel: str, *, spec_dir: Path, root: Path | None) -> Path | None:
@@ -520,11 +541,14 @@ def verify_run_spec(out_dir_or_spec: Path, *, root: Path | None = None) -> dict[
             parts.append(f"{rel}:{cur_h}")
             if cur_h != exp_s:
                 errors.append(f"sealed eval_file tampered: {rel}")
-        if len(parts) == len(eval_files) and payload.get("eval_hash"):
-            exp_c = str(payload["eval_hash"])
-            cur_c = hashlib.sha256("+".join(sorted(parts)).encode("utf-8")).hexdigest()
-            if (cur_c[: len(exp_c)] if len(exp_c) in (16, 64) else cur_c) != exp_c:
-                errors.append("sealed eval_hash mismatch")
+        if len(parts) == len(eval_files):
+            exp_c = str(payload.get("eval_hash") or "").strip()
+            if not exp_c:
+                errors.append("missing eval_hash for sealed eval_files")
+            else:
+                cur_c = hashlib.sha256("+".join(sorted(parts)).encode("utf-8")).hexdigest()
+                if (cur_c[: len(exp_c)] if len(exp_c) in (16, 64) else cur_c) != exp_c:
+                    errors.append("sealed eval_hash mismatch")
     return {"ok": not errors, "sha256": actual, "payload": payload, "errors": errors}
 
 

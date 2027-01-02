@@ -915,6 +915,12 @@ def compile_working_context_pack(
         e_sql, e_p = (" AND seq <= ?", (e_cut,)) if e_cut is not None else ("", ())
         if has_tms and n_cut is None:
             seeds.extend(str(r[0]) for r in conn.execute("SELECT id FROM node_meta WHERE effective_state IN ('MISMATCH','REOPENED','TAINTED','REFUTED','DISPUTED') ORDER BY seq DESC LIMIT 4"))
+        elif has_tms and n_cut is not None:
+            sn_eff = _cidx.fetch_effective_states(conn, None, n_cut=n_cut, e_cut=e_cut)
+            al_set = ("MISMATCH", "REOPENED", "TAINTED", "REFUTED", "DISPUTED")
+            al_p = {s: i for i, s in enumerate(al_set)}
+            al_ids = [nid for nid, (st, _) in sn_eff.items() if st in al_p]
+            seeds.extend(sorted(al_ids, key=lambda x: (al_p[sn_eff[x][0]], x))[:4])
         if indexed:
             seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM node_meta WHERE kind IN ('dead','dead_end') {n_sql} ORDER BY seq DESC LIMIT 4", n_p))
             seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM node_meta WHERE untrusted = 0 AND (formal_verified = 1 OR status IN ('pass','passed','verified','confirmed','proved','已验证')) {n_sql} ORDER BY seq DESC LIMIT 4", n_p))
@@ -968,7 +974,7 @@ def compile_working_context_pack(
         elif not is_untr and eff == "VALID" and (st in ver_st or mm.get("formal_verified") or (kind in ("spec", "dec", "decision", "hard_core", "heuristic") and st not in open_st)):
             sec, key = "VERIFIED_EVIDENCE", (0 if (mm.get("formal_verified") or st in ver_st) else 1, -seq, nid)
         else:
-            prio = 0 if kind in ("gap", "open_gap") else (1 if kind in ("asm", "assumption") else 2)
+            prio = 0 if (eff == "SCOPED_BOUNDARY" or kind in ("gap", "open_gap")) else (1 if kind in ("asm", "assumption") else 2)
             sec, key = "OPEN_FRONTIER", (prio, -seq, nid)
         buckets[sec].append(key); sec_of[nid] = sec
     hdr = f'// rds.ctx_line.v1 pack task="{task_clean.replace(chr(34), chr(39))}" budget={eff_budget}'
@@ -979,14 +985,9 @@ def compile_working_context_pack(
     sec_spec = [(s, [nid for _, _, nid in sorted(buckets[s])[: (12 if non_empty_cnt == 1 else cap)]]) for s, cap in sec_caps if buckets[s]]
     body, emitted = _cline.render_ctx_sections(graph, sec_spec, max_tokens=rem_tok, labeler=lbl, effective_states=eff_states, snapshot=snapshot)
     rendered = ((hdr + "\n" + body) if (hdr_tok < eff_budget and body) else (body or (hdr if hdr_tok <= eff_budget else ""))).rstrip()
-    if rendered:
-        rendered += "\n"
+    if rendered: rendered += "\n"
     sec_counts: dict[str, int] = {}
-    for nid in emitted:
-        s = sec_of.get(nid, "OPEN_FRONTIER")
-        sec_counts[s] = sec_counts.get(s, 0) + 1
-    return {
-        "schema": _cline.CTX_SCHEMA, "task": task_clean, "budget": eff_budget,
-        "estimated_tokens": _est_tokens(rendered), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        "node_count": len(emitted), "sections": sec_counts, "node_ids": emitted, "rendered": rendered,
-    }
+    for nid in emitted: s = sec_of.get(nid, "OPEN_FRONTIER"); sec_counts[s] = sec_counts.get(s, 0) + 1
+    return {"schema": _cline.CTX_SCHEMA, "task": task_clean, "budget": eff_budget,
+            "estimated_tokens": _est_tokens(rendered), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "node_count": len(emitted), "sections": sec_counts, "node_ids": emitted, "rendered": rendered}

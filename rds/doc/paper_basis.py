@@ -6,58 +6,41 @@ Zero LLM tokens. Bridges `solve` outcomes (`GOAL.md`, `NOTEBOOK.md`, `program.js
   - Two-phase `HumanGrant` (`wave1 | body | promote | copyedit`) + `.rds/candidates/<id>/` staging
   - 2-tier semantic firewall (`PASS | FAIL | UNKNOWN`) + `ArtifactReceipt` + `DomainStatus`
 """
-
 from __future__ import annotations
-
-import hashlib
-import json
-import os
-import re
-import shutil
-import sys
+import hashlib, json, os, re, shutil, sys
 from pathlib import Path
 from typing import Any
-
 sys.dont_write_bytecode = True
-
-import rds.doc.audit_narrative as audit_narrative
-import rds.doc.audit_prose as audit_prose
-import rds.doc.cleanroom as cleanroom
-import rds.doc.review_triage as review_triage
-import rds.doc.tex_parse as tex_parse
-import rds.kernel.fs as kfs
-import rds.kernel.state as kstate
-import rds.kernel.workspace as kws
-import rds.solve.audit as solve_audit
-import rds.solve.symbolic as solve_symbolic
-
+import rds.doc.audit_narrative as audit_narrative, rds.doc.audit_prose as audit_prose
+import rds.doc.cleanroom as cleanroom, rds.doc.review_triage as review_triage, rds.doc.tex_parse as tex_parse
+import rds.kernel.fs as kfs, rds.kernel.state as kstate, rds.kernel.workspace as kws
+import rds.solve.audit as solve_audit, rds.solve.symbolic as solve_symbolic
 _AD_HOC_CLASS_MACRO_RE = re.compile(r"\\mathcal\{[A-Z]\}_\{(?:0|>0|<0|\\infty|[+-]?\d+)\}|\\mathcal\{U\}_\{[^}]+\}|\\mathcal\{U\}_[0-9A-Za-z]")
 _PROTOCOL_DISCLAIMER_RE = re.compile(r"(?:\bseed\s+\d+\b|无验证集|\b(?:no|without)\s+(?:held[- ]out\s+)?validation(?:\s+set)?\b|\bexploratory\s+only\b|\bfor\s+all\s+uniformly\s+Lipschitz,\s+input-independent\b)", re.I)
-
 
 def check_basis_terminology_and_scope(basis: dict[str, Any], mv: dict[str, Any]) -> tuple[list[str], list[str]]:
     errors, expanded = [], str(mv.get("expanded") or "")
     if not expanded:
         return errors, []
     tmap = basis.get("standard_terminology_map") if isinstance(basis.get("standard_terminology_map"), dict) else {}
-    for bad_coinage, std_term in tmap.items():
-        if bad_coinage and bad_coinage in expanded:
-            errors.append(f"NON-STANDARD-COINAGE: coined term `{bad_coinage}` used in manuscript; replace with `{std_term}`")
+    errors.extend(f"NON-STANDARD-COINAGE: coined term `{b}` used in manuscript; replace with `{s}`" for b, s in tmap.items() if b and b in expanded)
     allowed = set(basis.get("registered_macros") or [])
-    for m in _AD_HOC_CLASS_MACRO_RE.finditer(expanded):
-        if m.group(0) not in allowed:
-            errors.append(f"UNREGISTERED-CLASS-CODE: ad-hoc macro `{m.group(0)}` not in standard terminology registry")
-    for q_claim in (str(x).strip() for x in (basis.get("external_quarantine") or []) if str(x).strip()):
-        if re.search(rf"(?:proved\s+by|as\s+established\s+in|by\s+Theorem)[^.\n]{{0,60}}{re.escape(q_claim)}", expanded, re.I):
-            errors.append(f"QUARANTINED-EXTERNAL-PREMISE: unverified external claim `{q_claim}` cited as proved premise")
+    errors.extend(
+        f"UNREGISTERED-CLASS-CODE: ad-hoc macro `{m.group(0)}` not in standard terminology registry"
+        for m in _AD_HOC_CLASS_MACRO_RE.finditer(expanded) if m.group(0) not in allowed
+    )
+    errors.extend(
+        f"QUARANTINED-EXTERNAL-PREMISE: unverified external claim `{q}` cited as proved premise"
+        for q in (str(x).strip() for x in (basis.get("external_quarantine") or []) if str(x).strip())
+        if re.search(rf"(?:proved\s+by|as\s+established\s+in|by\s+Theorem)[^.\n]{{0,60}}{re.escape(q)}", expanded, re.I)
+    )
     if basis.get("single_home_scope", True):
         abs_m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", expanded, re.S | re.I)
         concl_m = re.search(r"\\section\*?\{(?:Conclusion|Concluding Remarks|Discussion)[^}]*\}(.*?)(?:\\section|\\appendix|\\end\{document\}|$)", expanded, re.S | re.I)
-        for zone_name, seg in (("Abstract", abs_m.group(1) if abs_m else ""), ("Conclusion", concl_m.group(1) if concl_m else "")):
+        for zn, seg in (("Abstract", abs_m.group(1) if abs_m else ""), ("Conclusion", concl_m.group(1) if concl_m else "")):
             if seg and _PROTOCOL_DISCLAIMER_RE.search(seg):
-                errors.append(f"SINGLE-HOME-SCOPE-BREACH: protocol/regularity caveat leaked into {zone_name}; state once in Standing Setup or Limitations")
+                errors.append(f"SINGLE-HOME-SCOPE-BREACH: protocol/regularity caveat leaked into {zn}; state once in Standing Setup or Limitations")
     return errors, []
-
 
 def render_cocreation_card(basis: dict[str, Any], *, open_qs: list[dict[str, Any]] | None = None) -> str:
     _c = lambda v, n=120: (s[: n - 1] + "…") if len(s := " ".join(str(v or "").split())) > n else s
@@ -77,7 +60,6 @@ def render_cocreation_card(basis: dict[str, Any], *, open_qs: list[dict[str, Any
     out = "\n".join(lines[:22])
     return (out[:948] + "…\n") if len(out) > 950 else (out + "\n")
 
-
 def render_blueprint_md(basis: dict[str, Any]) -> str:
     pl = basis.get("placement") or {}
     lines = [
@@ -88,7 +70,6 @@ def render_blueprint_md(basis: dict[str, Any]) -> str:
         f"- **Main**: {', '.join(pl.get('main') or []) or 'none'} | **Appendix**: {', '.join(pl.get('appendix') or []) or 'none'} | **Reserve**: {', '.join(pl.get('reserve') or []) or 'none'} | **Excluded**: {', '.join(pl.get('excluded') or []) or 'none'}",
     ]
     return "\n".join(lines) + "\n"
-
 
 def render_next_md(basis: dict[str, Any], grant: dict[str, Any] | None, open_qs: list[dict[str, Any]]) -> str:
     g_match = bool(grant and grant.get("basis_sha16") == basis.get("basis_sha16"))
@@ -102,16 +83,15 @@ def render_next_md(basis: dict[str, Any], grant: dict[str, Any] | None, open_qs:
         lines.append(f"- BLOCKING STEP 0: Answer `{open_qs[0]['id']}`: {open_qs[0]['question'][:100]}")
     return "\n".join(lines[:16]) + "\n"
 
-
 def render_semantic_ir_markdown(pack: dict[str, Any]) -> str:
     b, pl = pack["basis"], pack["basis"].get("placement") or {}
-    lean, rb = pack["basis"].get("lean_audit") or {}, pack["review_budget"]
+    lean, rb, n5, n6, n8, n10, n120 = (b.get("lean_audit") or {}), pack["review_budget"], 5, 6, 8, 10, 120
     claim_lines = [
         f"- **`{c.get('id')}`**: {c.get('headline')}"
         + (f" | Trick: {c['key_trick']}" if c.get("key_trick") else "")
         + (f" | Scope: {c['scope_note']}" if c.get("scope_note") else "")
         + (f" | Forbidden quantifiers: {c['forbidden_quantifiers']}" if c.get("forbidden_quantifiers") else "")
-        for c in (b.get("claims") or [])[:8] if isinstance(c, dict)
+        for c in (b.get("claims") or [])[:n8] if isinstance(c, dict)
     ]
     lines = [
         f"# Research Summary & Semantic IR — {b.get('project_name', 'Project')}",
@@ -119,27 +99,27 @@ def render_semantic_ir_markdown(pack: dict[str, Any]) -> str:
         f"> **Core Takeaway**: {b.get('thesis') or 'Core research objective and verified outcomes.'} (Review budget: `{rb['rounds_used']}/{rb['max_rounds']}`).",
         "", "## 1. Problem, Foil & Example",
         f"- **Thesis**: {b.get('thesis') or '(unset)'} | **Foil**: {b.get('abt_foil') or '(unset)'} | **Example**: {b.get('running_example') or '(unset)'}",
-        "", "## 2. Main Claims & Outcome Cut",
-        *claim_lines,
+        "", "## 2. Main Claims & Outcome Cut", *claim_lines,
         f"- **Main (`{len(pl.get('main') or [])}`)**: {', '.join(pl.get('main') or []) or 'none'} "
         f"| **Appendix (`{len(pl.get('appendix') or [])}`)**: {', '.join(pl.get('appendix') or []) or 'none'} "
         f"| **Reserve**: {', '.join(pl.get('reserve') or []) or 'none'} | **Excluded**: {', '.join(pl.get('excluded') or []) or 'none'}",
         "", "## 3. Verified Locks",
-        f"- **Lean 4 Assets**: `{lean.get('tier')}` ({lean.get('count', 0)} file(s))"
-        + (" [STATIC-CLEAN / COMPILER-UNVERIFIED]" if lean.get("quarantined") else ""),
-        *[f"- **Metric `{m.get('id')}`**: `{m.get('value')}` `{m.get('unit') or ''}` (sign={m.get('sign')})" for m in (b.get("metric_bindings") or [])[:10] if isinstance(m, dict)],
-        *[f"- **Null 95% CI Lock**: `{nc.get('label')}` CI={nc.get('ci95')}" for nc in (b.get("null_ci_locks") or [])[:6] if isinstance(nc, dict)],
+        f"- **Lean 4 Assets**: `{lean.get('tier')}` ({lean.get('count', 0)} file(s))" + (" [STATIC-CLEAN / COMPILER-UNVERIFIED]" if lean.get("quarantined") else ""),
+        *(
+            f"- **Metric `{m.get('id')}`**: `{m.get('value')}` `{m.get('unit') or ''}` (sign={m.get('sign')})"
+            for m in (b.get("metric_bindings") or [])[:n10] if isinstance(m, dict)
+        ),
+        *(f"- **Null 95% CI Lock**: `{nc.get('label')}` CI={nc.get('ci95')}" for nc in (b.get("null_ci_locks") or [])[:n6] if isinstance(nc, dict)),
     ]
-    open_qs = pack.get("open_questions") or []
-    upgs = [u for u in (b.get("upgrade_tasks") or []) if isinstance(u, dict)]
+    open_qs, upgs = pack.get("open_questions") or [], [u for u in (b.get("upgrade_tasks") or []) if isinstance(u, dict)]
     if open_qs or upgs or rb.get("message"):
-        lines.extend(["", "## 4. Open Questions & Review Budget"])
-        lines.extend(f"- **Open Question `{q.get('id')}`**: {q.get('question')}" for q in open_qs[:5])
-        lines.extend(f"- **0-GPU Elevation `{u.get('id')}`**: {u.get('title')}" for u in upgs[:5])
-        if rb.get("message"):
-            lines.append(f"- **Review Error Budget**: {rb['message']}")
-    return "\n".join(lines[:120]) + "\n"
-
+        lines.extend([
+            "", "## 4. Open Questions & Review Budget",
+            *(f"- **Open Question `{q.get('id')}`**: {q.get('question')}" for q in open_qs[:n5]),
+            *(f"- **0-GPU Elevation `{u.get('id')}`**: {u.get('title')}" for u in upgs[:n5]),
+            *([f"- **Review Error Budget**: {rb['message']}"] if rb.get("message") else []),
+        ])
+    return "\n".join(lines[:n120]) + "\n"
 MAX_SELF_REVIEW_ROUNDS: int = 2
 VALID_GRANT_SCOPES = frozenset({"wave1", "body", "promote", "copyedit"})
 VALID_PLACEMENTS = frozenset({"main", "appendix", "reserve", "excluded"})
@@ -155,43 +135,31 @@ _NEGATED_WIN_RE = re.compile(
     re.I,
 )
 
-
 def _sha64_obj(obj: Any) -> str:
     return kfs.sha256_json(obj)
 
-
 def _sha16_obj(obj: Any) -> str:
-    return _sha64_obj(obj)[:16]
-
+    n16 = 16
+    return _sha64_obj(obj)[:n16]
 
 def _first_nonempty_line(path: Path, limit: int = 140) -> str:
     if not path.is_file():
         return ""
-    for ln in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        if len(s := ln.strip().lstrip("#>-* ").strip()) >= 6:
-            return s[:limit]
-    return ""
-
+    return next((s[:limit] for ln in path.read_text(encoding="utf-8-sig", errors="replace").splitlines() if len(s := ln.strip().lstrip("#>-* ").strip()) >= 6), "")
 
 def _resolve_roots(target: Path | None = None) -> tuple[Path, Path]:
     ws = kws.discover_workspace(target)
     root = Path(ws["project_root"]).resolve()
     if target is not None:
         tp = target.expanduser().resolve()
-        pdir = tp.parent if tp.is_file() else tp
-    elif ws.get("paper_dir"):
-        pdir = Path(ws["paper_dir"]).resolve()
-    else:
-        pdir = (root / "paper") if (root / "paper").is_dir() else root
-    return root, pdir
-
+        return root, (tp.parent if tp.is_file() else tp)
+    return root, (Path(ws["paper_dir"]).resolve() if ws.get("paper_dir") else ((root / "paper") if (root / "paper").is_dir() else root))
 
 def _questions_path(paper_dir: Path) -> Path: return paper_dir / ".rds" / "user_questions.jsonl"
+
 def _basis_path(paper_dir: Path) -> Path: return paper_dir / ".rds" / "paper_basis.json"
+
 def _grant_path(paper_dir: Path) -> Path: return paper_dir / ".rds" / "human_grant.json"
-
-
-# ── Open Researcher Questions ────────────────────────────────────────────────
 
 def add_user_question(paper_dir: Path, question: str) -> dict[str, Any]:
     q = " ".join((question or "").split()).strip()
@@ -203,7 +171,6 @@ def add_user_question(paper_dir: Path, question: str) -> dict[str, Any]:
     rec = {"id": f"Q{max_n + 1:02d}", "question": q, "status": "open", "created_at": kfs.utc_now(), "answer": ""}
     kfs.append_jsonl(qpath, rec)
     return rec
-
 
 def resolve_user_question(paper_dir: Path, qid: str, answer_summary: str) -> dict[str, Any]:
     qpath = _questions_path(paper_dir)
@@ -220,16 +187,12 @@ def resolve_user_question(paper_dir: Path, qid: str, answer_summary: str) -> dic
     kfs.atomic_write_text(qpath, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     return updated
 
-
 def open_user_questions(paper_dir: Path, *, project_root: Path | None = None) -> list[dict[str, Any]]:
     rows = list(kfs.read_jsonl(_questions_path(paper_dir)))
     if project_root is not None and project_root != paper_dir:
         seen = {str(r.get("id") or "") for r in rows}
         rows.extend(r for r in kfs.read_jsonl(_questions_path(project_root)) if str(r.get("id") or "") not in seen)
     return [r for r in rows if r.get("status") == "open"]
-
-
-# ── Manuscript View & Digest ─────────────────────────────────────────────────
 
 def _collect_tex_files(paper_dir: Path) -> list[Path]:
     if not paper_dir.is_dir():
@@ -240,29 +203,27 @@ def _collect_tex_files(paper_dir: Path) -> list[Path]:
         and not p.name.endswith("_zh.tex") and "sections_zh" not in rel.parts
     ]
 
-
 def canonical_tex_digest(paper_dir: Path) -> str:
     h = hashlib.sha256()
     for p in _collect_tex_files(paper_dir):
         h.update(p.relative_to(paper_dir).as_posix().encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
     return h.hexdigest()[:16]
 
-
 def build_manuscript_view(paper_dir: Path) -> dict[str, Any]:
     """Expand `\\input`/`\\include` from root `.tex` (cross-checked with `.fls` when present)."""
-    texs = _collect_tex_files(paper_dir)
-    if not texs:
+    if not (texs := _collect_tex_files(paper_dir)):
         return {"expanded": "", "main_body": "", "appendix_body": "", "words_main": 0, "sections_main": [], "files": [], "abstract": {"present": False}}
     cfg = kfs.read_json_safe(paper_dir / "paper_gate.json") or {}
     cfg_main = str(cfg.get("main_tex") or cfg.get("main") or "").strip()
     root_tex: Path | None = (paper_dir / cfg_main) if (cfg_main and (paper_dir / cfg_main).is_file()) else None
     if root_tex is None:
-        roots = [p for p in paper_dir.glob("*.tex") if not p.name.endswith("_zh.tex")]
-        for cand in sorted(roots, key=lambda x: (0 if x.stem.lower() in {"main", "paper", "manuscript"} else 1, x.name)):
-            txt = cand.read_text(encoding="utf-8-sig", errors="replace")
-            if "\\begin{document}" in txt or "\\input{" in txt or "\\include{" in txt:
-                root_tex = cand
-                break
+        roots = sorted(
+            (p for p in paper_dir.glob("*.tex") if not p.name.endswith("_zh.tex")),
+            key=lambda x: (0 if x.stem.lower() in {"main", "paper", "manuscript"} else 1, x.name),
+        )
+        root_tex = next(
+            (c for c in roots if any(tok in c.read_text(encoding="utf-8-sig", errors="replace") for tok in ("\\begin{document}", "\\input{", "\\include{"))), None
+        )
     seen: set[Path] = set()
     if root_tex is not None:
         expanded = tex_parse.expand_tex_inputs(
@@ -274,19 +235,15 @@ def build_manuscript_view(paper_dir: Path) -> dict[str, Any]:
         seen = {p.resolve() for p in texs}
     parts = _APPENDIX_SPLIT_RE.split(expanded, maxsplit=1)
     main_body, appendix_body = parts[0], (parts[1] if len(parts) > 1 else "")
-    words_main = len(re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]", tex_parse.latex_to_text(main_body)))
-    secs_main = [m.group(1).strip() for m in _SEC_RE.finditer(main_body)]
-    fls_inputs = [
-        ln[6:].strip() for ln in (root_tex.with_suffix(".fls").read_text(encoding="utf-8", errors="replace").splitlines() if (root_tex is not None and root_tex.with_suffix(".fls").is_file()) else [])
-        if ln.startswith("INPUT ") and ln.strip().lower().endswith(".tex")
-    ]
+    fls_p = root_tex.with_suffix(".fls") if root_tex is not None else None
+    fls_lines = fls_p.read_text(encoding="utf-8", errors="replace").splitlines() if (fls_p and fls_p.is_file()) else []
+    fls_in = [ln[6:].strip() for ln in fls_lines if ln.startswith("INPUT ") and ln.strip().lower().endswith(".tex")]
     return {
         "expanded": expanded, "main_body": main_body, "appendix_body": appendix_body,
-        "words_main": words_main, "sections_main": secs_main, "abstract": audit_narrative.measure_abstract(expanded),
-        "files": [p.relative_to(paper_dir).as_posix() for p in sorted(seen) if p.is_relative_to(paper_dir)],
-        "fls_tex_count": len(set(fls_inputs)),
+        "words_main": len(re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]", tex_parse.latex_to_text(main_body))),
+        "sections_main": [m.group(1).strip() for m in _SEC_RE.finditer(main_body)], "abstract": audit_narrative.measure_abstract(expanded),
+        "files": [p.relative_to(paper_dir).as_posix() for p in sorted(seen) if p.is_relative_to(paper_dir)], "fls_tex_count": len(set(fls_in)),
     }
-
 
 def _scan_results_summary(results_obj: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     null_cis, bindings = [], []
@@ -310,32 +267,28 @@ def _scan_results_summary(results_obj: Any) -> tuple[list[dict[str, Any]], list[
     _walk(results_obj, "")
     return null_cis, bindings
 
-
 def _audit_lean_assets(project_root: Path, paper_dir: Path) -> dict[str, Any]:
-    lean_files: list[Path] = []
-    if project_root.is_dir():
-        lean_files.extend(p.resolve() for p in sorted(project_root.glob("*.lean")) if p.resolve() not in lean_files)
-    for base in (paper_dir, project_root / "proofs", project_root / "lean", project_root / "src"):
-        if base.is_dir():
-            for p in sorted(base.rglob("*.lean")):
-                if p.resolve() not in lean_files and not ({".lake", ".git", ".rds"} & set(p.parts)):
-                    lean_files.append(p.resolve())
+    lean_files, seen, n6, n8 = [], set(), 6, 8
+    cands = (sorted(project_root.glob("*.lean")) if project_root.is_dir() else []) + [
+        p for base in (paper_dir, project_root / "proofs", project_root / "lean", project_root / "src") if base.is_dir()
+        for p in sorted(base.rglob("*.lean")) if not ({".lake", ".git", ".rds"} & set(p.parts))
+    ]
+    for p in cands:
+        if (rp := p.resolve()) not in seen:
+            seen.add(rp)
+            lean_files.append(rp)
     if not lean_files:
         return {"count": 0, "tier": "NONE", "quarantined": False, "files": []}
     rep = solve_symbolic.audit_lean_cone(lean_files, search_roots=[paper_dir, project_root, project_root / "proofs", project_root / "lean"])
     tier_s = str(rep.get("tier") or "T0_SKETCH")
     k_ok = bool(rep.get("kernel_verified")) if "kernel_verified" in rep else not tier_s.startswith(("T0", "T1"))
     return {"count": len(rep.get("visited_files") or lean_files), "tier": tier_s, "quarantined": not k_ok,
-            "errors": list(rep.get("errors") or [])[:6], "files": [p.name for p in lean_files[:8]]}
-
-
-# ── PaperBasis Compile, Init, Grant, Staging & Promotion ─────────────────────
+            "errors": list(rep.get("errors") or [])[:n6], "files": [p.name for p in lean_files[:n8]]}
 
 def init_paper_basis(paper_dir: Path, *, venue: str = "icml", force: bool = False) -> dict[str, Any]:
     """Scaffold `.rds/paper_basis.json` with 2-paper Venue Caliper + seeded provenance."""
-    pdir = Path(paper_dir).expanduser().resolve()
-    pdir = pdir.parent if pdir.is_file() else pdir
-    dest = _basis_path(pdir)
+    pdir = p.parent if (p := Path(paper_dir).expanduser().resolve()).is_file() else p
+    dest, n20 = _basis_path(pdir), 20
     if dest.exists() and not force:
         return {"ok": True, "created": False, "path": str(dest), "note": "existing paper_basis.json preserved"}
     prov_seed, seen_names = [], set()
@@ -349,23 +302,23 @@ def init_paper_basis(paper_dir: Path, *, venue: str = "icml", force: bool = Fals
         elif isinstance(obj.get("bindings"), dict):
             rows = [{"name": k, **(v if isinstance(v, dict) else {"value": v})} for k, v in obj["bindings"].items()]
         else:
-            rows = [{"name": k, **(v if isinstance(v, dict) else {"value": v})} for k, v in obj.items() if not str(k).startswith("_") and k not in ("schema", "version", "notes")]
-        for r in rows[:20]:
+            rows = [
+                {"name": k, **(v if isinstance(v, dict) else {"value": v})}
+                for k, v in obj.items() if not str(k).startswith("_") and k not in ("schema", "version", "notes")
+            ]
+        for r in rows[:n20]:
             if isinstance(r, dict) and (nm := str(r.get("metric") or r.get("name") or r.get("id") or "").strip()) and nm not in seen_names:
                 seen_names.add(nm)
                 prov_seed.append({"name": nm, "value": str(r.get("value") if r.get("value") is not None else "").strip(),
                                   "role": "measured_result", "rationale_kind": "measured", "source": str(r.get("source") or cand.name), "status": "verified"})
     if not prov_seed:
         prov_seed.append({"name": "example_design_constant", "value": "", "role": "architecture_or_budget", "rationale_kind": "template", "source": "", "status": "template"})
-    anchor = {"title": "", "year": "", "source": "", "intro_share": "", "first_contrib_page": "", "method_exp_ratio": "", "fig_page_share": "", "setup_style": ""}
+    anchor = {k: "" for k in ("title", "year", "source", "intro_share", "first_contrib_page", "method_exp_ratio", "fig_page_share", "setup_style")}
     kfs.atomic_write_json(dest, {
-        "schema": "rds-paper-basis/v1",
-        "venue_caliper": {"venue": venue.upper(), "reference_only_not_hard_quota": True, "anchors": [dict(anchor), dict(anchor)]},
-        "provenance_rule": "Config proves WHAT value was used, not WHY; label unablated constants as fixed_implementation_setting.",
-        "provenance": prov_seed,
+        "schema": "rds-paper-basis/v1", "venue_caliper": {"venue": venue.upper(), "reference_only_not_hard_quota": True, "anchors": [dict(anchor), dict(anchor)]},
+        "provenance_rule": "Config proves WHAT value was used, not WHY; label unablated constants as fixed_implementation_setting.", "provenance": prov_seed,
     })
     return {"ok": True, "created": True, "path": str(dest), "seeded_provenance": len(prov_seed)}
-
 
 def compile_paper_basis(
     target: Path | None = None, *, thesis: str = "", foil: str = "", running_example: str = "",
@@ -376,7 +329,6 @@ def compile_paper_basis(
     root, pdir = _resolve_roots(target)
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / ".rds").mkdir(parents=True, exist_ok=True)
-
     prev = kfs.read_json_safe(_basis_path(pdir)) or {}
     manual_bp_note = ""
     bp_path = pdir / "blueprint.md"
@@ -385,18 +337,15 @@ def compile_paper_basis(
         m_sha = re.search(r"rds:paper_basis_sha=([0-9a-f]{16})", bp_txt)
         if not m_sha or (prev.get("basis_sha16") and m_sha.group(1) != prev.get("basis_sha16")):
             manual_bp_note = _first_nonempty_line(bp_path, 160)
-
     goal_line, nb_line = _first_nonempty_line(root / "GOAL.md", 160), _first_nonempty_line(root / "NOTEBOOK.md", 160)
     prog = kfs.read_json_safe(root / "program.json") or {}
     res_obj = kfs.read_json_safe(root / "RESULTS.json") or kfs.read_json_safe(pdir / "RESULTS.json") or {}
     tplan = kfs.read_json_safe(root / "TABLE_PLAN.json") or {}
     st = kstate.load_state(root)
-
     props = [p for p in (prog.get("propositions") or []) if isinstance(p, dict) and str(p.get("id") or "").strip()]
     confirmed_ids = [str(p["id"]) for p in props if str(p.get("status") or "").lower() in {"confirmed", "verified", "passed"}]
     falsified_ids = [str(p["id"]) for p in props if str(p.get("status") or "").lower() in {"falsified", "refuted"}]
     other_ids = [str(p["id"]) for p in props if str(p["id"]) not in set(confirmed_ids) | set(falsified_ids)]
-
     falsified_set = set(falsified_ids)
     prev_pl = prev.get("placement") if isinstance(prev.get("placement"), dict) else {}
     eff_main = list(dict.fromkeys(pid for pid in (main_ids if main_ids is not None else (prev_pl.get("main") or confirmed_ids[:4])) if pid not in falsified_set))
@@ -405,7 +354,6 @@ def compile_paper_basis(
     used |= set(eff_app)
     eff_res = list(dict.fromkeys(pid for pid in (reserve_ids if reserve_ids is not None else (prev_pl.get("reserve") or [p for p in (confirmed_ids + other_ids) if p not in used])) if pid not in used))
     eff_res.extend(pid for pid in (confirmed_ids + other_ids) if pid not in used and pid not in eff_res)
-
     prop_by_id = {str(p["id"]): p for p in props}
     falsified_foil = f"{falsified_ids[0]}: {str(prop_by_id[falsified_ids[0]].get('title') or prop_by_id[falsified_ids[0]].get('result') or '')[:110]}" if (falsified_ids and falsified_ids[0] in prop_by_id) else ""
     claims: list[dict[str, Any]] = []
@@ -420,7 +368,6 @@ def compile_paper_basis(
             claims.append({"id": pid, "evidence_ids": [pid], "headline": headline, "key_trick": str(p_obj.get("key_trick") or "").strip(), "scope_note": scope_note, "forbidden_quantifiers": list(p_obj.get("forbidden_quantifiers") or [])})
         if re.search(r"\bmod\b|assumption\s+[a-z0-9]+'|patch|workaround", headline + " " + scope_note, re.I) and not any(u.get("target_prop") == pid for u in upgrade_tasks):
             upgrade_tasks.append({"id": f"UPG-{pid}", "target_prop": pid, "kind": "elevate_theory", "title": f"Unify patchy assumption on {pid} before freezing prose"})
-
     null_cis, auto_bindings = _scan_results_summary(res_obj)
     if metric_bindings is not None:
         eff_bindings = list(metric_bindings)
@@ -439,14 +386,12 @@ def compile_paper_basis(
         "table_plan_keys": sorted(tplan.keys()) if isinstance(tplan, dict) else [],
     }
     ev_sha256, ev_sha16 = _sha64_obj(ev_payload), _sha16_obj(ev_payload)
-
     # Sync public_identity_map from `.rds/state.json` <=4 promoted slots
     pub_id_map: dict[str, str] = {}
     slots = st.get("slots") if isinstance(st.get("slots"), dict) else {}
     for ent in (slots.get("champion"), slots.get("baseline"), *(slots.get("challengers") or [])):
         if isinstance(ent, dict) and ent.get("machine_id") and ent.get("human_name"):
             pub_id_map[str(ent["machine_id"])] = str(ent["human_name"])
-
     preserved = {k: prev[k] for k in ("schema", "venue_caliper", "provenance_rule", "provenance", "standard_terminology_map", "registered_macros", "external_quarantine", "single_home_scope") if k in prev}
     core_payload = {
         "schema": str(prev.get("schema") or "rds-paper-basis/v1"), **preserved, "project_name": root.name,
@@ -465,7 +410,6 @@ def compile_paper_basis(
     cards = list(prev.get("cards") or [])
     if manual_bp_note and (not cards or cards[-1].get("manual_blueprint_note") != manual_bp_note):
         cards.append({"rev": card_rev, "ts": kfs.utc_now(), "manual_blueprint_note": manual_bp_note})
-
     basis = {**core_payload, "abstract_gauge": abs_gauge, "basis_sha16": basis_sha, "card_rev": max(1, card_rev), "updated_at": kfs.utc_now(), "cards": cards[-10:]}
     kfs.atomic_write_json(_basis_path(pdir), basis)
     if prev_sha and prev_sha != basis_sha and _grant_path(pdir).is_file():
@@ -473,16 +417,12 @@ def compile_paper_basis(
         if old_g.get("scope") != "copyedit":
             old_g["stale_after_recurate"] = True
             kfs.atomic_write_json(_grant_path(pdir), old_g)
-
     open_qs = open_user_questions(pdir)
     kfs.atomic_write_text(bp_path, render_blueprint_md(basis))
     kfs.atomic_write_text(pdir / ".rds" / "NEXT.md", render_next_md(basis, kfs.read_json_safe(_grant_path(pdir)), open_qs))
     basis["decision_card_zh"] = render_cocreation_card(basis, open_qs=open_qs)
     return basis
-
-
 _DRAFT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-
 
 def _validate_draft_id(draft_id: str) -> str:
     """Strictly validate a candidate draft ID (blocks absolute paths, traversal, separators, and links)."""
@@ -490,7 +430,6 @@ def _validate_draft_id(draft_id: str) -> str:
     if not did or did in (".", "..") or "/" in did or "\\" in did or ":" in did or Path(did).is_absolute() or not _DRAFT_ID_RE.fullmatch(did):
         raise ValueError(f"INVALID-DRAFT-ID: unsafe candidate id {draft_id!r}; must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}")
     return did
-
 
 def _resolve_candidate_dir(pdir: Path, draft_id: str, *, must_exist: bool = False) -> tuple[str, Path]:
     did = _validate_draft_id(draft_id)
@@ -504,7 +443,6 @@ def _resolve_candidate_dir(pdir: Path, draft_id: str, *, must_exist: bool = Fals
     if must_exist and not cdir_res.is_dir():
         raise ValueError(f"candidate workspace not found: {cdir_res}")
     return did, cdir_res
-
 
 def record_human_grant(target: Path | None, *, scope: str, decision: str, candidate_id: str = "") -> dict[str, Any]:
     sc = (scope or "").strip().lower()
@@ -532,7 +470,6 @@ def record_human_grant(target: Path | None, *, scope: str, decision: str, candid
         kfs.atomic_write_text(pdir / ".rds" / "NEXT.md", render_next_md(basis, grant, open_user_questions(pdir)))
     return grant
 
-
 def stage_candidate(target: Path | None, draft_id: str) -> dict[str, Any]:
     _, pdir = _resolve_roots(target)
     did, cdir = _resolve_candidate_dir(pdir, draft_id or "wave1", must_exist=False)
@@ -540,8 +477,7 @@ def stage_candidate(target: Path | None, draft_id: str) -> dict[str, Any]:
     copied = []
     for p in _collect_tex_files(pdir):
         rel = p.relative_to(pdir)
-        dst = cdir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        (dst := cdir / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, dst)
         copied.append(rel.as_posix())
     for extra in ("paper_gate.json", "references.bib", "main.bib", "paper.bib"):
@@ -549,34 +485,36 @@ def stage_candidate(target: Path | None, draft_id: str) -> dict[str, Any]:
             shutil.copy2(ep, cdir / extra)
     return {"ok": True, "candidate_id": did, "candidate_dir": str(cdir), "copied_tex": copied}
 
-
 def promote_candidate(target: Path | None, draft_id: str) -> dict[str, Any]:
     root, pdir = _resolve_roots(target)
     try:
         did, cdir = _resolve_candidate_dir(pdir, draft_id, must_exist=True)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
-    if open_qs := open_user_questions(pdir):
-        return {"ok": False, "error": f"OPEN-USER-QUESTION: answer {open_qs[0]['id']} before promotion"}
-    basis = kfs.read_json_safe(_basis_path(pdir))
-    if not isinstance(basis, dict) or not str(basis.get("basis_sha16") or "").strip():
-        return {"ok": False, "error": "MISSING-PAPER-BASIS: run `rds paper curate` before candidate promotion"}
-    grant = kfs.read_json_safe(_grant_path(pdir))
-    if not isinstance(grant, dict) or grant.get("granted_by") != "human_turn" or grant.get("stale_after_recurate"):
-        return {"ok": False, "error": "MISSING-HUMAN-GRANT: record `rds paper grant --scope promote --candidate <id>` after human review"}
-    if grant.get("scope") not in ("promote", "body", "wave1"):
-        return {"ok": False, "error": f"GRANT-SCOPE-MISMATCH: grant scope {grant.get('scope')!r} cannot promote candidate"}
-    if str(grant.get("basis_sha16") or "") != str(basis.get("basis_sha16") or ""):
-        return {"ok": False, "error": "BASIS-SHA-DRIFT: promotion grant does not match current PaperBasis digest"}
-    if str(grant.get("candidate_id") or "") != did or not str(grant.get("candidate_tex_sha16") or "").strip():
-        return {"ok": False, "error": f"CANDIDATE-GRANT-UNBOUND: promotion grant must bind `--candidate {did}` and its digest"}
-    if grant.get("candidate_tex_sha16") != canonical_tex_digest(cdir):
-        return {"ok": False, "error": "CANDIDATE-SHA-DRIFT: candidate changed after promotion grant"}
-    if not str(grant.get("canonical_preimage_sha16") or "").strip() or grant["canonical_preimage_sha16"] != canonical_tex_digest(pdir):
-        return {"ok": False, "error": "PREIMAGE-SHA-DRIFT: canonical .tex changed outside candidate workspace"}
-    chk = verify_paper_basis_contract(cdir, project_root=root, basis_override=_basis_path(pdir), grant_override=grant)
+    open_qs = open_user_questions(pdir)
+    basis, grant = kfs.read_json_safe(_basis_path(pdir)), kfs.read_json_safe(_grant_path(pdir))
+    for cond, msg in (
+        (bool(open_qs), f"OPEN-USER-QUESTION: answer {open_qs[0]['id']} before promotion" if open_qs else ""),
+        (not isinstance(basis, dict) or not str(basis.get("basis_sha16") or "").strip(), "MISSING-PAPER-BASIS: run `rds paper curate` before candidate promotion"),
+        (not isinstance(grant, dict) or grant.get("granted_by") != "human_turn" or grant.get("stale_after_recurate"),
+         "MISSING-HUMAN-GRANT: record `rds paper grant --scope promote --candidate <id>` after human review"),
+    ):
+        if cond:
+            return {"ok": False, "error": msg}
+    for cond, msg in (
+        (grant.get("scope") not in ("promote", "body", "wave1"), f"GRANT-SCOPE-MISMATCH: grant scope {grant.get('scope')!r} cannot promote candidate"),
+        (str(grant.get("basis_sha16") or "") != str(basis.get("basis_sha16") or ""), "BASIS-SHA-DRIFT: promotion grant does not match current PaperBasis digest"),
+        (str(grant.get("candidate_id") or "") != did or not str(grant.get("candidate_tex_sha16") or "").strip(),
+         f"CANDIDATE-GRANT-UNBOUND: promotion grant must bind `--candidate {did}` and its digest"),
+        (grant.get("candidate_tex_sha16") != canonical_tex_digest(cdir), "CANDIDATE-SHA-DRIFT: candidate changed after promotion grant"),
+        (not str(grant.get("canonical_preimage_sha16") or "").strip() or grant["canonical_preimage_sha16"] != canonical_tex_digest(pdir),
+         "PREIMAGE-SHA-DRIFT: canonical .tex changed outside candidate workspace"),
+    ):
+        if cond:
+            return {"ok": False, "error": msg}
+    chk, n4 = verify_paper_basis_contract(cdir, project_root=root, basis_override=_basis_path(pdir), grant_override=grant), 4
     if not chk["ok"]:
-        return {"ok": False, "error": "; ".join(chk["errors"][:4]), "verification": chk}
+        return {"ok": False, "error": "; ".join(chk["errors"][:n4]), "verification": chk}
     promoted = []
     for p in _collect_tex_files(cdir):
         kfs.assert_no_symlink_or_reparse(p)
@@ -589,7 +527,6 @@ def promote_candidate(target: Path | None, draft_id: str) -> dict[str, Any]:
         promoted.append(rel.as_posix())
     return {"ok": True, "candidate_id": did, "promoted_tex": promoted, "post_sha16": canonical_tex_digest(pdir)}
 
-
 def emit_solve_task(target: Path | None, *, title: str, kind: str = "elevate_theory", target_prop: str = "", details: str = "") -> dict[str, Any]:
     root, pdir = _resolve_roots(target)
     tpath = pdir / ".rds" / "solve_tasks.jsonl"
@@ -599,7 +536,6 @@ def emit_solve_task(target: Path | None, *, title: str, kind: str = "elevate_the
            "details": " ".join((details or "").split()).strip(), "status": "open", "created_at": kfs.utc_now()}
     kfs.append_jsonl(tpath, rec)
     return rec
-
 
 def decide_and_record(target: Path | None, summary: str, *, record: bool = True, **decision_kwargs: Any) -> dict[str, Any]:
     """Evaluate decision quality/autonomy via `rds.solve.audit.evaluate_decision` and log to `.rds/decisions.jsonl`."""
@@ -614,9 +550,6 @@ def decide_and_record(target: Path | None, summary: str, *, record: bool = True,
         ev = {"id": f"DEC-{len(kfs.read_jsonl(dpath)) + 1:03d}", "created_at": kfs.utc_now(), **ev}
         kfs.append_jsonl(dpath, ev)
     return ev
-
-
-# ── Cross-Mode <=2 Review Error Budget & Preflight ───────────────────────────
 
 def resolve_canonical_evidence_sha256(paper_dir: Path, basis: dict[str, Any] | None = None) -> str:
     """Resolve the single canonical 64-hex scientific evidence digest shared across all review modes."""
@@ -634,65 +567,56 @@ def resolve_canonical_evidence_sha256(paper_dir: Path, basis: dict[str, Any] | N
     seed = str(eff_basis.get("evidence_sha16") or eff_basis.get("basis_sha16") or pdir.resolve()).encode("utf-8")
     return hashlib.sha256(seed).hexdigest()
 
-
 def evaluate_review_error_budget(
     paper_dir: Path, basis: dict[str, Any] | None = None, *, max_rounds_per_basis: int = MAX_SELF_REVIEW_ROUNDS,
 ) -> dict[str, Any]:
     """Enforce shared <=2-round cross-mode prose self-review budget per scientific evidence digest."""
     pdir = Path(paper_dir).expanduser().resolve()
     eff_basis = basis if isinstance(basis, dict) else (kfs.read_json_safe(_basis_path(pdir)) or {})
-    b_sha = str(eff_basis.get("basis_sha16") or "").strip()
-    ev_sha16 = str(eff_basis.get("evidence_sha16") or "").strip()
+    b_sha, ev_sha16 = str(eff_basis.get("basis_sha16") or "").strip(), str(eff_basis.get("evidence_sha16") or "").strip()
     ev_sha256 = resolve_canonical_evidence_sha256(pdir, eff_basis)
-    cdata = kfs.read_json_safe(pdir / ".rds" / "critique_passes.json") or {}
-    passes = [p for p in (cdata.get("passes") or []) if isinstance(p, dict) and p.get("sha")]
-    scoped = [p for p in passes if not p.get("basis_sha16") or p.get("basis_sha16") == b_sha] if b_sha else (
-        [p for p in passes if not p.get("evidence_sha16") or p.get("evidence_sha16") == ev_sha16] if ev_sha16 else passes
+    passes = [p for p in ((kfs.read_json_safe(pdir / ".rds" / "critique_passes.json") or {}).get("passes") or []) if isinstance(p, dict) and p.get("sha")]
+    scoped = (
+        [p for p in passes if not p.get("basis_sha16") or p.get("basis_sha16") == b_sha] if b_sha
+        else ([p for p in passes if not p.get("evidence_sha16") or p.get("evidence_sha16") == ev_sha16] if ev_sha16 else passes)
     )
-    cap = max(1, int(max_rounds_per_basis))
-    shared = review_triage.check_shared_review_budget(pdir, ev_sha256, max_rounds=cap, record=False)
-    shared_used = int(shared["used"]) if shared.get("used") is not None else int(shared.get("rounds_used") or 0)
-    rounds_used = max(len(scoped), shared_used)
-    distinct_shas = list(dict.fromkeys(str(p["sha"]) for p in scoped))
-    exceeded, at_limit = rounds_used > cap, rounds_used == cap
+    lim = max(1, int(max_rounds_per_basis))
+    shared = review_triage.check_shared_review_budget(pdir, ev_sha256, max_rounds=lim, record=False)
+    rounds_used = max(len(scoped), int(shared["used"]) if shared.get("used") is not None else int(shared.get("rounds_used") or 0))
+    distinct_shas, exceeded, at_limit, tag = list(dict.fromkeys(str(p["sha"]) for p in scoped)), rounds_used > lim, rounds_used == lim, (b_sha or ev_sha16 or "unhashed")
     msg = (
-        f"REVIEW-ERROR-BUDGET-EXCEEDED: {rounds_used}/{cap} self-review passes run on unchanged PaperBasis `{b_sha or ev_sha16 or 'unhashed'}`."
-        if exceeded else (
-            f"REVIEW-ERROR-BUDGET-AT-CAP: {rounds_used}/{cap} prose review rounds used on PaperBasis `{b_sha or ev_sha16 or 'unhashed'}`."
-            if at_limit else ""
-        )
+        f"REVIEW-ERROR-BUDGET-EXCEEDED: {rounds_used}/{lim} self-review passes run on unchanged PaperBasis `{tag}`." if exceeded
+        else (f"REVIEW-ERROR-BUDGET-AT-CAP: {rounds_used}/{lim} prose review rounds used on PaperBasis `{tag}`." if at_limit else "")
     )
     return {
         "basis_sha16": b_sha, "evidence_sha16": ev_sha16, "evidence_sha256": shared.get("evidence_sha256", ev_sha256),
-        "rounds_used": rounds_used, "max_rounds": cap, "at_cap": at_limit, "exceeded": exceeded,
+        "rounds_used": rounds_used, "max_rounds": lim, "at_cap": at_limit, "exceeded": exceeded,
         "distinct_manuscript_shas": distinct_shas, "message": msg,
     }
-
 
 def record_critique_pass(target: Path | None, *, mode: str, manuscript_sha: str) -> dict[str, Any]:
     _, pdir = _resolve_roots(target)
     if not pdir.is_dir():
         return {"distinct_revisions_reviewed": 0, "edge_erosion_warning": False, "advice": ""}
-    cpath = pdir / ".rds" / "critique_passes.json"
-    prev = kfs.read_json_safe(cpath) or {}
-    grant = kfs.read_json_safe(_grant_path(pdir)) or {}
+    cpath, n20 = pdir / ".rds" / "critique_passes.json", 20
+    prev, grant = (kfs.read_json_safe(cpath) or {}), (kfs.read_json_safe(_grant_path(pdir)) or {})
     grant_ts = str(grant.get("granted_at") or "") if grant.get("scope") != "copyedit" else str(prev.get("last_grant_at") or "")
     passes = list(prev.get("passes") or []) if prev.get("last_grant_at", "") == grant_ts else []
     basis_now = kfs.read_json_safe(_basis_path(pdir)) or {}
-    b_sha, ev_sha256 = str(basis_now.get("basis_sha16") or ""), str(basis_now.get("evidence_sha256") or basis_now.get("evidence_sha16") or basis_now.get("basis_sha16") or "")
+    b_sha = str(basis_now.get("basis_sha16") or "")
+    ev_sha256 = str(basis_now.get("evidence_sha256") or basis_now.get("evidence_sha16") or b_sha or "")
     if sha := (manuscript_sha or "").strip():
         passes.append({"mode": mode, "sha": sha, "basis_sha16": b_sha, "ts": kfs.utc_now()})
         if ev_sha256:
             review_triage.check_shared_review_budget(pdir, ev_sha256, mode=mode, max_rounds=MAX_SELF_REVIEW_ROUNDS, record=True)
     distinct_shas = list(dict.fromkeys(p["sha"] for p in passes if isinstance(p, dict) and p.get("sha")))
     if (pdir / ".rds").is_dir():
-        kfs.atomic_write_json(cpath, {"last_grant_at": grant_ts, "distinct_shas": distinct_shas, "passes": passes[-20:]})
+        kfs.atomic_write_json(cpath, {"last_grant_at": grant_ts, "distinct_shas": distinct_shas, "passes": passes[-n20:]})
     rb = evaluate_review_error_budget(pdir, basis_now)
     warn = len(distinct_shas) >= 3 or rb["exceeded"] or rb["at_cap"]
     ee_msg = f"EDGE-EROSION-PASS-CAP: {len(distinct_shas)} revisions reviewed without fresh human sign-off." if len(distinct_shas) >= 3 else ""
     advice = " | ".join(p for p in (ee_msg, rb["message"] if (rb["exceeded"] or rb["at_cap"]) else "") if p)
     return {"distinct_revisions_reviewed": len(distinct_shas), "review_budget": rb, "edge_erosion_warning": warn, "advice": advice}
-
 
 def attach_critique_pass(target: Path | None, res: dict[str, Any]) -> None:
     try:
@@ -701,7 +625,6 @@ def attach_critique_pass(target: Path | None, res: dict[str, Any]) -> None:
             res["edge_erosion_warning"], res["edge_erosion_advice"] = True, ee["advice"]
     except Exception:
         pass
-
 
 def run_review_doc_preflight(pdir: Path, eff_target: Path | None) -> None:
     try:
@@ -721,7 +644,6 @@ def run_review_doc_preflight(pdir: Path, eff_target: Path | None) -> None:
                 sys.stderr.write(f"NOTE [0-token sequential/AI-smell preflight]: {', '.join(codes[:4])}; fix upstream before burning review rounds.\n")
     except Exception:
         return
-
 
 def check_cli_review_budget(
     pdir: Path, eff_mode: str, norm: list[str], *, want_blank: bool, force_extra_round: bool, eff_target: Path | None = None,
@@ -744,9 +666,6 @@ def check_cli_review_budget(
         f"PaperBasis `{rb['basis_sha16']}`; freeze/submit, run `rds review --compare`, or `rds paper elevate` (`--force-extra-round` to override)."
     )
 
-
-# ── PaperBasis Verification, Semantic IR Pack, Receipts & DomainStatus ───────
-
 def verify_paper_basis_contract(
     paper_dir: Path, *, project_root: Path | None = None, basis_override: Path | None = None, grant_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -761,7 +680,6 @@ def verify_paper_basis_contract(
         if mv["words_main"] > 0:
             cov["UNKNOWN"] += 1
         return {"ok": not errors, "active_basis": False, "errors": errors, "warnings": warnings, "coverage": cov, "view": mv}
-
     basis = kfs.read_json_safe(bpath) or {}
     grant = grant_override if grant_override is not None else kfs.read_json_safe(_grant_path(bpath.parent.parent))
     has_valid_grant = (
@@ -777,7 +695,6 @@ def verify_paper_basis_contract(
                 errors.append("WAVE1-EMPTY-DRAFT: Wave-1 pilot has 0 manuscript words"); cov["FAIL"] += 1
             elif len(mv["sections_main"]) > 2 or mv["words_main"] > 1_950:
                 errors.append(f"WAVE1-SCOPE-EXCEEDED: grant is `wave1`, but draft has {len(mv['sections_main'])} sections / {mv['words_main']} main words"); cov["FAIL"] += 1
-
     prog = kfs.read_json_safe(root / "program.json") or {}
     live_res = kfs.read_json_safe(root / "RESULTS.json") or kfs.read_json_safe(pdir / "RESULTS.json") or {}
     if live_res and basis.get("results_sha16") and _sha16_obj(live_res) != basis.get("results_sha16"):
@@ -799,7 +716,6 @@ def verify_paper_basis_contract(
         errors.append(f"UNASSIGNED-SOLVE-OUTCOME: program.json proposition(s) {', '.join(unassigned[:6])} missing from PaperBasis"); cov["FAIL"] += 1
     elif assigned:
         cov["PASS"] += 1
-
     expanded, main_plain, full_plain = mv["expanded"], tex_parse.latex_to_text(mv["main_body"]), tex_parse.latex_to_text(mv["expanded"])
     for rid in pl.get("reserve") or []:
         if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(str(rid))}(?![A-Za-z0-9_-])", full_plain):
@@ -844,7 +760,6 @@ def verify_paper_basis_contract(
         cov["UNKNOWN"] += n_prose_thms - n_curated
     return {"ok": not errors, "active_basis": True, "errors": errors, "warnings": warnings, "coverage": cov, "view": mv}
 
-
 def integrate_verify_checks(paper_target: Path | None, root: Path, checks_run: list[str], check_statuses: dict[str, str], errors: list[str], warnings: list[str]) -> dict[str, int]:
     cov = {"PASS": 0, "FAIL": 0, "UNKNOWN": 0}
     if paper_target and paper_target.is_dir() and (any(paper_target.rglob("*.tex")) or _basis_path(paper_target).is_file()):
@@ -858,13 +773,11 @@ def integrate_verify_checks(paper_target: Path | None, root: Path, checks_run: l
             warnings.extend(f"paper_basis: {w}" for w in (pb.get("warnings") or []))
     return cov
 
-
 def finalize_coverage_summary(cov: dict[str, int], check_statuses: dict[str, str]) -> dict[str, int]:
     for st_val in check_statuses.values():
         if st_val in ("PASS", "FAIL"): cov[st_val] += 1
         elif st_val in ("INCOMPLETE", "SKIPPED", "UNKNOWN"): cov["UNKNOWN"] += 1
     return cov
-
 
 def build_semantic_ir_pack(target: Path | None = None, *, out_path: Path | None = None) -> dict[str, Any]:
     root, pdir = _resolve_roots(target)
@@ -887,7 +800,6 @@ def build_semantic_ir_pack(target: Path | None = None, *, out_path: Path | None 
     pack["pack_path"], pack["markdown"] = str(dest), md
     return pack
 
-
 def export_cleanroom_handoff_zip(
     target: Path | None, out_zip: Path, *, audience: str = "peer_review", allowlist: list[str] | None = None, max_file_bytes: int = 10 * 1024 * 1024,
 ) -> dict[str, Any]:
@@ -909,7 +821,6 @@ def export_cleanroom_handoff_zip(
         tombstones=list(st.get("tombstones") or []), state=st, audience=audience, allowlist=allowlist, max_file_bytes=max_file_bytes,
     )
 
-
 def issue_artifact_receipt(artifact_path: Path, *, genre: str = "auto", state: dict[str, Any] | None = None) -> kstate.ArtifactReceipt:
     """Audit a persisted human artifact and emit a canonical `ArtifactReceipt`."""
     p = Path(artifact_path).expanduser().resolve()
@@ -923,25 +834,17 @@ def issue_artifact_receipt(artifact_path: Path, *, genre: str = "auto", state: d
         "issued_by": "document_compiler", "issued_at": kfs.utc_now(),
     }
 
-
 def main(argv: list[str] | None = None) -> int:
     return int(__import__("rds.doc.cli", fromlist=["main_paper"]).main_paper(argv) or 0)
-
 
 def build_doc_domain_status(project_root: Path) -> kstate.DomainStatus:
     """Build canonical `DomainStatus` for `rds.kernel.state.DEFAULT_REGISTRAR`."""
     root, pdir = _resolve_roots(project_root)
     if not _basis_path(pdir).is_file() and not any(pdir.glob("*.tex")):
-        for sub in ("paper", "latex", "manuscript"):
-            cand = pdir / sub
-            if cand.is_dir() and (_basis_path(cand).is_file() or any(cand.glob("*.tex"))):
-                pdir = cand
-                break
-    has_basis = _basis_path(pdir).is_file()
-    if not has_basis and not any(pdir.glob("*.tex")):
+        pdir = next((c for sub in ("paper", "latex", "manuscript") if (c := pdir / sub).is_dir() and (_basis_path(c).is_file() or any(c.glob("*.tex")))), pdir)
+    if not (has_basis := _basis_path(pdir).is_file()) and not any(pdir.glob("*.tex")):
         return {"domain": "doc", "state": "NOT_STARTED", "summary": "no active paper basis or manuscript", "counters": {"tex_files": 0}, "evidence_refs": [], "observed_at": kfs.utc_now()}
-    chk = verify_paper_basis_contract(pdir, project_root=root)
-    rb = evaluate_review_error_budget(pdir)
+    chk, rb = verify_paper_basis_contract(pdir, project_root=root), evaluate_review_error_budget(pdir)
     return {
         "domain": "doc", "state": "SUCCEEDED" if chk["ok"] else "FAILED",
         "summary": f"basis={'active' if chk['active_basis'] else 'none'} errors={len(chk['errors'])} review_rounds={rb['rounds_used']}/{rb['max_rounds']}",

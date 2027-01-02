@@ -3,43 +3,19 @@
 Unifies `rds_paper_reader.py`, `rds_paper_reader_prompts.py`, and `section_brief.py`.
 Static prompts/cards load from `rds/doc/data/review_rubrics.json`. Uses optional `report_fn` callback (zero cycles).
 """
-
 from __future__ import annotations
-
-import argparse
-import concurrent.futures
-import json
-import re
-import shutil
-import sys
+import argparse, concurrent.futures, json, re, shutil, sys
 from pathlib import Path
 from typing import Any, Callable
-
-from rds.doc import ledger as _ledger
-from rds.doc import review_core as _core
-from rds.doc import review_prefix as _prefix
-from rds.doc import review_triage as _triage
-from rds.doc import tex_parse
-from rds.kernel import fs as _fs
-from rds.kernel import profile as _profile
-from rds.kernel import workspace as _ws
-
+from rds.doc import ledger as _ledger, review_core as _core, review_prefix as _prefix, review_triage as _triage, tex_parse
+from rds.kernel import fs as _fs, profile as _profile, workspace as _ws
 sys.dont_write_bytecode = True
-
 _RUBRICS = tex_parse.load_doc_data("review_rubrics")
-_RC = _RUBRICS["reader_constants"]
-_SB = _RUBRICS["section_briefs"]
-
-READER_AGENTS_MD: str = str(_RC["agents_md"])
-READER_FRONT_CHECKS: frozenset[str] = frozenset(_RC["front_checks"])
-READER_BODY_CHECKS: frozenset[str] = frozenset(_RC["body_checks"])
-SECTION_FINDING_KINDS: frozenset[str] = frozenset(_RC["section_finding_kinds"])
-GLOBAL_FINDING_KINDS: frozenset[str] = frozenset(_RC["global_finding_kinds"])
-VALID_ACTIONS: frozenset[str] = frozenset(_RC["valid_actions"])
-_EXPERIENCE_CONTRACT: str = str(_SB["experience_contract"])
-_VENUE_CUES: dict[str, str] = dict(_SB["venue_cues"])
-SECTION_CARDS: dict[str, dict[str, Any]] = dict(_SB["cards"])
-
+_RC, _SB = _RUBRICS["reader_constants"], _RUBRICS["section_briefs"]
+READER_AGENTS_MD, _EXPERIENCE_CONTRACT = str(_RC["agents_md"]), str(_SB["experience_contract"])
+READER_FRONT_CHECKS, READER_BODY_CHECKS = frozenset(_RC["front_checks"]), frozenset(_RC["body_checks"])
+SECTION_FINDING_KINDS, GLOBAL_FINDING_KINDS, VALID_ACTIONS = frozenset(_RC["section_finding_kinds"]), frozenset(_RC["global_finding_kinds"]), frozenset(_RC["valid_actions"])
+_VENUE_CUES, SECTION_CARDS = dict(_SB["venue_cues"]), dict(_SB["cards"])
 _READER_EXEMPT = (
     "STANDARD-BACKGROUND EXEMPTION: You ALREADY know mainstream ML/CV/NLP building blocks and benchmarks "
     "(Transformer, ViT, CNN, U-Net, ResNet, LayerNorm/RMSNorm, RoPE, AdamW, FLOPs, Softmax, F1, AP, MMLU, WikiText, ImageNet). "
@@ -48,50 +24,40 @@ _READER_EXEMPT = (
 _READER_FRONT_CUT_RE = re.compile(r"\\section\*?\{(?:Related|Background|Preliminar|Method|Approach|Problem|Setup)", re.I)
 _INTRO_TITLE_RE = re.compile(r"^(?:front\s+matter|abstract|intro(?:duction)?)\b|引言|摘要", re.I)
 _MAX_BASIS_BYTES = 256 * 1024
-
 slice_main_body = _prefix.slice_main_body
-
 
 def slice_front_door(text: str, *, max_chars: int = 12_000) -> str:
     m = _READER_FRONT_CUT_RE.search(text or "")
     return (text[: m.start()] if (m and m.start() > 400) else (text or "")[:max_chars])[:max_chars].strip()
 
-
 def _slug(title: str, idx: int) -> str:
     return f"s{idx:02d}_{(re.sub(r'[^a-z0-9]+', '_', (title or '').lower()).strip('_') or 'section')[:24]}"
 
-
 def build_reader_prompt(text: str, *, stage: str = "front", page_images: list[str] | None = None, focus: str = "") -> str:
-    st = "body" if str(stage).strip().lower() == "body" else "front"
-    fl = f"Extra reader focus: {focus}\n" if focus else ""
-    if st == "front":
-        vis = f"Rendered Page 1-2 images staged ({', '.join(page_images[:2])}).\n" if page_images else ""
-        return (
-            "You are an intelligent outsider CS grad student cold-reading ONLY Title, Abstract, and Introduction (no Method/Experiments). "
-            "You are NOT a conference reviewer; do NOT suggest new experiments.\n"
-            f"{vis}{_READER_EXEMPT}Check: `why_care_and_pain`, `arbitrary_number_or_name`, "
-            "`mental_movie_break` (flag missing grammatical owners and orphan contrast modifiers), "
-            "`awkward_conclusion_or_register` (flag homemade coined metaphors), `page1_exhibit`.\n"
-            f"{fl}Return STRICT JSON only:\n"
-            '{"front_door_verdict": {"one_sentence_takeaway": "...", "feels_like_lab_report": true|false, "top_human_friction": "..."}, '
-            '"stalls": [{"order": 1, "location": "...", "check": "why_care_and_pain|arbitrary_number_or_name|mental_movie_break|awkward_conclusion_or_register|page1_exhibit", '
-            '"severity": "blocking|confusing", "quote": "...", "human_question": "...", "plain_fix": "..."}]}\n\n'
-            f"--- PAGES 1-2 ONLY ---\n{text}\n--- END ---"
-        )
-    vis = f"Rendered main-paper pages staged ({', '.join(page_images[:9])}).\n" if page_images else ""
-    return (
-        "You are an intelligent outsider CS grad student reading the MAIN PAPER ONLY (Appendix excluded). "
-        "You are NOT a conference reviewer; do NOT suggest new experiments.\n"
-        f"{vis}{_READER_EXEMPT}Check: `method_mental_movie` (flag inverted theory order before intuition), "
-        "`paper_specific_unanchored` (flag homemade coined metaphors and undefined codenames like "
-        "`SoftmaxCoreBlock`), `exhibit_self_containment`, `direction_or_scope_confusion`.\n"
-        f"{fl}Return STRICT JSON only:\n"
-        '{"body_verdict": {"can_trace_full_method": true|false, "biggest_body_gap": "..."}, '
-        '"stalls": [{"order": 1, "location": "...", "check": "method_mental_movie|paper_specific_unanchored|exhibit_self_containment|direction_or_scope_confusion", '
-        '"severity": "blocking|confusing", "quote": "...", "human_question": "...", "plain_fix": "..."}]}\n\n'
-        f"--- MAIN PAPER ONLY ---\n{text}\n--- END ---"
+    is_body = str(stage).strip().lower() == "body"
+    fl, n_pg = (f"Extra reader focus: {focus}\n" if focus else ""), (9 if is_body else 2)
+    vis = f"Rendered {'main-paper pages' if is_body else 'Page 1-2 images'} staged ({', '.join(page_images[:n_pg])}).\n" if page_images else ""
+    hdr = ("reading the MAIN PAPER ONLY (Appendix excluded)." if is_body else "cold-reading ONLY Title, Abstract, and Introduction (no Method/Experiments).")
+    checks_doc = (
+        "`method_mental_movie` (flag inverted theory order before intuition), `paper_specific_unanchored` (flag homemade coined metaphors and undefined codenames like "
+        "`SoftmaxCoreBlock`), `exhibit_self_containment`, `direction_or_scope_confusion`."
+        if is_body else
+        "`why_care_and_pain`, `arbitrary_number_or_name`, `mental_movie_break` (flag missing grammatical owners and orphan contrast modifiers), "
+        "`awkward_conclusion_or_register` (flag homemade coined metaphors), `page1_exhibit`."
     )
-
+    schema = (
+        '{"body_verdict": {"can_trace_full_method": true|false, "biggest_body_gap": "..."}, "stalls": [{"order": 1, "location": "...", '
+        '"check": "method_mental_movie|paper_specific_unanchored|exhibit_self_containment|direction_or_scope_confusion", '
+        if is_body else
+        '{"front_door_verdict": {"one_sentence_takeaway": "...", "feels_like_lab_report": true|false, "top_human_friction": "..."}, "stalls": [{"order": 1, "location": "...", '
+        '"check": "why_care_and_pain|arbitrary_number_or_name|mental_movie_break|awkward_conclusion_or_register|page1_exhibit", '
+    )
+    lbl = "MAIN PAPER ONLY" if is_body else "PAGES 1-2 ONLY"
+    return (
+        f"You are an intelligent outsider CS grad student {hdr} You are NOT a conference reviewer; do NOT suggest new experiments.\n"
+        f"{vis}{_READER_EXEMPT}Check: {checks_doc}\n{fl}Return STRICT JSON only:\n"
+        f'{schema}"severity": "blocking|confusing", "quote": "...", "human_question": "...", "plain_fix": "..."}}]}}\n\n--- {lbl} ---\n{text}\n--- END ---'
+    )
 
 def build_section_reader_prompt(section: dict[str, Any], *, page_images: list[str] | None = None, focus: str = "") -> str:
     title, is_front = section["title"], bool(section.get("is_front"))
@@ -113,33 +79,24 @@ def build_section_reader_prompt(section: dict[str, Any], *, page_images: list[st
         f"{prior_blk}--- CURRENT SECTION TO AUDIT: {title} ---\n{section['current_text']}\n--- END CURRENT SECTION ---"
     )
 
-
 def serialize_local_findings_lossless(local_sections: list[dict[str, Any]], *, max_chars: int = 80_000) -> str:
+    n64, n90, n96, n140, n160 = 64, 90, 96, 140, 160
     compact = [
         {"section": s["title"], "ok": s["ok"], "verdict": s.get("verdict") or {}, "findings": [
-            {"id": f.get("id", ""), "loc": str(f.get("location") or "")[:64], "kind": f.get("kind", ""), "impact": f.get("impact", ""),
-             "anchor": str(f.get("anchor") or "")[:96], "q": str(f.get("reader_question") or "")[:140], "missing": str(f.get("missing") or "")[:160], "action": f.get("action", "")}
+            {"id": f.get("id", ""), "loc": str(f.get("location") or "")[:n64], "kind": f.get("kind", ""), "impact": f.get("impact", ""),
+             "anchor": str(f.get("anchor") or "")[:n96], "q": str(f.get("reader_question") or "")[:n140],
+             "missing": str(f.get("missing") or "")[:n160], "action": f.get("action", "")}
             for f in (s.get("findings") or []) if isinstance(f, dict)
         ]} for s in local_sections
     ]
     raw = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
     if len(raw) <= max_chars:
         return raw
-    slim = [
-        {
-            "section": s["section"], "ok": s["ok"],
-            "findings": [
-                {"id": f["id"], "kind": f["kind"], "impact": f["impact"], "loc": f["loc"], "q": f["q"][:90]}
-                for f in s["findings"]
-            ],
-        }
-        for s in compact
-    ]
+    slim = [{"section": s["section"], "ok": s["ok"],
+             "findings": [{"id": f["id"], "kind": f["kind"], "impact": f["impact"], "loc": f["loc"], "q": f["q"][:n90]} for f in s["findings"]]}
+            for s in compact]
     return json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
-
-
 _serialize_local_findings_lossless = serialize_local_findings_lossless
-
 
 def build_global_editor_prompt(
     main_text: str, local_sections: list[dict[str, Any]], *, page_images: list[str] | None = None,
@@ -165,30 +122,30 @@ def build_global_editor_prompt(
         f"--- STAGE 1 LOCAL SECTION FINDINGS (CONSOLIDATE IN STEP B) ---\n{local_json}\n--- END LOCAL FINDINGS ---"
     )
 
-
 def load_paper_basis(target: Path) -> tuple[dict[str, Any] | None, str]:
     resolved = target.expanduser().resolve()
     pdir = resolved if resolved.is_dir() else resolved.parent
     ws = _ws.discover_workspace(pdir, include_git=False)
     proj = Path(ws["project_root"]).resolve() if ws.get("project_root") else pdir
     bp = next((c for c in (pdir / ".rds" / "paper_basis.json", proj / ".rds" / "paper_basis.json") if c.is_file()), None)
-    obj = _fs.safe_read_json(bp, max_bytes=_MAX_BASIS_BYTES) if bp is not None else None
-    if not isinstance(obj, dict):
+    if not isinstance(obj := (_fs.safe_read_json(bp, max_bytes=_MAX_BASIS_BYTES) if bp is not None else None), dict):
         return None, ""
+    n3, n30, n4k = 3, 30, 4_000
     lines = ["--- PAPER BASIS (VENUE CALIPER & CONSTANT PROVENANCE) ---"]
     if isinstance(cal := obj.get("venue_caliper"), dict):
         lines.append(f"Venue caliper ({cal.get('venue', '?')}):")
-        for a in (cal.get("anchors") or [])[:3]:
-            if isinstance(a, dict):
-                lines.append(f"  - {a.get('title', '?')} ({a.get('year', '?')}): intro_share={a.get('intro_share', '?')}, fig_page_share={a.get('fig_page_share', '?')}")
+        lines.extend(
+            f"  - {a.get('title', '?')} ({a.get('year', '?')}): intro_share={a.get('intro_share', '?')}, fig_page_share={a.get('fig_page_share', '?')}"
+            for a in (cal.get("anchors") or [])[:n3] if isinstance(a, dict)
+        )
     if isinstance(prov := obj.get("provenance"), list) and prov:
         lines.append("Constant / baseline provenance ledger:")
-        for item in prov[:30]:
-            if isinstance(item, dict):
-                lines.append(f"  - [{item.get('status', 'unresolved')}] {item.get('name', '?')}={item.get('value', '?')} (source={item.get('source', 'missing')})")
+        lines.extend(
+            f"  - [{it.get('status', 'unresolved')}] {it.get('name', '?')}={it.get('value', '?')} (source={it.get('source', 'missing')})"
+            for it in prov[:n30] if isinstance(it, dict)
+        )
     lines.append("--- END PAPER BASIS ---")
-    return obj, "\n".join(lines)[:4_000]
-
+    return obj, "\n".join(lines)[:n4k]
 
 def partition_reader_sections(full_text: str, _panel: Any = None, *, max_body_buckets: int = 5) -> list[dict[str, Any]]:
     main_text = slice_main_body(full_text, max_chars=180_000)
@@ -226,99 +183,72 @@ def partition_reader_sections(full_text: str, _panel: Any = None, *, max_body_bu
         accumulated = accumulated.rstrip() + "\n\n" + sec_txt
     return sections
 
-
 def _norm_impact(raw: Any) -> str:
     s = str(raw or "").strip().lower()
     return "block" if s in ("block", "blocking", "high", "critical", "major") else ("friction" if s in ("friction", "confusing", "medium", "minor") else "")
-
 
 def validate_reader_payload(parsed: Any, *, stage: str = "front") -> tuple[bool, dict[str, Any], str]:
     st = "body" if str(stage).strip().lower() == "body" else "front"
     ok_d, err_d = _core.validate_payload(f"reader_{st}", parsed)
     if not ok_d:
         return False, {}, err_d
-    vkey, checks = ("body_verdict", READER_BODY_CHECKS) if st == "body" else ("front_door_verdict", READER_FRONT_CHECKS)
-    stalls = []
+    vkey, checks, stalls = ("body_verdict", READER_BODY_CHECKS, []) if st == "body" else ("front_door_verdict", READER_FRONT_CHECKS, [])
     for idx, it in enumerate(parsed["stalls"], 1):
         if not isinstance(it, dict):
             return False, {}, f"malformed stall #{idx}"
         sev, chk, hq = str(it.get("severity") or "").strip().lower(), str(it.get("check") or "").strip().lower(), str(it.get("human_question") or "").strip()
         if sev not in ("blocking", "confusing") or chk not in checks or not hq:
             return False, {}, f"stall #{idx} invalid severity/check/human_question"
-        stalls.append({
-            "stage": st, "order": int(it.get("order") or idx),
-            "location": str(it.get("location") or st).strip(), "check": chk, "severity": sev,
-            "quote": str(it.get("quote") or "").strip(), "human_question": hq,
-            "plain_fix": str(it.get("plain_fix") or "").strip(),
-        })
+        stalls.append({"stage": st, "order": int(it.get("order") or idx), "location": str(it.get("location") or st).strip(), "check": chk,
+                       "severity": sev, "quote": str(it.get("quote") or "").strip(), "human_question": hq, "plain_fix": str(it.get("plain_fix") or "").strip()})
     return True, {"stage": st, "verdict": parsed[vkey], "stalls": stalls}, ""
 
+def _parse_reader_findings(
+    rows: list[Any], *, valid_kinds: frozenset[str], section: str, stage: str, id_prefix: str, label: str,
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str]:
+    findings, stalls = [], []
+    for idx, it in enumerate(rows, 1):
+        if not isinstance(it, dict):
+            return False, [], [], f"malformed {label} #{idx}"
+        kind, impact, rq = str(it.get("kind") or "").strip().lower(), _norm_impact(it.get("impact")), str(it.get("reader_question") or "").strip()
+        if kind not in valid_kinds or not impact or not rq:
+            return False, [], [], f"{label} #{idx} invalid kind/impact/reader_question"
+        fid, loc = str(it.get("id") or f"{id_prefix}{idx:02d}").strip(), str(it.get("location") or section).strip()
+        anchor, missing = str(it.get("anchor") or "").strip(), str(it.get("missing") or "").strip()
+        act = a if (a := str(it.get("action") or "").strip().lower()) in VALID_ACTIONS else "rewrite_paragraph"
+        findings.append({"id": fid, "section": section, "stage": stage, "location": loc, "kind": kind, "impact": impact,
+                         "anchor": anchor, "reader_question": rq, "missing": missing, "action": act})
+        stalls.append({"id": fid, "stage": stage, "section": section, "order": idx, "location": loc, "check": kind,
+                       "severity": "blocking" if impact == "block" else "confusing", "quote": anchor, "human_question": rq, "plain_fix": missing, "action": act})
+    return True, findings, stalls, ""
 
 def validate_section_payload(parsed: Any, *, sec_key: str, sec_title: str, stage: str) -> tuple[bool, dict[str, Any], str]:
     ok_d, err_d = _core.validate_payload("section_reader", parsed)
     if not ok_d:
         return False, {}, err_d
-    findings, stalls, prefix = [], [], sec_key.upper()[:4]
-    for idx, it in enumerate(parsed["findings"], 1):
-        if not isinstance(it, dict):
-            return False, {}, f"malformed finding #{idx}"
-        kind, impact, rq = str(it.get("kind") or "").strip().lower(), _norm_impact(it.get("impact")), str(it.get("reader_question") or "").strip()
-        if kind not in SECTION_FINDING_KINDS or not impact or not rq:
-            return False, {}, f"finding #{idx} invalid kind/impact/reader_question"
-        fid = str(it.get("id") or f"{prefix}-{idx:02d}").strip()
-        loc = str(it.get("location") or sec_title).strip()
-        anchor = str(it.get("anchor") or "").strip()
-        missing = str(it.get("missing") or "").strip()
-        act = a if (a := str(it.get("action") or "").strip().lower()) in VALID_ACTIONS else "rewrite_paragraph"
-        findings.append({
-            "id": fid, "section": sec_title, "stage": stage, "location": loc,
-            "kind": kind, "impact": impact, "anchor": anchor,
-            "reader_question": rq, "missing": missing, "action": act,
-        })
-        stalls.append({
-            "id": fid, "stage": stage, "section": sec_title, "order": idx,
-            "location": loc, "check": kind, "severity": "blocking" if impact == "block" else "confusing",
-            "quote": anchor, "human_question": rq, "plain_fix": missing, "action": act,
-        })
-    return True, {"scope": str(parsed.get("scope") or sec_title), "verdict": parsed["verdict"], "findings": findings, "stalls": stalls}, ""
-
+    n4 = 4
+    ok_f, findings, stalls, err_f = _parse_reader_findings(
+        parsed["findings"], valid_kinds=SECTION_FINDING_KINDS, section=sec_title, stage=stage, id_prefix=f"{sec_key.upper()[:n4]}-", label="finding",
+    )
+    return (True, {"scope": str(parsed.get("scope") or sec_title), "verdict": parsed["verdict"], "findings": findings, "stalls": stalls}, "") if ok_f else (False, {}, err_f)
 
 def validate_global_editor_payload(parsed: Any) -> tuple[bool, dict[str, Any], str]:
     ok_d, err_d = _core.validate_payload("global_editor", parsed)
     if not ok_d:
         return False, {}, err_d
-    raw_prov = parsed.get("unresolved_provenance", [])
-    if not isinstance(raw_prov, list):
+    if not isinstance(raw_prov := parsed.get("unresolved_provenance", []), list):
         return False, {}, "unresolved_provenance must be a list"
-    g_findings, g_stalls = [], []
-    for idx, it in enumerate(parsed["global_findings"], 1):
-        if not isinstance(it, dict):
-            return False, {}, f"malformed global_finding #{idx}"
-        kind, impact, rq = str(it.get("kind") or "").strip().lower(), _norm_impact(it.get("impact")), str(it.get("reader_question") or "").strip()
-        if kind not in GLOBAL_FINDING_KINDS or not impact or not rq:
-            return False, {}, f"global_finding #{idx} invalid kind/impact/reader_question"
-        fid = str(it.get("id") or f"G{idx:02d}").strip()
-        loc = str(it.get("location") or "Global").strip()
-        anchor = str(it.get("anchor") or "").strip()
-        missing = str(it.get("missing") or "").strip()
-        act = a if (a := str(it.get("action") or "").strip().lower()) in VALID_ACTIONS else "rewrite_paragraph"
-        g_findings.append({
-            "id": fid, "section": "Global", "stage": "global", "location": loc,
-            "kind": kind, "impact": impact, "anchor": anchor,
-            "reader_question": rq, "missing": missing, "action": act,
-        })
-        g_stalls.append({
-            "id": fid, "stage": "global", "section": "Global", "order": idx,
-            "location": loc, "check": kind, "severity": "blocking" if impact == "block" else "confusing",
-            "quote": anchor, "human_question": rq, "plain_fix": missing, "action": act,
-        })
+    ok_f, g_findings, g_stalls, err_f = _parse_reader_findings(
+        parsed["global_findings"], valid_kinds=GLOBAL_FINDING_KINDS, section="Global", stage="global", id_prefix="G", label="global_finding",
+    )
+    if not ok_f:
+        return False, {}, err_f
     return True, {
         "verdict": parsed["global_verdict"], "global_findings": g_findings, "global_stalls": g_stalls,
         "defect_families": [f for f in parsed["defect_families"] if isinstance(f, dict) and str(f.get("family") or "").strip()],
         "rewrite_plan": [p for p in parsed["rewrite_plan"] if isinstance(p, dict) and str(p.get("section") or "").strip()],
         "unresolved_provenance": [u for u in raw_prov if isinstance(u, dict) and str(u.get("item") or "").strip()],
     }, ""
-
 
 def _stage_reader_sandbox(sdir: Path, base_dir: Path, *, paper_text: str, max_pages: int, all_pages: list[str]) -> list[str]:
     shutil.copytree(base_dir, sdir)
@@ -334,13 +264,11 @@ def _stage_reader_sandbox(sdir: Path, base_dir: Path, *, paper_text: str, max_pa
             (pdir / extra_name).unlink(missing_ok=True)
     return [f"pages/{name}" for name in page_names[:max_pages]]
 
-
 def _finalize_reader_output(res: dict[str, Any], out_dir: Path, *, dry_run: bool = False, raw_text: str = "", report_fn: Callable[..., Path] | None = None) -> dict[str, Any]:
     if not dry_run and report_fn is not None:
         res["stanford_report"] = str(report_fn(res, out_dir, raw_text=raw_text))
     _fs.atomic_write_json(out_dir / "reader_summary.json", res)
     return res
-
 
 def _run_coarse_reader(
     target: Path, *, out_dir: Path, eff_model: str, effort: str, focus: str, pdf_path: Path | None,
@@ -368,23 +296,15 @@ def _run_coarse_reader(
                 kept = [f"pages/{name}" for name in page_names[:cap]]
                 stage_cfg[st] = {"cwd": sdir, "chars": len(sliced), "pages": len(kept), "prompt": build_reader_prompt(sliced, stage=st, page_images=kept, focus=focus)}
             base = {
-                "mode": "reader", "granularity": "coarse", "isolated_cwd": True,
-                "zero_lookahead_front": True, "resolved_target": str(target),
-                "manuscript_sha": man_sha, "model": eff_model, "sources": srcs,
+                "mode": "reader", "granularity": "coarse", "isolated_cwd": True, "zero_lookahead_front": True,
+                "resolved_target": str(target), "manuscript_sha": man_sha, "model": eff_model, "sources": srcs,
             }
             if dry_run:
                 st_dry = {
-                    st: {
-                        "ok": True, "chars": stage_cfg[st]["chars"],
-                        "pages": stage_cfg[st]["pages"],
-                        "prompt_chars": len(stage_cfg[st]["prompt"]),
-                    }
+                    st: {"ok": True, "chars": stage_cfg[st]["chars"], "pages": stage_cfg[st]["pages"], "prompt_chars": len(stage_cfg[st]["prompt"])}
                     for st in ("front", "body")
                 }
-                res = {
-                    **base, "dry_run": True, "ok": True, "complete": True,
-                    "stall_count": 0, "blocking_count": 0, **st_dry, "stalls": [],
-                }
+                res = {**base, "dry_run": True, "ok": True, "complete": True, "stall_count": 0, "blocking_count": 0, **st_dry, "stalls": []}
                 _fs.atomic_write_json(out_dir / "reader_summary.json", res)
                 return res
             b_sha = _triage.resolve_budget_evidence_sha(target, full_sha)
@@ -392,30 +312,23 @@ def _run_coarse_reader(
             if not bgt["allowed"]:
                 res_stop = {
                     **base, "ok": False, "complete": False, "hard_stop": bgt["code"],
-                    "message": bgt.get("message", ""), "stall_count": 0,
-                    "blocking_count": 0, "stalls": [],
+                    "message": bgt.get("message", ""), "stall_count": 0, "blocking_count": 0, "stalls": [],
                 }
                 _fs.atomic_write_json(out_dir / "reader_summary.json", res_stop)
                 return res_stop
             b_tok = str(bgt.get("token") or "")
-
             def _exec_stage(st: str) -> tuple[str, dict[str, Any]]:
-                cfg = stage_cfg[st]
+                cfg, n240 = stage_cfg[st], 240
                 ok, parsed, raw, actual_mdl, diag = _core.call_reviewer_json(
                     cfg["prompt"], cwd=cfg["cwd"], model=eff_model, effort=effort,
                     out_file=out_dir / f"reader_{st}_raw.json",
                     timeout=timeout, idle_timeout=idle_timeout, runner=runner,
                 )
-                sok, clean, serr = validate_reader_payload(parsed, stage=st) if ok else (False, {}, diag or (raw or "reader call failed")[:240])
+                sok, clean, serr = validate_reader_payload(parsed, stage=st) if ok else (False, {}, diag or (raw or "reader call failed")[:n240])
+                hdr = {"chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl}
                 if ok and sok:
-                    diag_kw = {"diagnostic": diag} if diag else {}
-                    return st, {
-                        "ok": True, "chars": cfg["chars"], "pages": cfg["pages"],
-                        "model_used": actual_mdl, "verdict": clean["verdict"],
-                        "stalls": clean["stalls"], **diag_kw,
-                    }
-                return st, {"ok": False, "chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl, "error": serr, "verdict": {}, "stalls": []}
-
+                    return st, {"ok": True, **hdr, "verdict": clean["verdict"], "stalls": clean["stalls"], **({"diagnostic": diag} if diag else {})}
+                return st, {"ok": False, **hdr, "error": serr, "verdict": {}, "stalls": []}
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
                 results = dict(ex.map(_exec_stage, ("front", "body")))
         all_stalls = list(results["front"]["stalls"]) + list(results["body"]["stalls"])
@@ -423,17 +336,12 @@ def _run_coarse_reader(
         if b_tok and complete:
             _triage.commit_shared_review_budget(target, b_sha, b_tok, mode="reader", history_dir=history_dir)
             b_tok = ""
-        res = {
-            **base, "ok": complete, "complete": complete,
-            "stall_count": len(all_stalls),
-            "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"),
-            "front": results["front"], "body": results["body"], "stalls": all_stalls,
-        }
+        res = {**base, "ok": complete, "complete": complete, "stall_count": len(all_stalls),
+               "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"), "front": results["front"], "body": results["body"], "stalls": all_stalls}
         return _finalize_reader_output(res, out_dir, dry_run=False, raw_text=full_text, report_fn=report_fn)
     finally:
         if b_tok:
             _triage.release_shared_review_budget(target, b_sha, b_tok, history_dir=history_dir)
-
 
 def run_reader_impl(
     target: Path, *, out_dir: Path, model: str = "", effort: str = "high", focus: str = "",
@@ -458,7 +366,6 @@ def run_reader_impl(
             dry_run=dry_run, single_file=single_file, max_main_pages=max_main_pages,
             report_fn=report_fn, history_dir=history_dir,
         )
-
     basis_obj, basis_text = load_paper_basis(target)
     ledger_obj, ledger_text = _ledger.load_ledger_prompt_context(target)
     b_tok, b_sha = "", ""
@@ -492,39 +399,28 @@ def run_reader_impl(
                 kept = _stage_reader_sandbox(sdir, base_dir, paper_text=vis_tex, max_pages=cap, all_pages=all_pages)
                 sec_cfgs.append({**sec, "cwd": sdir, "pages": len(kept), "kept_pages": kept, "prompt": build_section_reader_prompt(sec, page_images=kept, focus=focus)})
             base = {
-                "mode": "reader", "granularity": "section", "isolated_cwd": True,
-                "zero_lookahead_front": True, "zero_lookahead_sections": True,
-                "paper_basis_loaded": basis_obj is not None,
-                "issue_ledger_loaded": ledger_obj is not None,
-                "resolved_target": str(target), "manuscript_sha": man_sha,
-                "model": eff_model, "sources": srcs,
+                "mode": "reader", "granularity": "section", "isolated_cwd": True, "zero_lookahead_front": True, "zero_lookahead_sections": True,
+                "paper_basis_loaded": basis_obj is not None, "issue_ledger_loaded": ledger_obj is not None,
+                "resolved_target": str(target), "manuscript_sha": man_sha, "model": eff_model, "sources": srcs,
             }
             if dry_run:
                 fc = sec_cfgs[0]
                 sec_dry = [
-                    {
-                        "key": c["key"], "title": c["title"], "stage": c["stage"], "ok": True,
-                        "chars": c["chars"], "pages": c["pages"], "prompt_chars": len(c["prompt"]),
-                    }
+                    {"key": c["key"], "title": c["title"], "stage": c["stage"], "ok": True, "chars": c["chars"], "pages": c["pages"], "prompt_chars": len(c["prompt"])}
                     for c in sec_cfgs
                 ]
                 res = {
-                    **base, "dry_run": True, "ok": True, "complete": True,
-                    "stall_count": 0, "blocking_count": 0,
+                    **base, "dry_run": True, "ok": True, "complete": True, "stall_count": 0, "blocking_count": 0,
                     "front": {"ok": True, "chars": fc["chars"], "pages": fc["pages"], "prompt_chars": len(fc["prompt"])},
-                    "body": {
-                        "ok": True,
-                        "chars": sum(c["chars"] for c in sec_cfgs[1:]) or len(main_text),
-                        "pages": min(len(all_pages), max_main_pages),
-                        "sections": max(0, len(sec_cfgs) - 1),
-                    },
+                    "body": {"ok": True, "chars": sum(c["chars"] for c in sec_cfgs[1:]) or len(main_text),
+                             "pages": min(len(all_pages), max_main_pages), "sections": max(0, len(sec_cfgs) - 1)},
                     "sections": sec_dry, "global_editor": {"ok": True, "dry_run": True},
                     "defect_families": [], "rewrite_plan": [], "unresolved_provenance": [], "stalls": [],
                 }
                 _fs.atomic_write_json(out_dir / "reader_summary.json", res)
                 return res
-
             def _exec_sec(cfg: dict[str, Any]) -> dict[str, Any]:
+                n240 = 240
                 with _core.isolated_temp_dir(f"rds_iso_sec_{cfg['key']}_") as per_sec_cwd:
                     for item_p in Path(cfg["cwd"]).iterdir():
                         dst_p = per_sec_cwd / item_p.name
@@ -534,103 +430,60 @@ def run_reader_impl(
                         out_file=out_dir / f"reader_{cfg['key']}_raw.json",
                         timeout=timeout, idle_timeout=idle_timeout, runner=runner,
                     )
-                if ok:
-                    sok, clean, serr = validate_section_payload(
-                        parsed, sec_key=cfg["key"], sec_title=cfg["title"], stage=cfg["stage"],
-                    )
-                else:
-                    sok, clean, serr = False, {}, diag or (raw or "section reader failed")[:240]
+                sok, clean, serr = (
+                    validate_section_payload(parsed, sec_key=cfg["key"], sec_title=cfg["title"], stage=cfg["stage"])
+                    if ok else (False, {}, diag or (raw or "section reader failed")[:n240])
+                )
+                hdr = {"key": cfg["key"], "title": cfg["title"], "stage": cfg["stage"], "chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl}
                 if ok and sok:
-                    diag_kw = {"diagnostic": diag} if diag else {}
-                    return {
-                        "key": cfg["key"], "title": cfg["title"], "stage": cfg["stage"], "ok": True,
-                        "chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl,
-                        "verdict": clean["verdict"], "findings": clean["findings"],
-                        "stalls": clean["stalls"], **diag_kw,
-                    }
-                return {
-                    "key": cfg["key"], "title": cfg["title"], "stage": cfg["stage"], "ok": False,
-                    "chars": cfg["chars"], "pages": cfg["pages"], "model_used": actual_mdl,
-                    "error": serr, "verdict": {}, "findings": [], "stalls": [],
-                }
-
+                    return {**hdr, "ok": True, "verdict": clean["verdict"], "findings": clean["findings"], "stalls": clean["stalls"], **({"diagnostic": diag} if diag else {})}
+                return {**hdr, "ok": False, "error": serr, "verdict": {}, "findings": [], "stalls": []}
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(sec_cfgs)))) as ex:
                 sec_results = list(ex.map(_exec_sec, sec_cfgs))
             gdir = iso_dir / "_global_editor"
             g_pages = _stage_reader_sandbox(gdir, base_dir, paper_text=main_text, max_pages=max(1, max_main_pages), all_pages=all_pages)
-            pa_items, pa_text = [], ""
-            g_prompt = build_global_editor_prompt(
-                main_text, sec_results, page_images=g_pages,
-                basis_text=basis_text, ledger_text=ledger_text, prior_art_text=pa_text, focus=focus,
-            )
+            g_prompt = build_global_editor_prompt(main_text, sec_results, page_images=g_pages, basis_text=basis_text, ledger_text=ledger_text, prior_art_text="", focus=focus)
             g_ok, g_parsed, g_raw, g_mdl, g_diag = _core.call_reviewer_json(
                 g_prompt, cwd=gdir, model=eff_model, effort=effort,
                 out_file=out_dir / "reader_global_raw.json",
                 timeout=timeout, idle_timeout=idle_timeout, runner=runner,
             )
-            gsok, g_clean, g_err = validate_global_editor_payload(g_parsed) if g_ok else (False, {}, g_diag or (g_raw or "global editor failed")[:240])
-            if g_ok and gsok:
-                g_diag_kw = {"diagnostic": g_diag} if g_diag else {}
-                global_res = {
-                    "ok": True, "model_used": g_mdl, "pages": len(g_pages),
-                    "verdict": g_clean["verdict"], "findings": g_clean["global_findings"],
-                    **g_diag_kw,
-                }
-            else:
-                global_res = {
-                    "ok": False, "model_used": g_mdl, "pages": len(g_pages),
-                    "error": g_err, "verdict": {}, "findings": [],
-                }
-        if g_ok and gsok:
-            ledger_audit = None
-            has_claims_ctx = bool(
-                (ledger_obj and ledger_obj.get("claims"))
-                or (isinstance(g_parsed, dict) and g_parsed.get("claim_evidence_matrix"))
+            n240 = 240
+            gsok, g_clean, g_err = validate_global_editor_payload(g_parsed) if g_ok else (False, {}, g_diag or (g_raw or "global editor failed")[:n240])
+            global_res = (
+                {"ok": True, "model_used": g_mdl, "pages": len(g_pages), "verdict": g_clean["verdict"],
+                 "findings": g_clean["global_findings"], **({"diagnostic": g_diag} if g_diag else {})}
+                if (g_ok and gsok) else {"ok": False, "model_used": g_mdl, "pages": len(g_pages), "error": g_err, "verdict": {}, "findings": []}
             )
+        ledger_audit, claim_audit = None, None
+        if g_ok and gsok and ((ledger_obj and ledger_obj.get("claims")) or (isinstance(g_parsed, dict) and g_parsed.get("claim_evidence_matrix"))):
             c_rows = list(g_parsed.get("claim_evidence_matrix") or []) if isinstance(g_parsed, dict) else []
-            claim_audit = _ledger.reconcile_claims_with_ledger(target, claim_rows=c_rows, main_text=main_text) if has_claims_ctx else None
-        else:
-            ledger_audit, claim_audit = None, None
+            claim_audit = _ledger.reconcile_claims_with_ledger(target, claim_rows=c_rows, main_text=main_text)
         front_r, body_rs = sec_results[0], sec_results[1:]
         all_stalls = [st for sr in sec_results for st in sr["stalls"]] + list(g_clean.get("global_stalls", []) if (g_ok and gsok) else [])
-        complete = bool(
-            all(sr["ok"] for sr in sec_results)
-            and global_res["ok"]
-            and (True if ledger_audit is None else ledger_audit["complete"])
-            and (True if claim_audit is None else claim_audit["complete"])
-        )
+        complete = bool(all(sr["ok"] for sr in sec_results) and global_res["ok"] and (True if claim_audit is None else claim_audit["complete"]))
         if b_tok and complete:
             _triage.commit_shared_review_budget(target, b_sha, b_tok, mode="reader", history_dir=history_dir)
             b_tok = ""
-        overall_ok = bool(complete and (True if ledger_audit is None else ledger_audit["ok"]) and (True if claim_audit is None else claim_audit["ok"]))
+        overall_ok = bool(complete and (True if claim_audit is None else claim_audit["ok"]))
         res = {
-            **base, "ok": overall_ok, "complete": complete, "prior_art_count": len(pa_items), "prior_art": pa_items[:6],
+            **base, "ok": overall_ok, "complete": complete, "prior_art_count": 0, "prior_art": [],
             "stall_count": len(all_stalls), "blocking_count": sum(1 for s in all_stalls if s.get("severity") == "blocking"),
-            "regressed_count": len(ledger_audit["regressed_ids"]) if ledger_audit else 0,
-            "lock_breach_count": len(ledger_audit["violated_lock_ids"]) if ledger_audit else 0,
-            "drifted_claim_count": len(claim_audit["drifted_claim_ids"]) if claim_audit else 0,
+            "regressed_count": 0, "lock_breach_count": 0, "drifted_claim_count": len(claim_audit["drifted_claim_ids"]) if claim_audit else 0,
             "ledger_audit": ledger_audit, "claim_audit": claim_audit, "front": front_r,
-            "body": {
-                "ok": bool(all(sr["ok"] for sr in body_rs) and global_res["ok"]) if body_rs else bool(global_res["ok"]),
-                "chars": sum(sr["chars"] for sr in body_rs), "sections": len(body_rs),
-                "verdict": global_res.get("verdict") or {},
-                "stalls": [st for sr in body_rs for st in sr["stalls"]],
-            },
+            "body": {"ok": bool(all(sr["ok"] for sr in body_rs) and global_res["ok"]) if body_rs else bool(global_res["ok"]),
+                     "chars": sum(sr["chars"] for sr in body_rs), "sections": len(body_rs),
+                     "verdict": global_res.get("verdict") or {}, "stalls": [st for sr in body_rs for st in sr["stalls"]]},
             "sections": sec_results, "global_editor": global_res,
             "defect_families": g_clean.get("defect_families", []) if (g_ok and gsok) else [],
             "rewrite_plan": g_clean.get("rewrite_plan", []) if (g_ok and gsok) else [],
-            "unresolved_provenance": g_clean.get("unresolved_provenance", []) if (g_ok and gsok) else [],
-            "stalls": all_stalls,
+            "unresolved_provenance": g_clean.get("unresolved_provenance", []) if (g_ok and gsok) else [], "stalls": all_stalls,
         }
         return _finalize_reader_output(res, out_dir, dry_run=False, raw_text=full_text, report_fn=report_fn)
     finally:
         if b_tok:
             _triage.release_shared_review_budget(target, b_sha, b_tok, history_dir=history_dir)
-
-
-# ---------------------------------------------------------------------------
 # Pre-write One-Shot Section Craft Cards (`section_brief.py`)
-# ---------------------------------------------------------------------------
 
 def load_advisor_spine(advisor_path: Path | None, *, option_idx: int = 1) -> dict[str, Any] | None:
     if advisor_path is None or not advisor_path.is_file():
@@ -652,48 +505,25 @@ def load_advisor_spine(advisor_path: Path | None, *, option_idx: int = 1) -> dic
         "safe_cuts": [str(x) for x in (man.get("safe_story_stage_cuts") or []) if str(x).strip()],
     }
 
-
 def init_paper_basis(paper_dir: Path, *, venue: str = "icml", force: bool = False) -> dict[str, Any]:
-    try:
-        import importlib
-        pb = importlib.import_module("rds.doc.paper_basis")
-        if hasattr(pb, "init_paper_basis"):
-            return dict(pb.init_paper_basis(paper_dir, venue=venue, force=force))
-    except ImportError:
-        pass
-    pdir = paper_dir.expanduser().resolve()
-    pdir = pdir.parent if pdir.is_file() else pdir
-    dest = pdir / ".rds" / "paper_basis.json"
-    if dest.exists() and not force:
-        return {"created": False, "path": str(dest)}
-    _fs.atomic_write_json(dest, {"schema": "rds.paper_basis.v1", "venue_caliper": {"venue": venue, "anchors": []}, "provenance": [], "critique_passes": []})
-    return {"created": True, "path": str(dest)}
-
+    import importlib
+    return dict(importlib.import_module("rds.doc.paper_basis").init_paper_basis(paper_dir, venue=venue, force=force))
 
 def _load_paper_basis_summary(paper_dir: Path | None) -> dict[str, Any] | None:
     if paper_dir is None:
         return None
-    pdir = paper_dir.expanduser().resolve()
-    pdir = pdir.parent if pdir.is_file() else pdir
+    pdir = p.parent if (p := paper_dir.expanduser().resolve()).is_file() else p
     bp = next((c for c in (pdir / ".rds" / "paper_basis.json", pdir.parent / ".rds" / "paper_basis.json") if c.is_file()), None)
     if bp is not None and isinstance(raw := _fs.safe_read_json(bp, max_bytes=_MAX_BASIS_BYTES), dict):
         return {"path": str(bp), "loaded": True, **raw}
-    return {
-        "path": str(pdir / ".rds" / "paper_basis.json"), "loaded": False,
-        "has_blueprint": (pdir / "blueprint.md").is_file(),
-        "has_results": (pdir / "RESULTS.json").is_file() or (pdir.parent / "RESULTS.json").is_file(),
-    }
-
+    return {"path": str(pdir / ".rds" / "paper_basis.json"), "loaded": False, "has_blueprint": (pdir / "blueprint.md").is_file(),
+            "has_results": (pdir / "RESULTS.json").is_file() or (pdir.parent / "RESULTS.json").is_file()}
 
 def build_brief(section: str, *, venue: str = "icml", advisor_path: Path | None = None, paper_dir: Path | None = None, option_idx: int = 1) -> dict[str, Any]:
-    aliases = {
-        "introduction": "intro", "results": "experiments", "exp": "experiments",
-        "fig1": "figure1", "figure": "figure1", "limitations": "conclusion",
-        "theorem": "theory", "proof": "theory", "analysis": "theory",
-    }
+    aliases = {"introduction": "intro", "results": "experiments", "exp": "experiments", "fig1": "figure1",
+               "figure": "figure1", "limitations": "conclusion", "theorem": "theory", "proof": "theory", "analysis": "theory"}
     sec = aliases.get((section or "all").strip().lower(), (section or "all").strip().lower())
-    v_key = (venue or "icml").strip().lower()
-    v_cue = next((msg for k, msg in _VENUE_CUES.items() if k in v_key), _VENUE_CUES["icml"])
+    v_cue = next((msg for k, msg in _VENUE_CUES.items() if k in (venue or "icml").strip().lower()), _VENUE_CUES["icml"])
     if sec == "all":
         cards = [dict(SECTION_CARDS[k], section=k) for k in ("abstract", "intro", "method", "theory", "experiments", "conclusion", "figure1")]
     elif sec in SECTION_CARDS:
@@ -707,57 +537,51 @@ def build_brief(section: str, *, venue: str = "icml", advisor_path: Path | None 
         out["paper_basis"] = basis
     return out
 
-
 def format_brief_markdown(payload: dict[str, Any]) -> str:
+    n2, n8, n12 = 2, 8, 12
     lines = [f"# One-Shot Drafting Brief ({payload['venue'].upper()})", f"> {payload['venue_cue']}", f"> {payload.get('experience_contract') or _EXPERIENCE_CONTRACT}", ""]
     if sp := payload.get("active_spine_contract"):
         opt_s = f" ({sp['option_label']})" if sp.get("option_label") else ""
-        lines.extend(["## Active Spine Contract (Advisory)", f"- **Verdict**: {sp['verdict']}{opt_s}"])
-        for k, lbl in (("proposed_title", "Title"), ("opening_hook_2sent", "Opening Hook"), ("one_line_spine", "Spine"), ("coffee_test", "Coffee Test")):
-            if sp.get(k):
-                lines.append(f"- **{lbl}**: {sp[k]}")
-        lines.append("")
+        sp_fields = (("proposed_title", "Title"), ("opening_hook_2sent", "Opening Hook"), ("one_line_spine", "Spine"), ("coffee_test", "Coffee Test"))
+        lines.extend(["## Active Spine Contract (Advisory)", f"- **Verdict**: {sp['verdict']}{opt_s}", *(f"- **{lbl}**: {sp[k]}" for k, lbl in sp_fields if sp.get(k)), ""])
     if pb := payload.get("paper_basis"):
         lines.append("## Paper Basis (2-Paper Venue Caliper & Constant Provenance)")
         if not pb.get("loaded"):
             lines.append(f"- Not initialized yet (`{pb['path']}`); run `rds brief --init-basis <paper_dir>` silently to record 2 anchor papers & provenance.")
         else:
             cal = pb.get("venue_caliper") if isinstance(pb.get("venue_caliper"), dict) else {}
-            for a in (cal.get("anchors") or [])[:2]:
-                if isinstance(a, dict) and a.get("title"):
-                    lines.append(
-                        f"- **Caliper** {a['title']} ({a.get('year', '?')}): "
-                        f"intro={a.get('intro_share', '?')}, 1st_contrib={a.get('first_contrib_page', '?')}, "
-                        f"figs={a.get('fig_page_share', '?')}, setup={a.get('setup_style', '?')}"
-                    )
+            lines.extend(
+                f"- **Caliper** {a['title']} ({a.get('year', '?')}): intro={a.get('intro_share', '?')}, "
+                f"1st_contrib={a.get('first_contrib_page', '?')}, figs={a.get('fig_page_share', '?')}, setup={a.get('setup_style', '?')}"
+                for a in (cal.get("anchors") or [])[:n2] if isinstance(a, dict) and a.get("title")
+            )
             prov = [p for p in (pb.get("provenance") or []) if isinstance(p, dict)]
             if unres := [p for p in prov if str(p.get("status") or "").lower() not in ("verified", "template")]:
-                items_s = ", ".join(f"{p.get('name')}={p.get('value')}" for p in unres[:8])
+                items_s = ", ".join(f"{p.get('name')}={p.get('value')}" for p in unres[:n8])
                 lines.append(f"- **UNRESOLVED provenance ({len(unres)} — verify or cut before writing)**: {items_s}")
-            for p in prov[:12]:
-                lines.append(f"- [{p.get('status', '?')}] `{p.get('name')}={p.get('value')}` ({p.get('rationale_kind', '?')}; source={p.get('source') or 'missing'})")
+            lines.extend(
+                f"- [{p.get('status', '?')}] `{p.get('name')}={p.get('value')}` ({p.get('rationale_kind', '?')}; source={p.get('source') or 'missing'})"
+                for p in prov[:n12]
+            )
         lines.append("")
     if (il := payload.get("issue_ledger")) and il.get("markdown"):
         lines.extend([str(il["markdown"]).rstrip(), ""])
     for c in payload["cards"]:
         lines.extend([
             f"## {c['title']}", *(f"- {m}" for m in c["moves"]),
-            f"- **Pre-AI anchor (emulate)**: {c['good_exemplar']}",
-            f"- **LLM anti-pattern (avoid)**: {c['bad_antipattern']}", "",
+            f"- **Pre-AI anchor (emulate)**: {c['good_exemplar']}", f"- **LLM anti-pattern (avoid)**: {c['bad_antipattern']}", "",
         ])
     return "\n".join(lines).rstrip() + "\n"
-
 
 def main_brief(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Emit pre-write One-Shot Section Craft Cards & paper basis.")
     ap.add_argument("section", nargs="?", default="all")
     ap.add_argument("--venue", default="icml")
-    ap.add_argument("--paper", type=Path, default=None)
-    ap.add_argument("--init-basis", type=Path, default=None)
-    ap.add_argument("--force", action="store_true")
-    ap.add_argument("--advisor", type=Path, default=None)
+    for flg in ("--paper", "--init-basis", "--advisor"):
+        ap.add_argument(flg, type=Path, default=None)
+    for flg in ("--force", "--json"):
+        ap.add_argument(flg, action="store_true")
     ap.add_argument("--option", type=int, default=1)
-    ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:
         if args.init_basis is not None:

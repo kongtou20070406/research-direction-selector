@@ -2,42 +2,22 @@
 
 Zero LLM tokens. Loads calibrated AI-slop and terminology allowlists from `rds/doc/data/{prose_rules,terminology}.json`.
 """
-
 from __future__ import annotations
-
-import posixpath
-import re
-import sys
+import posixpath, re, sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
-
 sys.dont_write_bytecode = True
-
-import rds.doc.audit_prefix as audit_prefix
-import rds.doc.tex_parse as tex_parse
-import rds.kernel.workspace as kws
-
-_PR = tex_parse.load_doc_data("prose_rules")
-_TERM = tex_parse.load_doc_data("terminology")
-_NP = _PR["narrative_prose"]
-_NPP = _NP["patterns"]
-
-CANONICAL_DOMAINS: dict[str, str] = {"TAB-RESIZEBOX-CRAM": "tex_table_resizebox"}
-SURFACE_OWNERS: dict[str, str] = {"TAB-RESIZEBOX-CRAM": "layout_geometry:SHRINK_RESIZEBOX"}
-
-_AMBIGUOUS_ACRONYMS: frozenset[str] = frozenset(_TERM["ambiguous_acronyms"])
-_STD_HDR_ALLOW: frozenset[str] = frozenset(_TERM["std_hdr_allow"])
-_NON_BENCH_ALLOW: frozenset[str] = frozenset(_TERM["non_bench_allow"])
-_GENERIC_TABLE_DECS: frozenset[str] = frozenset(_NP["generic_table_decs"])
-
+import rds.doc.audit_prefix as audit_prefix, rds.doc.tex_parse as tex_parse, rds.kernel.workspace as kws
+_PR, _TERM = tex_parse.load_doc_data("prose_rules"), tex_parse.load_doc_data("terminology")
+_NP, _NPP = _PR["narrative_prose"], _PR["narrative_prose"]["patterns"]
+CANONICAL_DOMAINS, SURFACE_OWNERS = {"TAB-RESIZEBOX-CRAM": "tex_table_resizebox"}, {"TAB-RESIZEBOX-CRAM": "layout_geometry:SHRINK_RESIZEBOX"}
+_AMBIGUOUS_ACRONYMS, _STD_HDR_ALLOW = frozenset(_TERM["ambiguous_acronyms"]), frozenset(_TERM["std_hdr_allow"])
+_NON_BENCH_ALLOW, _GENERIC_TABLE_DECS = frozenset(_TERM["non_bench_allow"]), frozenset(_NP["generic_table_decs"])
 _TABLE_ENV_RE = re.compile(r"\\begin\{(?:tabular\*?|tabularx|tabulary|longtable)\}.*?\\end\{(?:tabular\*?|tabularx|tabulary|longtable)\}", re.S)
 _APPENDIX_RE = re.compile(r"\\appendix\b|\\begin\{appendices\}")
 _TABLE_FLOAT_RE = re.compile(r"\\begin\{table\*?\}(.*?)\\end\{table\*?\}", re.S)
 _TABLE_SPAN_RE = re.compile(r"\\begin\{(table\*?|sidewaystable\*?|longtable)\}.*?\\end\{\1\}", re.S)
-
-# ── Narrative & Parity Regexes ───────────────────────────────────────────────
-
 _SECTION_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}")
 _CAPTION_START_RE = re.compile(r"\\caption(?:\[[^\]]*\])?\{")
 _FLOAT_LABEL_RE = re.compile(r"\\label\{((?:fig|tab|table|figure):[^}]+)\}", re.I)
@@ -115,17 +95,12 @@ _ABBR_DOT_RE = re.compile(r"\b(vs|Fig|Figs|Tab|Sec|Eq|App|Prop|Thm|Lem|Cor|Alg|D
 _APPENDIX_FILE_RE = re.compile(r"(?:^|/)(?:appendi(?:x|ces)|app[_-])", re.I)
 _EXCLUDED_SCAN_DIRS = tex_parse.EXCLUDED_TEX_DIRS | frozenset({"reviews", "review_out", ".git", "build", "dist"})
 
-
-# ── Shared Appendix & Normalization Helpers ──────────────────────────────────
-
 def _clean_tex_no_envs(raw: str) -> str:
     return tex_parse.strip_tex_comments(tex_parse.strip_comment_and_verbatim_envs(raw, preserve_newlines=True))
-
 
 def _norm_rel_tex(rel: str) -> str:
     s = posixpath.normpath(rel.replace("\\", "/").strip()).removeprefix("./")
     return s[:-4] if s.lower().endswith(".tex") else s
-
 
 def _doc_body_no_macros(clean: str) -> str:
     s = _VERBATIM_ENV_RE.sub(" ", clean)
@@ -133,17 +108,16 @@ def _doc_body_no_macros(clean: str) -> str:
         s = s.split("\\begin{document}", 1)[1].split("\\end{document}", 1)[0]
     return tex_parse.mask_macro_defs(_MACRO_LINE_RE.sub("", s))
 
-
 def _collect_appendix_state(file_texts: list[tuple[str, str]]) -> tuple[dict[str, str], set[str], dict[str, int]]:
     raw_map = {_norm_rel_tex(rel): _clean_tex_no_envs(raw) for rel, raw in file_texts}
     body_map = {k: _doc_body_no_macros(v) for k, v in raw_map.items()}
     def _resolve(root_dir: str, owner: str, ref: str) -> str | None:
         rn, od = _norm_rel_tex(ref), posixpath.dirname(owner)
-        for cand in ([_norm_rel_tex(f"{root_dir}/{rn}")] if root_dir else []) + [rn] + ([_norm_rel_tex(f"{od}/{rn}")] if od else []):
-            if cand in raw_map:
-                return cand
-        cands = [k for k in raw_map if k.endswith("/" + rn)]
-        return cands[0] if len(cands) == 1 else None
+        cands = ([_norm_rel_tex(f"{root_dir}/{rn}")] if root_dir else []) + [rn] + ([_norm_rel_tex(f"{od}/{rn}")] if od else [])
+        if hit := next((c for c in cands if c in raw_map), None):
+            return hit
+        tail = [k for k in raw_map if k.endswith("/" + rn)]
+        return tail[0] if len(tail) == 1 else None
     heur_app = {k for k in raw_map if _APPENDIX_FILE_RE.search(k)}
     app_rels, main_seen, main_cuts, memo = set(heur_app), set(), {}, {}
     def _walk(node: str, root_dir: str, in_app: bool, scoped_app: bool, active: set[str]) -> bool:
@@ -158,8 +132,10 @@ def _collect_appendix_state(file_texts: list[tuple[str, str]]) -> tuple[dict[str
                 if not cur_app and not scoped_app:
                     main_cuts[node] = min(main_cuts.get(node, m.start()), m.start())
                 cur_app = True
-            elif m.group(2): env_d += 1
-            elif m.group(3): env_d = max(0, env_d - 1)
+            elif m.group(2):
+                env_d += 1
+            elif m.group(3):
+                env_d = max(0, env_d - 1)
             elif tgt := _resolve(root_dir, node, m.group(4)):
                 eff_app = cur_app or scoped_app or (env_d > 0) or (node in heur_app)
                 (app_rels if eff_app else main_seen).add(tgt)
@@ -176,29 +152,21 @@ def _collect_appendix_state(file_texts: list[tuple[str, str]]) -> tuple[dict[str
         _walk(k, posixpath.dirname(k), False, True, set())
     return body_map, app_rels - main_seen, main_cuts
 
-
-# ── Part 2: Prose Numeric Hygiene, Table Parity & Narrative Spine ────────────
-
 def _strip_table_caption_defs(text: str) -> str:
     _safe = lambda m: m.group(0) if _CAP_HARD_SHORTHAND_RE.search(m.group(0)) else " "
     _sg = lambda m: m.group(0) if (_CAP_HARD_SHORTHAND_RE.search(m.group(2)) or len(_CAP_NUM_RE.findall(m.group(2))) >= 2) else m.group(1)
     return _TAB_DEF_INLINE_RE.sub(_safe, _TAB_DEF_GLOSS_RE.sub(_sg, _TAB_DEF_PAREN_RE.sub(_safe, text)))
 
-
 def _extract_captions_with_table_flag(tex: str) -> list[tuple[int, str, bool, bool]]:
     tab_spans = [(m.start(), m.end()) for m in _TABLE_SPAN_RE.finditer(tex)]
     return [(s, b, u, any(a <= s < e for a, e in tab_spans) or bool(re.search(r"\\captionof\s*\{\s*table\s*\}", tex[max(0, s - 32) : s + 32]))) for s, _, b, u in tex_parse.extract_captions(tex)]
-
-
 _extract_captions = _extract_captions_with_table_flag
-
 
 def _norm_signed_nums(tex: str) -> str:
     s = _TEX_PM_SEP_RE.sub(" ", _TEX_REL_OP_RE.sub(" = ", tex))
     s = re.sub(r"(?<![A-Za-z0-9_.])\d+\s*\^\s*\{?\s*\d+\s*\}?", " 1 ", _SCI_NOT_RE.sub(" 1 ", s))
     s = _THOUSANDS_RE.sub(lambda m: m.group(1).replace(",", ""), s)
     return re.sub(r"\$\s*-\s*(?:\$\s*)?|−\s*|(?<=[($,;=<>:])\s*-\s+(?=\d)", "-", s)
-
 
 def _check_prose_numeric_hygiene(rel: str, body_clean: str, table_decs: set[str], app_rels: set[str], main_cut: int | None, emit: Any) -> None:
     if _norm_rel_tex(rel) in app_rels:
@@ -233,18 +201,15 @@ def _check_prose_numeric_hygiene(rel: str, body_clean: str, table_decs: set[str]
     if reasons:
         emit("NARR-PROSE-NUM-STUFF", f"{rel}: prose numeric/parenthetical clutter ({'; '.join(reasons)}); keep Main Table for primary comparison and move secondary breakdowns to Appendix")
 
-
 def _tok_initials(tok: str) -> str:
     parts = re.split(r"[-_]", tok)
     return "".join(c for c in parts[0] if c.isupper()) + (f"-{parts[1]}" if len(parts) > 1 and parts[1].isdigit() else "")
-
 
 def _tok_in_blob(tok: str, blob: str) -> bool:
     if re.search(rf"(?<![a-z0-9]){re.escape(tok.lower())}(?![a-z0-9])", blob.lower()): return True
     if len(init := _tok_initials(tok)) >= 2 and re.search(rf"(?<![A-Za-z0-9]){re.escape(init)}(?![A-Za-z0-9])", blob): return True
     p0 = re.split(r"[-_]", tok)[0]
     return len(p0) >= 6 and bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(p0[:5])}(?![A-Za-z0-9])", blob, re.I))
-
 
 def _check_tables_and_parity(combined_clean: str, main_end: int, emit: Any) -> None:
     title_toks = {t.lower() for m in re.finditer(r"\\(?:title|icmltitle)\{([^}]*)\}", combined_clean) for t in re.findall(r"[A-Za-z0-9-]+", m.group(1))}
@@ -324,7 +289,6 @@ def _check_tables_and_parity(combined_clean: str, main_end: int, emit: Any) -> N
             where = [f"{t} (in {next(iter(sorted(global_bench[t.lower()])))})" if t.lower() in global_bench else f"{t} (nowhere in tables)" for t in missing[:4]]
             emit("PARITY-PROSE-TABLE", f"prose citing Table~\\ref{{{tlbl}}} mentions benchmark(s) absent from that table: {', '.join(where)}")
 
-
 def check_prose_table_parity(tex_text: str) -> dict[str, Any]:
     """Check prose-vs-table benchmark/caption parity and table hygiene on one `.tex` blob."""
     clean = _clean_tex_no_envs(tex_text or "")
@@ -332,8 +296,6 @@ def check_prose_table_parity(tex_text: str) -> dict[str, Any]:
     findings: list[str] = []
     _check_tables_and_parity(clean, main_end, lambda c, m: findings.append(f"{c} {m}"))
     return {"ok": not findings, "finding_count": len(findings), "findings": findings}
-
-
 _HEAVY_INLINE_OP_RE = re.compile(r"(?:=|\\le\b|\\leq\b|\\ge\b|\\geq\b|\\sum\b|\\int\b|\\prod\b|\\implies\b|\\iff\b|\\to\b|\\mapsto\b)")
 _TRIVIAL_ABS_MATH_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:\\times\s*\d+|%|\\\%|\^\{\\circ\})?$")
 _ABS_TWO_COL_RE = re.compile(
@@ -341,7 +303,6 @@ _ABS_TWO_COL_RE = re.compile(
     r"|\\usepackage(?:\[[^\]]*\])?\{[^}]*\b(?:icml\d*|cvpr|iccv|aaai\d*|acl|emnlp|naacl|kdd|siggraph|ieee\w*)\b[^}]*\}", re.I,
 )
 _ABS_ABBR_RE = re.compile(r"\b(et al|e\.g|i\.e|vs|Eq|Eqs|Fig|Figs|Tab|Sec|Thm|Prop|Lem|Def|App|cf)\.", re.I)
-
 
 def scan_abstract_math_soup(abs_raw: str) -> str:
     """Return diagnostic reason when an Abstract packs display math or heavy inline formula soup."""
@@ -351,7 +312,6 @@ def scan_abstract_math_soup(abs_raw: str) -> str:
     non_triv = [s for s in spans if not _TRIVIAL_ABS_MATH_RE.fullmatch(s)]
     long_eqs = [s for s in non_triv if len(s) >= 24 and _HEAVY_INLINE_OP_RE.search(s)]
     return f"{len(non_triv)} inline math spans ({len(long_eqs)} inline equations >=24c)" if (len(non_triv) >= 5 or len(long_eqs) >= 2) else ""
-
 
 def measure_abstract(raw_tex: str) -> dict[str, Any]:
     """Single-source Abstract gauge: hyphen-split words, sentence lengths, side-clause stuffing & arXiv 1,920-char budget."""
@@ -384,7 +344,6 @@ def measure_abstract(raw_tex: str) -> dict[str, Any]:
         "gauge": f"{words}w | {len(sents)} sents (max {max_sw}w){p_note} | {arxiv_c}/1920 arXiv chars [{tag}]",
     }
 
-
 def scan_abstract_length(raw_tex: str) -> list[tuple[str, str]]:
     """Emit calibrated Abstract length, paragraph, arXiv 1,920-char & clause-stuffing diagnostics."""
     g = measure_abstract(raw_tex)
@@ -404,7 +363,6 @@ def scan_abstract_length(raw_tex: str) -> list[tuple[str, str]]:
         out.append(("NARR-ABS-STUFFING", f"abstract: Abstract packs a {msw}w sentence / {si} parenthetical-or-dash side clauses; keep 4-6 crisp sentences (max <=42w) without `(including ...)` lists"))
     return out
 
-
 def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run deterministic narrative, concept-hygiene, overclaim & structural-spine checks."""
     conf = cfg or {}
@@ -420,7 +378,6 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
     def _emit(bucket: list[str], code: str, msg: str) -> None:
         if not any(x and code.lower().startswith(x) for x in allow | disabled):
             bucket.append(f"{code} {msg}")
-
     clean_files = [(rel, _clean_tex_no_envs(t)) for rel, t in file_texts]
     combined_clean = "\n\n".join(c for _, c in clean_files)
     table_decs = {d for m in _TABLE_ENV_RE.finditer(combined_clean) for d in _PROSE_DEC_RE.findall(_norm_signed_nums(m.group(0))) if d.lstrip("-") not in _GENERIC_TABLE_DECS}
@@ -430,7 +387,6 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
     app_chunks = [c for r, c in clean_files if _norm_rel_tex(r) in app_rels] + [_APPENDIX_RE.split(c, 1)[1] for r, c in clean_files if _norm_rel_tex(r) not in app_rels and _APPENDIX_RE.search(c)]
     ordered_clean = main_body + ("\n\n\\appendix\n\n" + "\n\n".join(app_chunks) if app_chunks else "")
     deprecated_terms = [(str(b), str(canon)) for canon, bads in (conf.get("terms") or {}).items() if isinstance(conf.get("terms"), dict) for b in ([bads] if isinstance(bads, str) else list(bads or [])) if b and b != canon]
-
     for rel, clean in clean_files:
         rk, app_m = _norm_rel_tex(rel), _APPENDIX_RE.search(clean)
         app_pos = 0 if rk in app_rels else (app_m.start() if app_m else len(clean))
@@ -450,7 +406,6 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
             for bad, canon in deprecated_terms:
                 if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])", body):
                     _emit(errors, "CONCEPT-FIG-TEXT-DRIFT", f"{rel}:{ln}: caption uses stale term {bad!r} instead of {canon!r}")
-
     main_refs: dict[str, int] = {}
     for m in _REF_KEYS_RE.finditer(main_body):
         for k in (x.strip() for x in m.group(1).split(",")):
@@ -464,7 +419,6 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
         if lbl not in main_refs: _emit(errors, "SPINE-FLOAT-UNREFERENCED", f"main-body float \\label{{{lbl}}} is never referenced in main text")
         elif main_refs[lbl] > m.start() and (sum(1 for s in sec_offsets if s <= main_refs[lbl]) - sum(1 for s in sec_offsets if s <= m.start())) >= 2:
             _emit(warnings, "SPINE-FLOAT-LATE-REF", f"float \\label{{{lbl}}} appears >=2 sections before its first \\ref")
-
     acro_senses: dict[str, set[str]] = defaultdict(set)
     plain_all = tex_parse.latex_to_text(combined_clean)
     for m in _ACRONYM_EXP_RE.finditer(plain_all):
@@ -475,7 +429,6 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
         if len(senses) > 1: _emit(errors, f"CONCEPT-SENSE-CLASH-{acr}", f"acronym {acr} expanded to conflicting senses: {', '.join(sorted(senses))}")
     if len(coinages := {m.group(1).strip() for m in _COINAGE_RE.finditer(plain_all)}) > 4:
         _emit(warnings, "CONCEPT-TITLECASE-COINAGE", f"{len(coinages)} coined framework names (>4): {', '.join(sorted(coinages)[:6])}")
-
     for rel, clean in clean_files:
         rk = _norm_rel_tex(rel)
         prose_tex = tex_parse.mask_inline_math(re.sub(r"(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]", " ", re.sub(r"\\begin\{(equation|align|gather|multline)\*?\}.*?\\end\{\1\*?\}", " ", _TABLE_ENV_RE.sub(" ", clean), flags=re.S)), " MATH ")
@@ -526,7 +479,6 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
                 if _LET_MATH_START_RE.search(after.lstrip()): _emit(warnings, "SPINE-MATH-FIRST", f"{rel}: section '{title}' opens with 'Let $...$'")
                 elif (eq_m := _DISPLAY_EQ_RE.search(after)) and len(tex_parse.latex_to_text(after[: eq_m.start()]).split()) < 15:
                     _emit(warnings, "SPINE-MATH-FIRST", f"{rel}: section '{title}' opens with display math before motivation")
-
     if abs_m := _ABS_RE.search(combined_clean):
         abs_inner = re.sub(r"\\(?:input|include)\s*\{([^}]+)\}", lambda m: raw_by_norm.get(_norm_rel_tex(m.group(1)), m.group(0)), abs_m.group(1))
         abs_raw = tex_parse.strip_cites(abs_inner)
@@ -537,7 +489,6 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
         for ac, am in scan_abstract_length(combined_clean[: abs_m.start()] + f"\\begin{{abstract}}{abs_raw}\\end{{abstract}}" + combined_clean[abs_m.end() :]):
             _emit(warnings, ac, am)
     audit_prefix.check_front_door_readability(main_body, lambda c, m: _emit(warnings, c, m), latex_to_text_fn=tex_parse.latex_to_text)
-
     comb_prose = tex_parse.mask_inline_math(re.sub(r"(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]", " ", re.sub(r"\\begin\{(equation|align|gather|multline)\*?\}.*?\\end\{\1\*?\}", " ", _TABLE_ENV_RE.sub(" ", combined_clean), flags=re.S)), " MATH ")
     comb_plain = tex_parse.latex_to_text(re.sub(r"\\(?:ref|cref|Cref|autoref|eqref)\*?\{[^}]+\}\s*\([a-zA-Z0-9]+\)", "REF", comb_prose))
     en_w_all = max(1, len(re.findall(r"[A-Za-z]+", comb_plain)))
@@ -578,7 +529,6 @@ def check_narrative_texts(file_texts: list[tuple[str, str]], *, cfg: dict[str, A
             up_sugs.append({"kind": "align_canonical_terms", "trigger": ",".join(sorted(t2)), "suggestion": "Replace coined metaphors/class codes with canonical textbook terms.", "why": "Canonical terminology removes reviewer friction."})
     return {"errors": errors, "warnings": warnings, "checked_files": len(file_texts), "toolkits": list(active_toolkits), "exposition_ml": {}, "upstream_suggestions": up_sugs}
 
-
 def check_paper_dir(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     texs = sorted(p for p in paper_dir.rglob("*.tex") if not (_EXCLUDED_SCAN_DIRS & set(p.relative_to(paper_dir).parts)))
     cfg_main = str((cfg or {}).get("main_tex") or (cfg or {}).get("main") or "").strip()
@@ -586,27 +536,27 @@ def check_paper_dir(paper_dir: Path, *, cfg: dict[str, Any] | None = None) -> di
     root_texs = [paper_dir / cfg_main] if (cfg_main and (paper_dir / cfg_main).is_file()) else []
     if not root_texs:
         for allow_zh in (False, True):
-            cands = []
-            for p in sorted(paper_dir.glob("*.tex")):
-                if not allow_zh and p.name.endswith("_zh.tex"): continue
-                txt = p.read_text(encoding="utf-8-sig", errors="replace")
-                if _is_tikz(txt): continue
-                nc = _clean_tex_no_envs(txt)
-                if "\\begin{document}" in nc or re.search(r"\\(?:input|include)\s*\{", nc):
-                    cands.append((0 if "\\begin{document}" in nc else 1, 0 if p.stem.lower() in {"main", "paper", "manuscript"} else 1, p.name, p))
+            cands = [
+                (0 if "\\begin{document}" in nc else 1, 0 if p.stem.lower() in {"main", "paper", "manuscript"} else 1, p.name, p)
+                for p in sorted(paper_dir.glob("*.tex"))
+                if (allow_zh or not p.name.endswith("_zh.tex")) and not _is_tikz(txt := p.read_text(encoding="utf-8-sig", errors="replace"))
+                and ("\\begin{document}" in (nc := _clean_tex_no_envs(txt)) or re.search(r"\\(?:input|include)\s*\{", nc))
+            ]
             if cands:
                 root_texs = [item[3] for item in sorted(cands)]
                 break
     if root_texs:
         seen: set[Path] = set()
-        exp = tex_parse.expand_tex_inputs(root_texs[0], root_dir=paper_dir, loaded=seen, strip_comments=True, mask_macros=True, strip_comment_envs=True, preserve_verbatim=True, exclude_dirs=_EXCLUDED_SCAN_DIRS, preserve_newlines=True)
+        exp = tex_parse.expand_tex_inputs(
+            root_texs[0], root_dir=paper_dir, loaded=seen, strip_comments=True, mask_macros=True,
+            strip_comment_envs=True, preserve_verbatim=True, exclude_dirs=_EXCLUDED_SCAN_DIRS, preserve_newlines=True,
+        )
         pairs = [(root_texs[0].relative_to(paper_dir).as_posix(), exp)]
         if not (cfg_main and (paper_dir / cfg_main).is_file()) and len(seen) <= 1:
-            for p in texs:
-                if p.resolve() in seen or p.name.endswith("_zh.tex") or "sections_zh" in p.relative_to(paper_dir).parts: continue
-                txt = p.read_text(encoding="utf-8-sig", errors="replace")
-                if "\\begin{document}" not in _clean_tex_no_envs(txt) and not _is_tikz(txt): pairs.append((p.relative_to(paper_dir).as_posix(), txt))
-        out = check_narrative_texts(pairs, cfg=cfg)
-    else:
-        out = check_narrative_texts([(p.relative_to(paper_dir).as_posix(), txt) for p in texs if not _is_tikz(txt := p.read_text(encoding="utf-8-sig", errors="replace"))], cfg=cfg)
-    return out
+            pairs.extend(
+                (p.relative_to(paper_dir).as_posix(), txt) for p in texs
+                if p.resolve() not in seen and not p.name.endswith("_zh.tex") and "sections_zh" not in p.relative_to(paper_dir).parts
+                and "\\begin{document}" not in _clean_tex_no_envs(txt := p.read_text(encoding="utf-8-sig", errors="replace")) and not _is_tikz(txt)
+            )
+        return check_narrative_texts(pairs, cfg=cfg)
+    return check_narrative_texts([(p.relative_to(paper_dir).as_posix(), txt) for p in texs if not _is_tikz(txt := p.read_text(encoding="utf-8-sig", errors="replace"))], cfg=cfg)

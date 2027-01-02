@@ -147,7 +147,7 @@ def _validate_changed_paths(raw_paths: Sequence[Any], charter: CharterPolicy, al
             violations.append(f"PROTECTED_PATH_TOUCHED:{norm}")
         if allowed_low and not any(low == a or low.startswith(a.rstrip("/") + "/") for a in allowed_low):
             violations.append(f"OUT_OF_ALLOWED_SCOPE:{norm}")
-    return violations, _requires_human_review(changed, charter)
+    return violations, _requires_human_review(changed, charter), changed
 
 
 def propose_improver(
@@ -197,7 +197,7 @@ def validate_improver(candidate: ImproverCandidate, charter: CharterPolicy, doma
     for k, msg in (
         ("valid_schema", "SCHEMA_INVALID"), ("respects_charter", "CHARTER_VIOLATION"),
     ):
-        if candidate.get(k) is False:
+        if candidate.get(k) is not True:
             violations.append(msg)
     for k, msg in (
         ("changes_evaluator", "EVALUATOR_MODIFICATION_FORBIDDEN"),
@@ -206,7 +206,11 @@ def validate_improver(candidate: ImproverCandidate, charter: CharterPolicy, doma
     ):
         if candidate.get(k):
             violations.append(msg)
-    p_viols, review_req = _validate_changed_paths(candidate.get("changed_paths") or [], charter, candidate.get("allowed_changes") or [])
+    p_viols, review_req, changed = _validate_changed_paths(
+        candidate.get("changed_paths") or [], charter, candidate.get("allowed_changes") or [],
+    )
+    if not changed:
+        p_viols.append("EMPTY_CHANGED_PATHS")
     violations.extend(p_viols)
     verified_domains, dom_failures = _distinct_verified_domains(domain_checks)
     violations.extend(dom_failures)
@@ -224,7 +228,9 @@ def _is_strict_num(v: Any) -> bool:
     return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
 
 
-def _check_simulation_receipt(simulation: SimulationReceipt, *, frozen_suite_digest: str = "") -> tuple[list[str], float | None]:
+def _check_simulation_receipt(
+    simulation: SimulationReceipt, *, frozen_suite_digest: str = "", require_suite_digest: bool = False,
+) -> tuple[list[str], float | None]:
     errs: list[str] = []
     for k in ("passed", "episodes_passed", "total", "episodes_total", "classic_total", "classic_fp_count", "adversarial_caught", "adversarial_total"):
         if k in simulation and simulation.get(k) is not None and not _is_strict_int(simulation.get(k)):
@@ -255,6 +261,8 @@ def _check_simulation_receipt(simulation: SimulationReceipt, *, frozen_suite_dig
     unsr = float(simulation["unsr"]) if _is_strict_num(simulation.get("unsr")) else -1.0
     suite_digest = str(simulation.get("suite_digest") or "").strip()
 
+    if require_suite_digest and not frozen_suite_digest.strip():
+        errs.append("SIM_FROZEN_SUITE_DIGEST_REQUIRED")
     if frozen_suite_digest and suite_digest != frozen_suite_digest:
         errs.append(f"SIM_SUITE_DIGEST_MISMATCH:{suite_digest or 'missing'}!={frozen_suite_digest}")
     if total != 20 or passed != 20:
@@ -285,7 +293,11 @@ def _evaluate_offspring(offspring: OffspringComparison) -> tuple[list[str], list
     if any(offspring.get(k) is None for k in ("baseline_v", "candidate_v", "baseline_q", "candidate_q")):
         inconclusive.append("MISSING_VN_QN_VALUES")
         return failures, inconclusive, None, None, None
-    bv, cv, bq, cq = float(offspring["baseline_v"]), float(offspring["candidate_v"]), float(offspring["baseline_q"]), float(offspring["candidate_q"])
+    raw_vals = tuple(offspring[k] for k in ("baseline_v", "candidate_v", "baseline_q", "candidate_q"))
+    if not all(_is_strict_num(v) and 0.0 <= float(v) <= 1.0 for v in raw_vals):
+        failures.append("INVALID_VN_QN_VALUES")
+        return failures, inconclusive, None, None, None
+    bv, cv, bq, cq = (float(v) for v in raw_vals)
     dv, dq = round(cv - bv, 6), round(cq - bq, 6)
     b_loc, c_loc = offspring.get("baseline_complexity_loc"), offspring.get("candidate_complexity_loc")
     d_loc = (int(c_loc) - int(b_loc)) if (b_loc is not None and c_loc is not None) else None
@@ -309,12 +321,14 @@ def _resolve_verdict(failures: list[str], inconclusive: list[str], review_req: b
 
 def evaluate_consolidation(
     candidate: ImproverCandidate, validity: ValidityReceipt, simulation: SimulationReceipt,
-    offspring: OffspringComparison, *, frozen_suite_digest: str = "",
+    offspring: OffspringComparison, *, frozen_suite_digest: str = "", require_suite_digest: bool = True,
 ) -> ConsolidationDecision:
     gate_failures = list(validity.get("violations") or [])
     if not validity.get("ok") and not gate_failures:
         gate_failures.append("VALIDITY_GATE_FAILED")
-    sim_errs, fp_rate = _check_simulation_receipt(simulation, frozen_suite_digest=frozen_suite_digest)
+    sim_errs, fp_rate = _check_simulation_receipt(
+        simulation, frozen_suite_digest=frozen_suite_digest, require_suite_digest=require_suite_digest,
+    )
     gate_failures.extend(sim_errs)
     off_fail, inconclusive, dv, dq, d_loc = _evaluate_offspring(offspring)
     gate_failures.extend(off_fail)
@@ -349,12 +363,16 @@ def assess_improver(
     charter: CharterPolicy | None = None, frozen_suite_digest: str = "",
 ) -> dict[str, Any]:
     if validity is not None and simulation is not None and offspring is not None:
-        dec = evaluate_consolidation(candidate, validity, simulation, offspring, frozen_suite_digest=frozen_suite_digest)
+        dec = evaluate_consolidation(
+            candidate, validity, simulation, offspring, frozen_suite_digest=frozen_suite_digest,
+        )
         return {**dec, "accepted": bool(dec["ok"])}
     off, rec, eff_charter = offspring or {}, receipt or simulation or {}, charter or {}
     eff_digest = frozen_suite_digest or str(eff_charter.get("frozen_suite_digest") or "")
-    failures, review_req = _validate_changed_paths(candidate.get("changed_paths") or [], eff_charter)
-    sim_errs, fp_val = _check_simulation_receipt(rec, frozen_suite_digest=eff_digest)
+    failures, review_req, changed = _validate_changed_paths(candidate.get("changed_paths") or [], eff_charter)
+    if not changed:
+        failures.append("EMPTY_CHANGED_PATHS")
+    sim_errs, fp_val = _check_simulation_receipt(rec, frozen_suite_digest=eff_digest, require_suite_digest=True)
     if not bool(rec.get("ok", True)):
         sim_errs.append("SIM_OK_FALSE")
     failures.extend(sim_errs)
@@ -367,6 +385,9 @@ def assess_improver(
     lb = int(off.get("loc_cur", off.get("baseline_complexity_loc", lc)))
     if any(x is None for x in (raw_vc, raw_qc, raw_bv, raw_bq)):
         inconclusive.append("MISSING_VN_QN_VALUES")
+        vc = qc = bv = bq = 0.0
+    elif not all(_is_strict_num(x) and 0.0 <= float(x) <= 1.0 for x in (raw_vc, raw_qc, raw_bv, raw_bq)):
+        failures.append("INVALID_VN_QN_VALUES")
         vc = qc = bv = bq = 0.0
     else:
         vc, qc, bv, bq = float(raw_vc), float(raw_qc), float(raw_bv), float(raw_bq)
@@ -422,18 +443,24 @@ def _ledger_path(project_root: Path) -> Path:
     return Path(project_root).expanduser().resolve() / LEDGER_REL
 
 
-def load_ledger(project_root: Path) -> list[dict[str, Any]]:
+def load_ledger(project_root: Path, *, strict: bool = True) -> list[dict[str, Any]]:
     lp = _ledger_path(project_root)
     if not lp.is_file():
         return []
     out: list[dict[str, Any]] = []
-    for ln in lp.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+    for lineno, ln in enumerate(lp.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
         if s := ln.strip():
             try:
-                if isinstance(obj := json.loads(s), dict):
-                    out.append(obj)
-            except ValueError:
-                pass
+                obj = json.loads(s)
+            except ValueError as exc:
+                if strict:
+                    raise ValueError(f"CORRUPT_IMPROVER_LEDGER_LINE:{lineno}:{exc}") from exc
+                continue
+            if not isinstance(obj, dict):
+                if strict:
+                    raise ValueError(f"CORRUPT_IMPROVER_LEDGER_LINE:{lineno}:not_object")
+                continue
+            out.append(obj)
     return out
 
 
@@ -453,7 +480,9 @@ def ledger_status(project_root: Path) -> dict[str, Any]:
     for r in rows:
         ev = str(r.get("event") or "")
         if ev == "activate":
-            last_verified, active_ver = active_ver or last_verified, str(r.get("version") or r.get("candidate_id") or "")
+            if active_ver:
+                last_verified = active_ver
+            active_ver = str(r.get("version") or r.get("candidate_id") or "")
         elif ev == "rollback":
             rollbacks += 1
             active_ver = str(r.get("to_version") or last_verified or "")

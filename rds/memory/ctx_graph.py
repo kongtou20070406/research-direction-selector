@@ -32,6 +32,7 @@ from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
 
+from rds.kernel import fs as _fs  # noqa: E402
 from rds.memory import ctx_index as _cidx  # noqa: E402
 
 SCHEMA_VERSION = "rds.ctx_graph.v1"
@@ -44,17 +45,10 @@ _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u3400-\u9fff]{2,}")
 
 def _utc_now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
 def _dump(obj: Any, *, compact: bool = False) -> str:
-    sep = (",", ":") if compact else None
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=sep, allow_nan=True, default=str)
-
-
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":") if compact else None, allow_nan=True, default=str)
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
 def _parse_blob_ref(blob_ref: str) -> str:
     if not (m := _BLOB_REF_RE.fullmatch(str(blob_ref or "").strip())):
         raise ValueError(f"INVALID_BLOB_REF:{blob_ref!r}")
@@ -130,8 +124,6 @@ class Edge:
 def _node_id(rec: dict[str, Any]) -> str:
     keys = ("logical_id", "valid_time", "recorded_at", "media_type", "payload", "blob_ref", "tags", "span", "attrs")
     return _sha256(_dump({k: rec[k] for k in keys}, compact=True).encode("utf-8"))
-
-
 def _edge_id(rec: dict[str, Any]) -> str:
     keys = ("src", "dst", "kind", "role", "scope", "revision", "recorded_at", "qualifiers")
     return _sha256(_dump({k: rec[k] for k in keys}, compact=True).encode("utf-8"))
@@ -312,17 +304,17 @@ class ContextGraph:
 
     @contextlib.contextmanager
     def batch(self):
-        """Defer JSONL fsync and SQLite commit until outermost exit (savepoint/rollback on exception)."""
-        with self._lock:
+        """Defer JSONL fsync and SQLite commit until outermost exit (OS-locked, savepoint/rollback on error)."""
+        with self._lock, contextlib.ExitStack() as stack:
             is_outer, entered, conn, sp_name = self._batch_depth == 0, False, self._batch_conn, ""
             node_mark = edge_mark = 0
             pre_sizes: dict[Path, tuple[int | None, bool]] = {}
             try:
                 if is_outer:
+                    stack.enter_context(_fs.program_lock(self.root / ".graph_writer"))
                     conn = self._connect()
                     self._ensure_schema(conn)
-                    if not conn.in_transaction:
-                        conn.execute("BEGIN")
+                    if not conn.in_transaction: conn.execute("BEGIN")
                     self._batch_conn, self._batch_node_buf, self._batch_edge_buf = conn, [], []
                 else:
                     assert conn is not None
@@ -338,33 +330,26 @@ class ContextGraph:
                         if buf:
                             path.parent.mkdir(parents=True, exist_ok=True)
                             with path.open("a", encoding="utf-8", newline="\n") as fh:
-                                fh.write("".join(_dump(o) + "\n" for o in buf))
-                                fh.flush()
-                                os.fsync(fh.fileno())
-                    _cidx.sync_tms_on_commit(conn, self._batch_node_buf, self._batch_edge_buf)
+                                fh.write("".join(_dump(o) + "\n" for o in buf)); fh.flush(); os.fsync(fh.fileno())
+                    _cidx.sync_tms_on_commit(conn, self._batch_node_buf, self._batch_edge_buf,
+                                             nodes_path=self.nodes_path, edges_path=self.edges_path)
                     conn.commit()
                 elif sp_name and conn is not None:
                     conn.execute(f"RELEASE {sp_name}")
             except BaseException:
                 if is_outer:
-                    for path, (sz, ex) in pre_sizes.items():
-                        _restore_jsonl_size(path, sz, ex)
+                    for path, (sz, ex) in pre_sizes.items(): _restore_jsonl_size(path, sz, ex)
                     if conn is not None:
-                        with contextlib.suppress(sqlite3.Error):
-                            conn.rollback()
+                        with contextlib.suppress(sqlite3.Error): conn.rollback()
                 elif sp_name and conn is not None:
-                    with contextlib.suppress(sqlite3.Error):
-                        conn.execute(f"ROLLBACK TO {sp_name}")
-                        conn.execute(f"RELEASE {sp_name}")
+                    with contextlib.suppress(sqlite3.Error): conn.execute(f"ROLLBACK TO {sp_name}"); conn.execute(f"RELEASE {sp_name}")
                     del self._batch_node_buf[node_mark:], self._batch_edge_buf[edge_mark:]
                 raise
             finally:
-                if entered:
-                    self._batch_depth -= 1
+                if entered: self._batch_depth -= 1
                 if is_outer:
                     if conn is not None:
-                        with contextlib.suppress(sqlite3.Error):
-                            conn.close()
+                        with contextlib.suppress(sqlite3.Error): conn.close()
                     self._batch_conn, self._batch_node_buf, self._batch_edge_buf = None, [], []
 
     def _connect(self) -> sqlite3.Connection:
@@ -453,19 +438,16 @@ class ContextGraph:
         return raw
 
     def _write_record(self, table: str, item: Node | Edge, buf: list[dict[str, Any]], path: Path, insert_fn) -> None:
+        del path
         with self._lock:
-            if self._batch_conn is not None:
-                if self._batch_conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (item.id,)).fetchone() is None:
-                    buf.append(item.to_dict())
-                    insert_fn(self._batch_conn, item)
+            if self._batch_conn is None:
+                with self.batch():
+                    tgt = self._batch_node_buf if table == "nodes" else self._batch_edge_buf
+                    self._write_record(table, item, tgt, self.nodes_path, insert_fn)
                 return
-            with self._conn_ctx() as conn:
-                if conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (item.id,)).fetchone() is None:
-                    d = item.to_dict()
-                    _append_jsonl(path, d)
-                    insert_fn(conn, item)
-                    _cidx.sync_tms_on_commit(conn, (d,) if table == "nodes" else (), (d,) if table == "edges" else ())
-                    conn.commit()
+            if self._batch_conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (item.id,)).fetchone() is None:
+                buf.append(item.to_dict())
+                insert_fn(self._batch_conn, item)
 
     def add_node(
         self, *, logical_id: str = "", valid_time: str = "", recorded_at: str | None = None,
@@ -537,7 +519,7 @@ class ContextGraph:
         with self._lock:
             if self._batch_depth > 0 or self._batch_conn is not None:
                 raise RuntimeError("CANNOT_PIN_SNAPSHOT_IN_BATCH")
-            with self._conn_ctx() as conn:
+            with _fs.program_lock(self.root / ".graph_writer"), self._conn_ctx() as conn:
                 n_seq, n_cnt = map(int, conn.execute("SELECT COALESCE(MAX(seq),0), COUNT(*) FROM nodes").fetchone())
                 e_seq, e_cnt = map(int, conn.execute("SELECT COALESCE(MAX(seq),0), COUNT(*) FROM edges").fetchone())
                 n_ids = [r[0] for r in conn.execute("SELECT id FROM nodes WHERE seq <= ? ORDER BY seq", (n_seq,))]
@@ -613,7 +595,7 @@ class ContextGraph:
         with self._lock:
             if self._batch_depth > 0 or self._batch_conn is not None:
                 raise RuntimeError("CANNOT_REBUILD_INSIDE_BATCH")
-            with self._conn_ctx() as conn:
+            with _fs.program_lock(self.root / ".graph_writer"), self._conn_ctx() as conn:
                 try:
                     if not conn.in_transaction:
                         conn.execute("BEGIN")
@@ -637,7 +619,7 @@ class ContextGraph:
                     for sn in snaps:
                         vals = (sn["snapshot_id"], str(sn.get("label") or ""), int(sn["node_seq"]), int(sn["edge_seq"]), str(sn.get("recorded_at") or ""), _dump(sn))
                         conn.execute("INSERT OR IGNORE INTO snapshots(snapshot_id,label,node_seq,edge_seq,recorded_at,raw_json) VALUES (?,?,?,?,?,?)", vals)
-                    _cidx.recompute_all_tms(conn)
+                    _cidx.recompute_all_tms(conn, nodes_path=self.nodes_path, edges_path=self.edges_path)
                     if self._has_fts5:
                         conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
                     conn.execute("PRAGMA optimize")
@@ -662,7 +644,7 @@ class ContextGraph:
 
     def has_indexed_projection(self) -> bool:
         with self._conn_ctx() as conn:
-            return _cidx.has_current_index(conn)
+            return _cidx.has_current_index(conn, nodes_path=self.nodes_path, edges_path=self.edges_path)
 
     def effective_state_map(self, node_ids: Sequence[str] | None = None, *, snapshot: str | dict[str, Any] | None = None) -> dict[str, tuple[str, str]]:
         n_cut, e_cut = self._snapshot_cut(snapshot)
@@ -793,7 +775,7 @@ class ContextGraph:
                 if not tokens:
                     return []
                 cut_sql = " AND n.seq <= ?" if n_cut is not None else ""
-                sql_fts = f"SELECT n.raw_json FROM nodes_fts f JOIN nodes n ON n.id = f.id WHERE nodes_fts MATCH ?{cut_sql} ORDER BY bm25(nodes_fts) LIMIT ?"
+                sql_fts = f"SELECT n.id, n.raw_json FROM nodes_fts f JOIN nodes n ON n.id = f.id WHERE nodes_fts MATCH ?{cut_sql} ORDER BY bm25(nodes_fts) LIMIT ?"
                 q_variants = [" AND ".join(f'"{t}"' for t in tokens[:12])]
                 if len(tokens) > 1:
                     q_variants.append(" OR ".join(f'"{t}"' for t in tokens[:12]))
@@ -801,7 +783,7 @@ class ContextGraph:
                     for fts_q in q_variants:
                         rows = conn.execute(sql_fts, [fts_q, *([n_cut] if n_cut is not None else []), lim]).fetchall()
                         if rows:
-                            return [Node.from_dict(json.loads(r[0])) for r in rows]
+                            return [Node.from_dict(_verify_row_hash("nodes", str(r[0]), r[1])) for r in rows]
                     return []
                 except sqlite3.DatabaseError:
                     pass
@@ -809,8 +791,8 @@ class ContextGraph:
             cut_sql = " WHERE seq <= ?" if n_cut is not None else ""
             tail = (n_cut,) if n_cut is not None else ()
             out: list[Node] = []
-            for r in conn.execute(f"SELECT raw_json FROM nodes{cut_sql} ORDER BY seq", tail):
-                nd = Node.from_dict(json.loads(r[0]))
+            for r in conn.execute(f"SELECT id, raw_json FROM nodes{cut_sql} ORDER BY seq", tail):
+                nd = Node.from_dict(_verify_row_hash("nodes", str(r[0]), r[1]))
                 if q_low in _search_text(nd).lower():
                     out.append(nd)
                     if len(out) >= lim:
@@ -977,7 +959,7 @@ class ContextGraph:
     def stats(self, *, snapshot: str | dict[str, Any] | None = None) -> dict[str, Any]:
         n_cut, e_cut = self._snapshot_cut(snapshot)
         with self._conn_ctx() as conn:
-            if _cidx.has_current_index(conn):
+            if _cidx.has_current_index(conn, nodes_path=self.nodes_path, edges_path=self.edges_path):
                 return _cidx.indexed_stats(conn, root=str(self.root), schema=SCHEMA_VERSION, has_fts5=self._has_fts5, n_cut=n_cut, e_cut=e_cut)
         nodes, edges = self.list_nodes(snapshot=snapshot), self.find_edges(snapshot=snapshot)
         by_kind, by_role = {}, {}

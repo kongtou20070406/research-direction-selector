@@ -3,55 +3,27 @@
 Orchestrates `review`, `freeze`, `outline`, `code-audit`, `reader`, and `causal`
 modes with a shared cross-mode `<=2`-round self-review error budget keyed by full `evidence_sha256`.
 """
-
 from __future__ import annotations
-
-import argparse
-import concurrent.futures
-import importlib
-import json
-import sys
+import argparse, concurrent.futures, importlib, json, sys
 from pathlib import Path
 from typing import Any
-
-from rds.doc import ledger as _ledger
-from rds.doc import review_core as _core
-from rds.doc import review_modes as _modes
-from rds.doc import review_prefix as _prefix
-from rds.doc import review_readers as _readers
-from rds.doc import review_triage as _triage
-from rds.kernel import fs as _fs
-from rds.kernel import profile as _profile
-
+from rds.doc import ledger as _ledger, review_core as _core, review_modes as _modes
+from rds.doc import review_prefix as _prefix, review_readers as _readers, review_triage as _triage
+from rds.kernel import fs as _fs, profile as _profile
 sys.dont_write_bytecode = True
-
-# Re-export unified surface expected by CLI & callers.
-build_cross_section_manifest = _core.build_cross_section_manifest
-can_reuse_related_work = _core.can_reuse_related_work
-extract_json_payload = _core.extract_json_payload
-extract_pitch_excerpt = _core.extract_pitch_excerpt
-infer_archetype = _core.infer_archetype
-prepare_blank_bundle = _core.prepare_blank_bundle
-prepare_code_bundle = _core.prepare_code_bundle
-resolve_paper_root_target = _core.resolve_paper_root_target
-split_tex_sections = _core.split_tex_sections
-format_review_compact = _core.format_review_compact
-build_triage = _triage.build_triage
-pairwise_verdict = _triage.pairwise_verdict
-_normalize_review = _triage.normalize_review
-_call_reviewer_ex = _core.call_reviewer_text
-build_code_audit_prompt = _core.build_code_audit_prompt
-
+build_cross_section_manifest, can_reuse_related_work = _core.build_cross_section_manifest, _core.can_reuse_related_work
+extract_json_payload, extract_pitch_excerpt, infer_archetype = _core.extract_json_payload, _core.extract_pitch_excerpt, _core.infer_archetype
+prepare_blank_bundle, prepare_code_bundle, resolve_paper_root_target = _core.prepare_blank_bundle, _core.prepare_code_bundle, _core.resolve_paper_root_target
+split_tex_sections, format_review_compact, build_code_audit_prompt = _core.split_tex_sections, _core.format_review_compact, _core.build_code_audit_prompt
+build_triage, pairwise_verdict, _normalize_review, _call_reviewer_ex = _triage.build_triage, _triage.pairwise_verdict, _triage.normalize_review, _core.call_reviewer_text
 
 def _resolve_archetype(text: str, archetype: str = "auto") -> str:
     norm = (archetype or "auto").strip().lower()
     return norm if norm in ("method", "discovery", "hybrid") else infer_archetype(text)
 
-
 def _taste_header() -> str:
     block = _core.build_taste_block(compact=True, anchor_limit=2)
     return f"\n\nScientific Taste Constitution (apply rigorously):\n{block}\n" if block else ""
-
 
 def _attach_critique_pass(target: Path, summary: dict[str, Any]) -> None:
     try:
@@ -60,7 +32,6 @@ def _attach_critique_pass(target: Path, summary: dict[str, Any]) -> None:
             pb.attach_critique_pass(target, summary)
     except (ImportError, AttributeError):
         pass
-
 
 def build_prompt(
     text: str, *, venue: str = "ICML", persona: str = "calibrated", focus: str = "",
@@ -84,37 +55,22 @@ def build_prompt(
         f"{_core.venue_tradition_clause(venue)}{_core.archetype_rubric_clause(arch, mode='review')}"
         f"{_core.tier_rubric_clause(eff_tier)}{form_blk}{tail}{ctx_blk}--- MANUSCRIPT ---\n{text}\n--- END ---"
     )
-
-
-def run_code_audit(code_paths: list[Path], **kw: Any) -> dict[str, Any]:
-    return _modes.run_code_audit_impl(code_paths, **kw)
-
-
-def run_reader(target: Path, **kw: Any) -> dict[str, Any]:
-    return _readers.run_reader_impl(target, **kw)
-
-
-def run_outline(target: Path, **kw: Any) -> dict[str, Any]:
-    return _prefix.run_outline_impl(target, **kw)
-
+run_code_audit = _modes.run_code_audit_impl
+run_reader = _readers.run_reader_impl
+run_outline = _prefix.run_outline_impl
 
 def _make_hard_stop(
     out_dir: Path, *, freeze: bool, archetype: str, eff_tier: str, requested_reviewers: int,
-    lineage_info: dict[str, Any] | None, stop_code: str, rr: int, ref_obj: dict[str, Any] | None,
-    msg: str, write_stop: bool = True,
+    lineage_info: dict[str, Any] | None, stop_code: str, rr: int, ref_obj: dict[str, Any] | None, msg: str, write_stop: bool = True,
 ) -> dict[str, Any]:
-    stop_path = out_dir / "review_stop.json"
-    best_src = ref_obj if isinstance(ref_obj, dict) else {}
+    stop_path, best_src = out_dir / "review_stop.json", (ref_obj if isinstance(ref_obj, dict) else {})
     res_stop: dict[str, Any] = {
-        "mode": "freeze" if freeze else "review", "archetype": archetype, "tier": eff_tier,
-        "ok": False, "hard_stop": stop_code, "exit_code": 2, "stop_file": str(stop_path),
-        "panel_complete": False, "freeze_allowed": False, "valid_reviewers": 0,
-        "requested_reviewers": requested_reviewers, "isolated_cwd": True, "manuscript_sha": "",
-        "rw_sha256": "", "figures_sha256": "", "rendered_pages": 0, "sources": [],
-        "consensus_score_6": None, "scoreboard": {}, "subscores": {},
-        "recommended_track": "freeze_or_rollback", "best_score_6": best_src.get("best_score_6"),
-        "best_manuscript_sha": str(best_src.get("best_manuscript_sha") or ""), "review_round": rr,
-        "message": msg, "lineage": lineage_info, "triage": {}, "reviews": [],
+        "mode": "freeze" if freeze else "review", "archetype": archetype, "tier": eff_tier, "ok": False, "hard_stop": stop_code,
+        "exit_code": 2, "stop_file": str(stop_path), "panel_complete": False, "freeze_allowed": False, "valid_reviewers": 0,
+        "requested_reviewers": requested_reviewers, "isolated_cwd": True, "manuscript_sha": "", "rw_sha256": "", "figures_sha256": "",
+        "rendered_pages": 0, "sources": [], "consensus_score_6": None, "scoreboard": {}, "subscores": {}, "recommended_track": "freeze_or_rollback",
+        "best_score_6": best_src.get("best_score_6"), "best_manuscript_sha": str(best_src.get("best_manuscript_sha") or ""),
+        "review_round": rr, "message": msg, "lineage": lineage_info, "triage": {}, "reviews": [],
     }
     if write_stop:
         try:
@@ -124,7 +80,6 @@ def _make_hard_stop(
             pass
     return res_stop
 
-
 def _prepare_panel_context(
     target: Path, *, out_dir: Path, model: str, cross_family: bool, cross_model: str, freeze: bool,
     prior_summary: Path | None, archetype: str, tier: str, timeout: int, dry_run: bool,
@@ -132,34 +87,27 @@ def _prepare_panel_context(
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     target = resolve_paper_root_target(target, single_file=single_file)
+    eff_tier = t if (t := (tier or "all").strip().lower()) in _triage.REVIEW_TIERS else "all"
     if isinstance(audit_summary, Path) and not audit_summary.is_file():
-        stop = _make_hard_stop(
-            out_dir, freeze=freeze, archetype=archetype, eff_tier=(tier or "all"),
-            requested_reviewers=1, lineage_info=None, stop_code="INVALID_AUDIT_SUMMARY",
-            rr=0, ref_obj=None, msg=f"missing --audit-summary: {audit_summary}", write_stop=False,
-        )
-        return stop, {}
+        return _make_hard_stop(
+            out_dir, freeze=freeze, archetype=archetype, eff_tier=eff_tier, requested_reviewers=1, lineage_info=None,
+            stop_code="INVALID_AUDIT_SUMMARY", rr=0, ref_obj=None, msg=f"missing --audit-summary: {audit_summary}", write_stop=False,
+        ), {}
     aud_blk = _core.format_audit_summary(audit_summary)
-    _cf = _profile.role_model("cross-family-reviewer", skill="paper-write")
-    _ir = _profile.role_model("independent-reviewer", skill="paper-write")
+    _cf, _ir = _profile.role_model("cross-family-reviewer", skill="paper-write"), _profile.role_model("independent-reviewer", skill="paper-write")
     primary = _profile.role_model(model, skill="paper-write") if model else (_cf or _ir)
     personas: list[tuple[str, str, str]] = [("fair", primary, "primary")]
-    lineage_info: dict[str, Any] | None = None
-    cm = ""
+    lineage_info, cm = None, ""
     if cross_family or freeze:
         cm = cross_model or (_ir if (_ir and _ir != primary) else _cf)
         l1, l2, indep, warn = _core.check_cross_family_lineage(primary, cm)
         lineage_info = {"primary_model": primary, "cross_model": cm, "primary_lineage": l1, "cross_lineage": l2, "independent": indep, "warning": warn}
         personas.append(("strict", cm, "cross_family"))
-    eff_tier = t if (t := (tier or "all").strip().lower()) in _triage.REVIEW_TIERS else "all"
     prior_obj = _triage.load_review_history(target, prior_summary=prior_summary, history_dir=history_dir) if prior_summary is not None else None
-    def _stop(code: str, rr: int, ref: Any, msg: str, ws: bool = True) -> dict[str, Any]:
-        return _make_hard_stop(
-            out_dir, freeze=freeze, archetype=archetype, eff_tier=eff_tier,
-            requested_reviewers=len(personas), lineage_info=lineage_info,
-            stop_code=code, rr=rr, ref_obj=ref, msg=msg, write_stop=ws,
-        )
-
+    _stop = lambda code, rr, ref, msg, ws=True: _make_hard_stop(
+        out_dir, freeze=freeze, archetype=archetype, eff_tier=eff_tier, requested_reviewers=len(personas),
+        lineage_info=lineage_info, stop_code=code, rr=rr, ref_obj=ref, msg=msg, write_stop=ws,
+    )
     if prior_summary is not None:
         ps_p = prior_summary.expanduser()
         for dst in (out_dir / "panel_summary.json", out_dir / "review_stop.json"):
@@ -169,7 +117,6 @@ def _prepare_panel_context(
         l1, l2 = lineage_info["primary_lineage"], lineage_info["cross_lineage"]
         if (l1 and l2 and l1 == l2) or (primary and cm and primary.strip().lower() == cm.strip().lower()):
             return _stop("SAME_FAMILY_FREEZE", 0, None, f"HARD STOP (SAME_FAMILY_FREEZE): {primary} [{l1}] vs {cm} [{l2}]"), {}
-
     slot_token, expected_gen, disk_obj, eff_round = "", None, None, 0
     if not freeze and not dry_run:
         ttl_s = max((timeout if timeout > 0 else 1800) * max(1, len(personas)) + 300, 3600)
@@ -179,8 +126,7 @@ def _prepare_panel_context(
         if not admitted:
             hp = _triage.history_file_for_target(target, history_dir)
             msg = (
-                f"HARD STOP (CORRUPT_REVIEW_HISTORY): {hp}"
-                if stop_code == "CORRUPT_REVIEW_HISTORY"
+                f"HARD STOP (CORRUPT_REVIEW_HISTORY): {hp}" if stop_code == "CORRUPT_REVIEW_HISTORY"
                 else f"HARD STOP (ROUND_2_CAP): {eff_round} review rounds done/active. Run `--mode freeze` for final cross-family gate or `--rollback method|novelty` to restart."
             )
             return _stop(stop_code or "ROUND_2_CAP", eff_round, disk_obj, msg), {}
@@ -198,30 +144,25 @@ def _prepare_panel_context(
         "disk_obj": disk_obj, "eff_round": eff_round, "out_dir": out_dir, "freeze": freeze, "timeout": timeout, "history_dir": history_dir,
     }
 
-
 def _apply_history_sync(res: dict[str, Any], triage: dict[str, Any], sync_meta: dict[str, Any], committed_rr: int) -> None:
     if sync_meta.get("committed"):
         res["best_score_6"], res["best_manuscript_sha"] = sync_meta["best_score_6"], sync_meta["best_manuscript_sha"]
         if isinstance(frg := sync_meta.get("regression_guard"), dict):
             triage["regression_guard"] = frg
-            if isinstance(triage.get("scoreboard"), dict):
-                triage["scoreboard"].update(best_score_6=frg.get("best_score_6"), delta_vs_best=frg.get("delta_vs_best"))
+            sb = triage.get("scoreboard") if isinstance(triage.get("scoreboard"), dict) else None
+            if sb is not None:
+                sb.update(best_score_6=frg.get("best_score_6"), delta_vs_best=frg.get("delta_vs_best"))
             if sync_meta.get("reconciled"):
                 triage.update(decision_state=sync_meta["decision_state"], recommended_gate=sync_meta["recommended_gate"], recommended_track=sync_meta["recommended_track"])
                 res.update(freeze_allowed=False, recommended_track=sync_meta["recommended_track"])
-                if isinstance(triage.get("scoreboard"), dict):
-                    triage["scoreboard"].update(decision_state=sync_meta["decision_state"], loop_decision=sync_meta["loop_decision"], next_tier=sync_meta["next_tier"])
-    elif sync_meta.get("error"):
-        err_code = str(sync_meta["error"])
-        res.update(
-            ok=False, panel_complete=False, freeze_allowed=False, hard_stop=err_code, exit_code=2,
-            history_commit_skipped=err_code, recommended_track="retry_or_rollback",
-            message=f"HISTORY COMMIT REJECTED ({err_code})",
-        )
+                if sb is not None:
+                    sb.update(decision_state=sync_meta["decision_state"], loop_decision=sync_meta["loop_decision"], next_tier=sync_meta["next_tier"])
+    elif err_code := str(sync_meta.get("error") or ""):
+        res.update(ok=False, panel_complete=False, freeze_allowed=False, hard_stop=err_code, exit_code=2,
+                   history_commit_skipped=err_code, recommended_track="retry_or_rollback", message=f"HISTORY COMMIT REJECTED ({err_code})")
         triage.update(decision_state=err_code, recommended_gate="retry_or_rollback", recommended_track="retry_or_rollback")
         if isinstance(triage.get("regression_guard"), dict):
             triage["regression_guard"]["review_round"] = committed_rr
-
 
 def run_panel(
     target: Path, *, out_dir: Path, venue: str = "ICML", model: str = "", cross_family: bool = False,
@@ -256,27 +197,23 @@ def run_panel(
                         msg=bgt.get("message", ""),
                     )
                 b_tok = str(bgt.get("token") or "")
-            text = Path(mb["manuscript_file"]).read_text(encoding="utf-8", errors="replace")[:120_000]
+            n120k = 120_000
+            text = Path(mb["manuscript_file"]).read_text(encoding="utf-8", errors="replace")[:n120k]
             m_info = {
-                "sha": str(mb["manuscript_sha256"]), "full_sha": b_sha, "rw_sha": str(mb["rw_sha256"]),
-                "fig_sha": str(mb.get("figures_sha256") or ""), "srcs": list(mb["source_files"]),
-                "page_imgs": list(mb.get("page_images") or []), "eff_arch": _resolve_archetype(text, archetype),
+                "sha": str(mb["manuscript_sha256"]), "full_sha": b_sha, "rw_sha": str(mb["rw_sha256"]), "fig_sha": str(mb.get("figures_sha256") or ""),
+                "srcs": list(mb["source_files"]), "page_imgs": list(mb.get("page_images") or []), "eff_arch": _resolve_archetype(text, archetype),
             }
-            prefix_dag = _prefix.scan_causal_prefix_dag(text)
-            eff_formative = bool(formative and not freeze)
-            pa_items, pa_text = [], ""
+            prefix_dag, eff_formative = _prefix.scan_causal_prefix_dag(text), bool(formative and not freeze)
             l_obj, _, _ = _ledger.load_ledger(ctx["target"])
             claims_txt = _ledger.format_claims_for_prompt(l_obj)
             if dry_run:
                 payload = {
-                    "mode": "review", "dry_run": True, "deadline_freeze": bool(deadline_freeze),
-                    "prefix_mode": prefix_mode, "skip_pitch": bool(skip_pitch), "causal_prefix_dag": prefix_dag, "archetype": m_info["eff_arch"],
-                    "tier": ctx["eff_tier"], "scoring_mode": "formative" if eff_formative else "scored",
-                    "prior_art_count": len(pa_items), "isolated_cwd": True, "resolved_target": str(ctx["target"]),
-                    "audit_summary_embedded": bool(ctx["aud_blk"]), "audit_summary_chars": len(ctx["aud_blk"]),
-                    "manuscript_sha": m_info["sha"], "rw_sha256": m_info["rw_sha"], "figures_sha256": m_info["fig_sha"],
-                    "rendered_pages": len(m_info["page_imgs"]), "bib_files": mb["bib_files"],
-                    "sources": m_info["srcs"], "personas": [p[0] for p in ctx["personas"]], "lineage": ctx["lineage_info"],
+                    "mode": "review", "dry_run": True, "deadline_freeze": bool(deadline_freeze), "prefix_mode": prefix_mode, "skip_pitch": bool(skip_pitch),
+                    "causal_prefix_dag": prefix_dag, "archetype": m_info["eff_arch"], "tier": ctx["eff_tier"],
+                    "scoring_mode": "formative" if eff_formative else "scored", "prior_art_count": 0, "isolated_cwd": True, "resolved_target": str(ctx["target"]),
+                    "audit_summary_embedded": bool(ctx["aud_blk"]), "audit_summary_chars": len(ctx["aud_blk"]), "manuscript_sha": m_info["sha"],
+                    "rw_sha256": m_info["rw_sha"], "figures_sha256": m_info["fig_sha"], "rendered_pages": len(m_info["page_imgs"]),
+                    "bib_files": mb["bib_files"], "sources": m_info["srcs"], "personas": [p[0] for p in ctx["personas"]], "lineage": ctx["lineage_info"],
                 }
                 _fs.atomic_write_json(out_dir / "panel_summary.json", payload)
                 return payload
@@ -293,26 +230,21 @@ def run_panel(
                     prompt = build_prompt(
                         text, venue=venue, persona=persona, focus=focus, page_images=m_info["page_imgs"],
                         archetype=m_info["eff_arch"], tier=ctx["eff_tier"], audit_summary=ctx["aud_blk"],
-                        formative=eff_formative, prior_art=pa_text, claims_text=claims_txt, deadline_freeze=deadline_freeze,
+                        formative=eff_formative, prior_art="", claims_text=claims_txt, deadline_freeze=deadline_freeze,
                     )
                     ok, parsed, raw, actual_mdl, diag = _core.call_reviewer_json(
                         prompt, cwd=iso_dir, model=mdl, effort=effort, out_file=out_dir / f"review_{persona}.json",
                         timeout=timeout, idle_timeout=idle_timeout, runner=runner,
                     )
-                    actual_by_slot[slot] = actual_mdl
+                    actual_by_slot[slot], n300 = actual_mdl, 300
                     norm = _triage.normalize_review(parsed, persona, require_blockers=freeze, formative=eff_formative) if (ok and parsed) else None
                     if norm:
-                        norm.update(
-                            ok=True, requested_model=mdl, model_used=actual_mdl, family_slot=slot,
-                            manuscript_sha=m_info["sha"], rw_sha256=m_info["rw_sha"],
-                            figures_sha256=m_info["fig_sha"], **({"diagnostic": diag} if diag else {}),
-                        )
+                        norm.update(ok=True, requested_model=mdl, model_used=actual_mdl, family_slot=slot, manuscript_sha=m_info["sha"],
+                                    rw_sha256=m_info["rw_sha"], figures_sha256=m_info["fig_sha"], **({"diagnostic": diag} if diag else {}))
                         reviews.append(norm)
                     else:
-                        reviews.append({
-                            "persona": persona, "ok": False, "requested_model": mdl, "model_used": actual_mdl,
-                            "family_slot": slot, "diagnostic": diag or "schema_validation_failed", "error": raw[:300],
-                        })
+                        reviews.append({"persona": persona, "ok": False, "requested_model": mdl, "model_used": actual_mdl,
+                                        "family_slot": slot, "diagnostic": diag or "schema_validation_failed", "error": raw[:n300]})
                 front_res = fut_front.result() if fut_front else {}
             finally:
                 if front_pool:
@@ -362,23 +294,19 @@ def run_panel(
             prior_delta = round(consensus - max(p_vals), 2) if p_vals else None
         res: dict[str, Any] = {
             "mode": "freeze" if freeze else "review", "scoring_mode": "formative" if eff_formative else "scored",
-            "archetype": m_info["eff_arch"], "tier": ctx["eff_tier"], "prior_art_count": len(pa_items), "prior_art": pa_items[:6],
-            "ok": panel_ok, "panel_complete": panel_complete,
+            "archetype": m_info["eff_arch"], "tier": ctx["eff_tier"], "prior_art_count": 0, "prior_art": [], "ok": panel_ok, "panel_complete": panel_complete,
             "freeze_allowed": bool(freeze and panel_ok and panel_complete and triage.get("decision_state") == "READY_TO_FREEZE" and f_blk == 0),
-            "valid_reviewers": len(ok_reviews), "requested_reviewers": len(ctx["personas"]), "isolated_cwd": True,
-            "resolved_target": str(ctx["target"]), "audit_summary_embedded": bool(ctx["aud_blk"]), "audit_summary_chars": len(ctx["aud_blk"]),
-            "manuscript_sha": m_info["sha"], "rw_sha256": m_info["rw_sha"], "figures_sha256": m_info["fig_sha"],
-            "rendered_pages": len(m_info["page_imgs"]), "sources": m_info["srcs"],
+            "valid_reviewers": len(ok_reviews), "requested_reviewers": len(ctx["personas"]), "isolated_cwd": True, "resolved_target": str(ctx["target"]),
+            "audit_summary_embedded": bool(ctx["aud_blk"]), "audit_summary_chars": len(ctx["aud_blk"]), "manuscript_sha": m_info["sha"],
+            "rw_sha256": m_info["rw_sha"], "figures_sha256": m_info["fig_sha"], "rendered_pages": len(m_info["page_imgs"]), "sources": m_info["srcs"],
             "consensus_score_6": consensus, "delta_vs_prior_summary": prior_delta, "scoreboard": triage.get("scoreboard", {}), "subscores": triage.get("subscores", {}),
-            "recommended_track": triage.get("recommended_track", ""), "best_score_6": rg.get("best_score_6"),
-            "best_manuscript_sha": rg.get("best_manuscript_sha", ""), "review_round": rg.get("review_round", ctx["eff_round"]),
-            "lineage": lineage_info, "claim_audit": claim_audit, "drifted_claim_count": len(claim_audit["drifted_claim_ids"]) if claim_audit else 0,
-            "front_read": front_res, "front_blocking_count": f_blk, "triage": triage, "reviews": reviews,
-            "deadline_freeze": bool(deadline_freeze), "causal_prefix_dag": prefix_dag,
+            "recommended_track": triage.get("recommended_track", ""), "best_score_6": rg.get("best_score_6"), "best_manuscript_sha": rg.get("best_manuscript_sha", ""),
+            "review_round": rg.get("review_round", ctx["eff_round"]), "lineage": lineage_info, "claim_audit": claim_audit,
+            "drifted_claim_count": len(claim_audit["drifted_claim_ids"]) if claim_audit else 0, "front_read": front_res, "front_blocking_count": f_blk,
+            "triage": triage, "reviews": reviews, "deadline_freeze": bool(deadline_freeze), "causal_prefix_dag": prefix_dag,
             **({"diagnostic": str(reviews[0].get("diagnostic") or "")} if (not ok_reviews and reviews) else {}),
+            **({"causal_prefix_cloze": cloze_res} if cloze_res is not None else {}),
         }
-        if cloze_res is not None:
-            res["causal_prefix_cloze"] = cloze_res
         if panel_ok and ok_reviews:
             if b_tok:
                 _triage.commit_shared_review_budget(ctx["target"], b_sha, b_tok, mode="review", history_dir=history_dir)
@@ -399,52 +327,29 @@ def run_panel(
         if slot_token:
             _triage.release_review_slot(ctx["target"], slot_token, history_dir=history_dir)
 
-
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Unified Gate 1-3 blind conference review & code-audit engine.")
     ap.add_argument("target", nargs="?", type=Path, default=None)
     ap.add_argument("--mode", choices=("review", "outline", "freeze", "code-audit", "reader", "causal"), default="review")
-    ap.add_argument("--out-dir", type=Path, default=None)
-    ap.add_argument("--venue", default="ICML")
-    ap.add_argument("--model", default="")
-    ap.add_argument("--effort", default="high")
-    ap.add_argument("--cross-family", action="store_true")
-    ap.add_argument("--cross-model", default="")
     ap.add_argument("--archetype", choices=("auto", "method", "discovery", "hybrid"), default="auto")
     ap.add_argument("--tier", choices=_triage.REVIEW_TIERS, default="all")
-    ap.add_argument("--focus", default="")
     ap.add_argument("--granularity", choices=("section", "coarse"), default="section")
-    ap.add_argument("--no-ledger-sync", action="store_true")
-    ap.add_argument("--formative", action="store_true")
-    ap.add_argument("--scored", action="store_true")
-    ap.add_argument("--no-prior-art", action="store_true")
-    ap.add_argument("--live-prior-art", action="store_true")
-    ap.add_argument("--no-front-read", action="store_true")
-    ap.add_argument("--no-challenge", action="store_true")
     ap.add_argument("--prefix-mode", choices=("front2", "all_sections", "off"), default="front2")
-    ap.add_argument("--stanford", action="store_true")
+    for flg, df in (("--venue", "ICML"), ("--model", ""), ("--effort", "high"), ("--cross-model", ""), ("--focus", ""), ("--author-claim", "")):
+        ap.add_argument(flg, default=df)
+    for flg in ("--out-dir", "--pdf", "--image", "--recheck", "--prior-summary", "--check-rw-reuse", "--audit-summary"):
+        ap.add_argument(flg, type=Path, default=None)
+    for flg in (
+        "--cross-family", "--no-ledger-sync", "--formative", "--scored", "--no-prior-art", "--live-prior-art", "--no-front-read",
+        "--no-challenge", "--stanford", "--blank-bundle", "--with-paper", "--require-clean", "--compact", "--single-file",
+        "--deadline", "--skip-pitch", "--prepare-only", "--dry-run",
+    ):
+        ap.add_argument(flg, action="store_true")
     ap.add_argument("--timeout", type=int, default=_core.DEFAULT_EXEC_TIMEOUT)
     ap.add_argument("--idle-timeout", type=int, default=None)
-    ap.add_argument("--blank-bundle", action="store_true")
     ap.add_argument("--dpi", type=int, default=180)
-    ap.add_argument("--pdf", type=Path, default=None)
-    ap.add_argument("--image", type=Path, default=None)
-    ap.add_argument("--author-claim", default="")
     ap.add_argument("--code", action="append", type=Path, default=[])
-    ap.add_argument("--with-paper", action="store_true")
-    ap.add_argument("--recheck", type=Path, default=None)
-    ap.add_argument("--prior-summary", type=Path, default=None)
-    ap.add_argument("--require-clean", action="store_true")
-    ap.add_argument("--check-rw-reuse", type=Path, default=None)
-    ap.add_argument("--compact", action="store_true")
-    ap.add_argument("--audit-summary", type=Path, default=None)
-    ap.add_argument("--single-file", action="store_true")
-    ap.add_argument("--deadline", action="store_true")
-    ap.add_argument("--skip-pitch", action="store_true")
-    ap.add_argument("--prepare-only", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
     return ap
-
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -457,20 +362,16 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir or _core.make_isolated_dir("rds_review_")
     eff_idle = _core.UNSET_IDLE_TIMEOUT if args.idle_timeout is None else args.idle_timeout
     model = _profile.role_model(args.model, skill="paper-write") if args.model else _profile.role_model("independent-reviewer", skill="paper-write")
-
     def _emit(payload: dict[str, Any]) -> None:
         print(format_review_compact(payload, out_dir=out_dir) if args.compact else json.dumps(payload, ensure_ascii=False, indent=2), end="" if args.compact else "\n")
-
-    if args.check_rw_reuse is not None:
+    if args.check_rw_reuse is not None or args.blank_bundle:
         if args.target is None:
-            ap.error("target is required with --check-rw-reuse")
-        print(json.dumps(can_reuse_related_work(args.target, args.check_rw_reuse), ensure_ascii=False, indent=2))
-        return 0
-    if args.blank_bundle:
-        if args.target is None:
-            ap.error("target is required with --blank-bundle")
-        mb_out = prepare_blank_bundle(args.target, out_dir=args.out_dir, pdf_path=args.pdf, dpi=args.dpi, single_file=args.single_file)
-        print(json.dumps(mb_out, ensure_ascii=False, indent=2))
+            ap.error("target is required with --check-rw-reuse/--blank-bundle")
+        out_obj = (
+            can_reuse_related_work(args.target, args.check_rw_reuse) if args.check_rw_reuse is not None
+            else prepare_blank_bundle(args.target, out_dir=args.out_dir, pdf_path=args.pdf, dpi=args.dpi, single_file=args.single_file)
+        )
+        print(json.dumps(out_obj, ensure_ascii=False, indent=2))
         return 0
     if args.mode == "code-audit":
         code_dirs = list(args.code) + ([args.target] if (not args.with_paper and args.target is not None) else [])

@@ -856,7 +856,39 @@ def swarm_kill(
         return _snapshot(conn, sw, command="swarm.kill", extra={"killed": worker, "killed_pids": killed_pids})
 
 
-def swarm_verify(swarm_id: str, *, worker: str, cmd: str = "", project_root: str | Path | None = None, db_path: str | Path | None = None, verifier_fn=None) -> dict[str, Any]:
+def _collect_protected_hashes(wd: Path, proj_root: Path, explicit: Any) -> tuple[dict[str, str], list[str]]:
+    from rds.kernel import fs as _fs  # noqa: PLC0415
+
+    rels = [str(p).replace("\\", "/").strip() for p in (explicit or ()) if str(p).strip()]
+    same = wd.resolve() == proj_root.resolve()
+    for base in ((wd,) if same else (proj_root, wd)):
+        if (base / "conftest.py").exists() or _fs.is_reparse_or_link(base / "conftest.py"):
+            rels.append("conftest.py")
+        if (tdir := base / "tests").is_dir() or _fs.is_reparse_or_link(tdir):
+            if _fs.is_reparse_or_link(tdir):
+                return {}, ["PROTECTED_FILE_TAMPERED:tests:symlink"]
+            rels.extend(sorted(p.relative_to(base).as_posix() for p in tdir.rglob("*.py") if p.is_file() or _fs.is_reparse_or_link(p)))
+    hashes, errs = {}, []
+    for rel in dict.fromkeys(rels):
+        wp, cur_p, bad_par = wd / rel, wd, False
+        for part in Path(rel).parts[:-1]:
+            cur_p = cur_p / part
+            if _fs.is_reparse_or_link(cur_p):
+                errs.append(f"PROTECTED_FILE_TAMPERED:{rel}:symlink_parent"); bad_par = True; break
+        if bad_par: continue
+        if _fs.is_reparse_or_link(wp): errs.append(f"PROTECTED_FILE_TAMPERED:{rel}:symlink"); continue
+        if not wp.is_file(): errs.append(f"PROTECTED_FILE_TAMPERED:{rel}:missing"); continue
+        wh = _fs.sha256_file(wp)
+        if not same and (pp := proj_root / rel).is_file() and _fs.sha256_file(pp) != wh:
+            errs.append(f"PROTECTED_FILE_TAMPERED:{rel}:diverged_from_root"); continue
+        hashes[rel] = wh
+    return hashes, errs
+
+
+def swarm_verify(
+    swarm_id: str, *, worker: str, cmd: str = "", protected_paths: list[str] | tuple[str, ...] = (),
+    project_root: str | Path | None = None, db_path: str | Path | None = None, verifier_fn=None,
+) -> dict[str, Any]:
     with _open_db(_db_for(project_root, db_path)) as conn:
         if not (sw := store.get_swarm(conn, swarm_id)):
             return _err("NOT_FOUND", "swarm not found", swarm_id=swarm_id)
@@ -864,7 +896,23 @@ def swarm_verify(swarm_id: str, *, worker: str, cmd: str = "", project_root: str
             return _err("NOT_FOUND", f"worker not found: {worker}", swarm_id=swarm_id, revision=sw["revision"])
         if not (eff_cmd := (cmd or w.get("verify_cmd") or sw.get("verify_cmd") or "").strip()):
             return _err("INVALID_ARGUMENT", "no verify command configured or supplied", swarm_id=swarm_id, revision=sw["revision"])
-        ver = (verifier_fn or rt.run_verifier)(eff_cmd, Path(w["workdir"]), timeout_sec=min(int(sw["timeout_sec"]), 180))
+        wd, pr = Path(w["workdir"]), Path(sw["project_root"])
+        prot = list(protected_paths or w.get("protected_paths") or sw.get("protected_paths") or ())
+        pre_h, tamper = _collect_protected_hashes(wd, pr, prot)
+        if tamper:
+            ver = {"status": "failed", "returncode": 2, "metrics": {}, "stderr_tail": "; ".join(tamper)}
+        else:
+            ver = (verifier_fn or rt.run_verifier)(eff_cmd, wd, timeout_sec=min(int(sw["timeout_sec"]), 180))
+            post_h, post_errs = _collect_protected_hashes(wd, pr, prot)
+            tamper.extend(post_errs)
+            for rel, old_h in pre_h.items():
+                if post_h.get(rel) != old_h and f"PROTECTED_FILE_TAMPERED:{rel}" not in "; ".join(tamper):
+                    tamper.append(f"PROTECTED_FILE_TAMPERED:{rel}:modified")
+            for rel in sorted(set(post_h) - set(pre_h)):
+                tamper.append(f"PROTECTED_FILE_TAMPERED:{rel}:added")
+            if tamper:
+                tail = (ver.get("stderr_tail") or "").strip()
+                ver = {**ver, "status": "failed", "returncode": 2, "stderr_tail": ("; ".join(tamper) + (f"\n{tail}" if tail else ""))[:1600]}
         conn.execute("BEGIN IMMEDIATE")
         now, m_txt = time.time(), json.dumps(ver.get("metrics") or {}, ensure_ascii=False)
         conn.execute(
@@ -877,7 +925,9 @@ def swarm_verify(swarm_id: str, *, worker: str, cmd: str = "", project_root: str
         conn.execute("COMMIT")
         snap = _snapshot(conn, sw, command="swarm.verify", extra={"worker": worker, "verifier": ver})
         if ver["status"] != "passed":
-            snap.update(ok=False, error_code="VERIFIER_FAILED", error=f"verifier exited {ver.get('returncode')}")
+            ec = "PROTECTED_FILE_TAMPERED" if tamper else "VERIFIER_FAILED"
+            emsg = "; ".join(tamper) if tamper else f"verifier exited {ver.get('returncode')}"
+            snap.update(ok=False, error_code=ec, error=emsg)
         return snap
 
 
