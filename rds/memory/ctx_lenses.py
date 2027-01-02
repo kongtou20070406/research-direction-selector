@@ -914,9 +914,12 @@ def compile_working_context_pack(
         n_sql, n_p = (" AND seq <= ?", (n_cut,)) if n_cut is not None else ("", ())
         e_sql, e_p = (" AND seq <= ?", (e_cut,)) if e_cut is not None else ("", ())
         if has_tms and n_cut is None:
-            seeds.extend(str(r[0]) for r in conn.execute("SELECT id FROM node_meta WHERE effective_state IN ('MISMATCH','REOPENED','TAINTED','REFUTED','DISPUTED') ORDER BY seq DESC LIMIT 12"))
-        if indexed and len(seeds) < 16:
-            seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM node_meta WHERE (semantic_core = 1 OR kind IN ('gap','open_gap','asm','assumption','dead','dead_end','claim','run','spec')) {n_sql} ORDER BY seq DESC LIMIT 16", n_p))
+            seeds.extend(str(r[0]) for r in conn.execute("SELECT id FROM node_meta WHERE effective_state IN ('MISMATCH','REOPENED','TAINTED','REFUTED','DISPUTED') ORDER BY seq DESC LIMIT 4"))
+        if indexed:
+            seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM node_meta WHERE kind IN ('dead','dead_end') {n_sql} ORDER BY seq DESC LIMIT 4", n_p))
+            seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM node_meta WHERE untrusted = 0 AND (formal_verified = 1 OR status IN ('pass','passed','verified','confirmed','proved','已验证')) {n_sql} ORDER BY seq DESC LIMIT 4", n_p))
+            if len(seeds) < 16:
+                seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM node_meta WHERE (semantic_core = 1 OR kind IN ('gap','open_gap','asm','assumption','dead','dead_end','claim','run','spec')) {n_sql} ORDER BY seq DESC LIMIT 12", n_p))
         if not seeds:
             seeds.extend(str(r[0]) for r in conn.execute(f"SELECT id FROM nodes {'WHERE seq <= ?' if n_cut is not None else ''} ORDER BY seq DESC LIMIT 16", n_p))
         seen = list(dict.fromkeys(seeds))[:24]
@@ -971,7 +974,9 @@ def compile_working_context_pack(
     hdr = f'// rds.ctx_line.v1 pack task="{task_clean.replace(chr(34), chr(39))}" budget={eff_budget}'
     hdr_tok = _est_tokens(hdr + "\n")
     rem_tok = max(1, eff_budget - hdr_tok) if hdr_tok < eff_budget else eff_budget
-    sec_spec = [(s, [nid for _, _, nid in sorted(buckets[s])[:12]]) for s in ("TAINTED/ALERTS", "OPEN_FRONTIER", "DO_NOT_REPEAT", "VERIFIED_EVIDENCE") if buckets[s]]
+    sec_caps = (("TAINTED/ALERTS", 3), ("OPEN_FRONTIER", 3), ("DO_NOT_REPEAT", 2), ("VERIFIED_EVIDENCE", 3))
+    non_empty_cnt = sum(1 for s, _ in sec_caps if buckets[s])
+    sec_spec = [(s, [nid for _, _, nid in sorted(buckets[s])[: (12 if non_empty_cnt == 1 else cap)]]) for s, cap in sec_caps if buckets[s]]
     body, emitted = _cline.render_ctx_sections(graph, sec_spec, max_tokens=rem_tok, labeler=lbl, effective_states=eff_states, snapshot=snapshot)
     rendered = ((hdr + "\n" + body) if (hdr_tok < eff_budget and body) else (body or (hdr if hdr_tok <= eff_budget else ""))).rstrip()
     if rendered:

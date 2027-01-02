@@ -494,3 +494,23 @@ def test_pr552_astra_p1_1_to_7_and_p2_1_to_4_closures(tmp_path: Path) -> None:
     tw_tight = tst.build_wake_context(proj_p2, max_tokens=60)["text"]
     assert "Graph CLI: rds memory graph" in tw_tight
     assert all(not ln.endswith("...") for ln in tw_tight.splitlines() if ln.startswith("@"))
+
+
+def test_pack_balanced_four_section_quotas_under_alert_flood(tmp_path: Path) -> None:
+    g = cg.ContextGraph(tmp_path / "g_quota")
+    lines = [
+        *[f'@rf{i} claim [refuted] "Refuted alert number {i} with lengthy experimental detail"' for i in range(10)],
+        '@gap1 gap [open] "Unresolved scaling frontier gap 1"',
+        '@asm1 asm [open] "Unverified boundary assumption 1"',
+        '@d1 dead [refuted] "Dead end branch 1"',
+        '@d2 dead [refuted] "Dead end branch 2"',
+        '@v1 claim [pass] "Verified contraction theorem 1"',
+        '@v2 claim [pass] "Verified spectral floor 2"',
+    ]
+    cln.apply_ctx_lines(g, "\n".join(lines), project="quota_proj")
+    pk = cl.compile_working_context_pack(g, task="scaling frontier", budget=450)
+    assert pk["estimated_tokens"] <= 450
+    for sec in ("TAINTED/ALERTS", "OPEN_FRONTIER", "DO_NOT_REPEAT", "VERIFIED_EVIDENCE"):
+        assert f"// == {sec} ==" in pk["rendered"], pk["rendered"]
+        assert pk["sections"].get(sec, 0) >= 1, pk["sections"]
+    assert pk["sections"]["TAINTED/ALERTS"] <= 3, pk["sections"]
