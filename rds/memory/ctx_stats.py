@@ -21,12 +21,13 @@ from typing import Any, Callable, Literal, Sequence
 sys.dont_write_bytecode = True
 
 from rds.memory import ctx_graph as _cg  # noqa: E402
+from rds.memory import ctx_sig as _sig  # noqa: E402
 
-Overlap = Literal["yes", "no", "unknown"]
+Overlap = _sig.Overlap
+scope_overlap = _sig.scope_overlap
 _VERIFIED_STATUSES = frozenset({"verified", "proven", "confirmed"})
 _EVIDENCE_ROLES = frozenset({"evidence", "confirmation", "data", "input"})
-_UNKNOWN_TOKENS = frozenset({"", "unknown", "none", "n/a", "unreviewed"})
-_WILD_TOKENS = frozenset({"*", "global", "any"})
+_Z95 = 1.959963984540054
 
 
 def _is_strict_num(val: Any) -> bool:
@@ -37,72 +38,6 @@ def _is_strict_num(val: Any) -> bool:
 
 def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _is_interval(val: Any) -> bool:
-    return isinstance(val, (list, tuple)) and len(val) == 2 and _is_strict_num(val[0]) and _is_strict_num(val[1])
-
-
-def _is_unknown_val(val: Any) -> bool:
-    return val is None or (isinstance(val, str) and val.strip().casefold() in _UNKNOWN_TOKENS)
-
-
-def _is_wild_val(val: Any) -> bool:
-    return isinstance(val, str) and val.strip().casefold() in _WILD_TOKENS
-
-
-def scope_overlap(s1: Any, s2: Any) -> Overlap:
-    """3-valued scope overlap (`yes | no | unknown`). Missing/empty/unknown never collapses to `no`."""
-    if _is_unknown_val(s1) or _is_unknown_val(s2) or s1 == {} or s2 == {}:
-        return "unknown"
-    if _is_wild_val(s1) or _is_wild_val(s2):
-        return "yes"
-    if isinstance(s1, str) and isinstance(s2, str):
-        return "yes" if s1.strip().casefold() == s2.strip().casefold() else "no"
-    if not isinstance(s1, dict) or not isinstance(s2, dict):
-        return "unknown"
-    shared = set(s1.keys()) & set(s2.keys())
-    if not shared:
-        return "unknown"
-    has_unknown = False
-    for k in shared:
-        v1, v2 = s1[k], s2[k]
-        if _is_unknown_val(v1) or _is_unknown_val(v2):
-            has_unknown = True
-            continue
-        if _is_wild_val(v1) or _is_wild_val(v2):
-            continue
-        if _is_interval(v1) and _is_interval(v2):
-            if float(v1[1]) < float(v2[0]) or float(v2[1]) < float(v1[0]):
-                return "no"
-            continue
-        if _is_interval(v1) and _is_strict_num(v2):
-            if not (float(v1[0]) <= float(v2) <= float(v1[1])):
-                return "no"
-            continue
-        if _is_strict_num(v1) and _is_interval(v2):
-            if not (float(v2[0]) <= float(v1) <= float(v2[1])):
-                return "no"
-            continue
-        if isinstance(v1, (list, tuple, set)) and isinstance(v2, (list, tuple, set)):
-            if not ({str(x).casefold() for x in v1} & {str(x).casefold() for x in v2}):
-                return "no"
-            continue
-        if isinstance(v1, (list, tuple, set)):
-            if str(v2).casefold() not in {str(x).casefold() for x in v1}:
-                return "no"
-            continue
-        if isinstance(v2, (list, tuple, set)):
-            if str(v1).casefold() not in {str(x).casefold() for x in v2}:
-                return "no"
-            continue
-        if isinstance(v1, str) and isinstance(v2, str):
-            if v1.strip().casefold() != v2.strip().casefold():
-                return "no"
-            continue
-        if v1 != v2:
-            return "no"
-    return "unknown" if has_unknown else "yes"
 
 
 def alpha_spending(alpha: float, test_index: int) -> float:
@@ -491,11 +426,19 @@ def leave_one_out_fragility(
     thr = float(threshold)
     n = len(obs)
     if n == 0:
-        return {"n": 0, "full_score": None, "threshold": thr, "full_pass": False, "loo_scores": [], "min_loo_score": None, "max_loo_score": None, "leverage": [], "flip_indices": [], "fragile": True, "premise_eligible": False}
+        return {
+            "n": 0, "full_score": None, "threshold": thr, "full_pass": False, "loo_scores": [],
+            "min_loo_score": None, "max_loo_score": None, "leverage": [], "flip_indices": [],
+            "fragile": True, "premise_eligible": False,
+        }
     full_score = float(eval_fn(obs))
     full_pass = full_score >= thr
     if n == 1:
-        return {"n": 1, "full_score": full_score, "threshold": thr, "full_pass": full_pass, "loo_scores": [], "min_loo_score": None, "max_loo_score": None, "leverage": [full_score], "flip_indices": [0], "fragile": True, "premise_eligible": False}
+        return {
+            "n": 1, "full_score": full_score, "threshold": thr, "full_pass": full_pass, "loo_scores": [],
+            "min_loo_score": None, "max_loo_score": None, "leverage": [full_score], "flip_indices": [0],
+            "fragile": True, "premise_eligible": False,
+        }
     loo_scores: list[float] = []
     leverage: list[float] = []
     flips: list[int] = []
@@ -645,4 +588,150 @@ def evaluate_statistical_lens(
         "unverified_assumptions": elig["unverified_assumptions"],
         "contaminated_inputs": elig["contaminated_inputs"],
         "reasons": reasons,
+    }
+
+
+def _extract_stat_unit(rec: dict[str, Any], idx: int) -> dict[str, Any]:
+    if not isinstance(rec, dict):
+        raise ValueError(f"STAT_RECORD_NOT_DICT:idx={idx}")
+    raw_est = rec.get("est") if rec.get("est") is not None else rec.get("mean")
+    ci = rec.get("ci")
+    lo, hi = rec.get("lo"), rec.get("hi")
+    if isinstance(ci, (list, tuple)) and len(ci) == 2:
+        lo, hi = ci[0], ci[1]
+    if lo is not None or hi is not None:
+        if not (_is_strict_num(lo) and _is_strict_num(hi)) or float(lo) > float(hi):
+            raise ValueError(f"INVALID_INTERVAL:idx={idx}")
+        flo, fhi = float(lo), float(hi)
+        if raw_est is None:
+            raw_est = 0.5 * (flo + fhi)
+    else:
+        flo = fhi = None
+    if not _is_strict_num(raw_est):
+        raise ValueError(f"INVALID_ESTIMATE:idx={idx}")
+    est = float(raw_est)
+    raw_n = rec.get("n")
+    raw_neff = rec.get("n_eff")
+    if raw_n is not None and (not _is_strict_num(raw_n) or float(raw_n) <= 0.0):
+        raise ValueError(f"INVALID_N:idx={idx}")
+    if raw_neff is not None and (not _is_strict_num(raw_neff) or float(raw_neff) <= 0.0):
+        raise ValueError(f"INVALID_N_EFF:idx={idx}")
+    n_val = float(raw_n) if raw_n is not None else (float(raw_neff) if raw_neff is not None else 1.0)
+    neff_val = float(raw_neff) if raw_neff is not None else n_val
+    raw_se, raw_sd, raw_var = rec.get("se"), rec.get("sd"), rec.get("var")
+    if raw_se is not None:
+        if not _is_strict_num(raw_se) or float(raw_se) <= 0.0:
+            raise ValueError(f"INVALID_SE:idx={idx}")
+        se = float(raw_se)
+    elif raw_var is not None:
+        if not _is_strict_num(raw_var) or float(raw_var) <= 0.0:
+            raise ValueError(f"INVALID_VAR:idx={idx}")
+        se = math.sqrt(float(raw_var))
+    elif raw_sd is not None:
+        if not _is_strict_num(raw_sd) or float(raw_sd) <= 0.0:
+            raise ValueError(f"INVALID_SD:idx={idx}")
+        se = float(raw_sd) / math.sqrt(neff_val)
+    elif flo is not None and fhi is not None:
+        se = (fhi - flo) / (2.0 * _Z95)
+    else:
+        raise ValueError(f"MISSING_SE:idx={idx}")
+    if not _is_strict_num(se) or se <= 0.0:
+        raise ValueError(f"INVALID_NON_POSITIVE_SE:idx={idx}")
+    raw_sys = rec.get("sys_bound", 0.0)
+    if not _is_strict_num(raw_sys) or float(raw_sys) < 0.0:
+        raise ValueError(f"INVALID_SYS_BOUND:idx={idx}")
+    raw_le = rec.get("log_e") if rec.get("log_e") is not None else rec.get("log_bf")
+    if raw_le is not None and not _is_strict_num(raw_le):
+        raise ValueError(f"INVALID_LOG_E:idx={idx}")
+    return {
+        "est": est, "se": se, "n": n_val, "n_eff": neff_val, "sys_bound": float(raw_sys),
+        "log_e": float(raw_le) if raw_le is not None else None,
+        "lo": flo if flo is not None else (est - _Z95 * se),
+        "hi": fhi if fhi is not None else (est + _Z95 * se),
+    }
+
+
+def _round_stat(val: float) -> float:
+    return round(val, 8) if (val == 0.0 or abs(val) >= 1e-6) else val
+
+
+def merge_sufficient_stats(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Pool unbounded continuous evidence via min-SE-scaled IVW, Cochran I^2, and linear sys_bound."""
+    if not records:
+        raise ValueError("EMPTY_SUFFICIENT_STATS")
+    units = [_extract_stat_unit(r, i) for i, r in enumerate(records)]
+    min_se = min(u["se"] for u in units)
+    rel_w = [(min_se / u["se"]) ** 2 for u in units]
+    rw_sum = sum(rel_w)
+    if not math.isfinite(rw_sum) or rw_sum <= 0.0:
+        raise ValueError("NON_FINITE_STAT_OVERFLOW")
+    pooled_est = sum(w * u["est"] for w, u in zip(rel_w, units)) / rw_sum
+    pooled_se = min_se / math.sqrt(rw_sum)
+    q_stat = 0.0
+    for u in units:
+        z = (u["est"] - pooled_est) / u["se"]
+        if not math.isfinite(z) or not math.isfinite(z * z):
+            raise ValueError("NON_FINITE_STAT_OVERFLOW")
+        q_stat += z * z
+    max_sys = max(u["sys_bound"] for u in units)
+    stat_hw = _Z95 * pooled_se
+    bounds = (pooled_est, pooled_se, q_stat, stat_hw, pooled_est - stat_hw - max_sys, pooled_est + stat_hw + max_sys)
+    if not all(math.isfinite(x) for x in bounds):
+        raise ValueError("NON_FINITE_STAT_OVERFLOW")
+    df = len(units) - 1
+    i2 = max(0.0, (q_stat - df) / q_stat) if (df > 0 and q_stat > 0.0) else 0.0
+    disjoint = max(u["lo"] for u in units) > min(u["hi"] for u in units) if len(units) > 1 else False
+    log_es = [u["log_e"] for u in units if u["log_e"] is not None]
+    total_log_e = sum(log_es) if log_es else None
+    if total_log_e is not None and not math.isfinite(total_log_e):
+        raise ValueError("NON_FINITE_STAT_OVERFLOW")
+    return {
+        "k": len(units),
+        "pooled_est": _round_stat(pooled_est),
+        "pooled_se": _round_stat(pooled_se),
+        "stat_interval": [_round_stat(pooled_est - stat_hw), _round_stat(pooled_est + stat_hw)],
+        "sys_bound": max_sys,
+        "combined_interval": [_round_stat(pooled_est - stat_hw - max_sys), _round_stat(pooled_est + stat_hw + max_sys)],
+        "total_n": round(sum(u["n"] for u in units), 6),
+        "total_n_eff": round(sum(u["n_eff"] for u in units), 6),
+        "total_log_e": _round_stat(total_log_e) if total_log_e is not None else None,
+        "cochran_q": _round_stat(q_stat),
+        "i2": round(i2, 6),
+        "heterogeneous": bool(i2 >= 0.50 or disjoint),
+        "basis": "STATISTICAL_CONTINUOUS",
+    }
+
+
+def check_phase_boundary(
+    support_records: Sequence[dict[str, Any]], refute_records: Sequence[dict[str, Any]]
+) -> dict[str, Any]:
+    """Classify opposing evidence into `SCOPED_BOUNDARY`, `CONFLICTED`, or `AMBIGUOUS_SCOPE` via 3-valued overlap."""
+    if not support_records or not refute_records:
+        return {
+            "verdict": "NO_OPPOSITION", "partition_keys": [],
+            "support_count": len(support_records), "refute_count": len(refute_records),
+            "overlap_counts": {"yes": 0, "no": 0, "unknown": 0},
+        }
+    counts = {"yes": 0, "no": 0, "unknown": 0}
+    part_keys: set[str] = set()
+    for sr in support_records:
+        s_sc = sr.get("scope") if isinstance(sr, dict) else sr
+        for rr in refute_records:
+            r_sc = rr.get("scope") if isinstance(rr, dict) else rr
+            ov = scope_overlap(s_sc, r_sc)
+            counts[ov] += 1
+            if ov == "no" and isinstance(s_sc, dict) and isinstance(r_sc, dict):
+                for k in set(s_sc) & set(r_sc):
+                    if scope_overlap({k: s_sc[k]}, {k: r_sc[k]}) == "no":
+                        part_keys.add(str(k))
+    if counts["yes"] > 0:
+        verdict = "CONFLICTED"
+    elif counts["unknown"] > 0:
+        verdict = "AMBIGUOUS_SCOPE"
+    else:
+        verdict = "SCOPED_BOUNDARY"
+    return {
+        "verdict": verdict, "partition_keys": sorted(part_keys),
+        "support_count": len(support_records), "refute_count": len(refute_records),
+        "overlap_counts": counts,
     }

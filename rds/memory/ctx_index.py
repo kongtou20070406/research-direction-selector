@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json, math, sqlite3, sys
 from collections import deque
+from pathlib import Path
 from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
@@ -70,6 +71,10 @@ CREATE TABLE IF NOT EXISTS node_families (
 );
 CREATE INDEX IF NOT EXISTS idx_node_families_node ON node_families(node_id);
 CREATE INDEX IF NOT EXISTS idx_node_families_fam_seq ON node_families(family, seq);
+CREATE TABLE IF NOT EXISTS index_meta (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
 """
 
 _BASE_NODE_META_COLS = (
@@ -290,109 +295,185 @@ def _bfs_taint(roots: Sequence[str], downstream: dict[str, list[str]], skip: set
     return taint_map
 
 
+def _has_disjoint_scopes(sup_scopes: Sequence[Any], ref_scopes: Sequence[Any]) -> bool:
+    if not sup_scopes or not ref_scopes:
+        return False
+    return all(_sig.scope_overlap(ss, rs) == "no" for ss in sup_scopes for rs in ref_scopes)
+
+
 def compute_tms_states(
     node_rows: Sequence[tuple[int, str, str, str, str, int, int, int]],
     edge_rows: Sequence[tuple[int, str, str, str, str]],
     spec_payloads: dict[str, Any] | None = None,
+    edge_scopes: dict[tuple[Any, ...], Any] | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Single canonical grounded defeasible TMS (`VALID|TAINTED|REFUTED|UNVERIFIED|DISPUTED|REOPENED|MISMATCH`)."""
+    """Canonical grounded defeasible TMS (`VALID|TAINTED|REFUTED|UNVERIFIED|DISPUTED|REOPENED|MISMATCH|SCOPED_BOUNDARY`)."""
     meta = {str(r[1]): (int(r[0]), str(r[2]), str(r[3]), str(r[4]), bool(r[5]), int(r[6]), bool(r[7])) for r in node_rows}
-    sp, mismatch_map, vote_in, downstream, prov_dn, reopen_edges = (spec_payloads or {}), {}, {}, {}, {}, []
+    sp, esc, mismatch_map, vote_in, downstream, prov_dn, reopen_edges = (spec_payloads or {}), (edge_scopes or {}), {}, {}, {}, {}, []
     untr_direct = {nid for nid, m in meta.items() if m[4]}
-    verified_rep: set[str] = set()
+    rep_cands: list[tuple[str, str]] = []
     for _es, src, dst, kind, role in edge_rows:
         if src not in meta or dst not in meta:
             continue
         if kind == "used" and role == "spec" and meta[src][1] == "run" and meta[dst][1] == "spec" and _spec_pair_mismatch(sp.get(src), sp.get(dst)):
             mismatch_map.setdefault(src, dst)
-        if dst in untr_direct and role == "local_replication" and kind in ("derived_from", "used") and not meta[src][4] and meta[src][3] not in _REFUTED_STATUSES and meta[src][2] != "REJECT" and (meta[src][3] in _VERIFIED_TMS_STATUSES or meta[src][6] or meta[src][2] == "SUPPORT"):
-            verified_rep.add(dst)
+        if (
+            dst in untr_direct and role == "local_replication" and kind in ("derived_from", "used")
+            and src not in untr_direct and meta[src][3] not in _REFUTED_STATUSES and meta[src][2] != "REJECT"
+            and (meta[src][3] in _VERIFIED_TMS_STATUSES or meta[src][6] or meta[src][2] == "SUPPORT")
+        ):
+            rep_cands.append((src, dst))
         if (kind == "derived_from" or (kind == "used" and role != "target")) and role != "local_replication":
             prov_dn.setdefault(dst, []).append(src)
         elif kind == "generated":
             prov_dn.setdefault(src, []).append(dst)
-    untr_seeds = untr_direct - verified_rep
-    untr_closure = untr_seeds | set(_bfs_taint(sorted(untr_seeds), prov_dn, verified_rep)) if untr_seeds else set()
-    for _es, src, dst, kind, role in edge_rows:
-        if src not in meta or dst not in meta:
-            continue
-        can_vote = (src not in untr_closure) and (src not in mismatch_map)
-        if kind == "derived_from":
-            if role == "refutes" and can_vote:
-                vote_in.setdefault(dst, []).append((src, True))
-            elif role == "supports" and can_vote:
-                vote_in.setdefault(dst, []).append((src, False))
-            elif role not in _NON_TAINT_DERIVED_ROLES:
-                downstream.setdefault(dst, []).append(src)
-        elif kind == "used":
-            if role == "target" and can_vote and meta[src][5] == 1:
-                if meta[src][2] == "REJECT":
+    # Grounded fixed-point over `verified_rep`: ONLY `VALID` (undefeated, untainted, non-mismatch, outside `untr_closure`) replicators unlock `u`.
+    def _solve_pass(v_rep: set[str]) -> tuple[dict[str, tuple[str, str]], set[str], set[str]]:
+        u_seeds = untr_direct - v_rep
+        u_cl = u_seeds | set(_bfs_taint(sorted(u_seeds), prov_dn, v_rep)) if u_seeds else set()
+        affirmed_vote = {
+            nid for nid, m in meta.items()
+            if m[3] in _VERIFIED_TMS_STATUSES or m[6] or (m[5] == 1 and m[2] in ("SUPPORT", "REJECT"))
+        }
+        vote_in: dict[str, list[tuple[str, bool]]] = {}
+        downstream: dict[str, list[str]] = {}
+        reopen_edges: list[tuple[str, str]] = []
+        vote_scopes: dict[tuple[str, str, bool], list[Any]] = {}
+        for es, src, dst, kind, role in edge_rows:
+            if src not in meta or dst not in meta:
+                continue
+            can_vote = (src not in u_cl) and (src not in mismatch_map) and (src in affirmed_vote)
+            if kind == "derived_from":
+                if role == "refutes" and can_vote:
                     vote_in.setdefault(dst, []).append((src, True))
-                elif meta[src][2] == "SUPPORT":
+                    vote_scopes.setdefault((dst, src, True), []).append(esc.get((es, src, dst, "refutes"), esc.get((src, dst, "refutes"))))
+                elif role == "supports" and can_vote:
                     vote_in.setdefault(dst, []).append((src, False))
-            elif role == "reopen_if":
-                reopen_edges.append((src, dst))
-            elif role in _TAINT_USED_ROLES:
-                if not (role == "evidence" and meta[src][5] == 1 and meta[src][2] == "REJECT"):
+                    vote_scopes.setdefault((dst, src, False), []).append(esc.get((es, src, dst, "supports"), esc.get((src, dst, "supports"))))
+                elif role not in _NON_TAINT_DERIVED_ROLES:
                     downstream.setdefault(dst, []).append(src)
-        elif kind == "generated":
-            downstream.setdefault(src, []).append(dst)
-    self_ref = {nid for nid, m in meta.items() if nid not in mismatch_map and nid not in untr_closure and m[3] in _REFUTED_STATUSES}
-    needs_sup = {nid for nid, m in meta.items() if m[1] in ("asm", "assumption", "open_gap", "gap", "run") and m[3] not in _VERIFIED_TMS_STATUSES and not m[6]}
-    sure_valid: set[str] = set()
-    sure_out: set[str] = set(mismatch_map) | self_ref | untr_closure | {
-        nid for nid, m in meta.items() if m[2] == "CONFLICT" or m[3] in ("disputed", "conflicted", "unverified")
-    }
-    undecided = set(meta) - sure_out
-    for _ in range(len(meta) + 2):
-        sure_ref_roots = [
-            u for u in meta if u not in mismatch_map
-            and ((u in self_ref) or any(s in sure_valid for s, is_r in vote_in.get(u, ()) if is_r))
-            and not any(s not in sure_out for s, is_r in vote_in.get(u, ()) if not is_r)
-        ]
-        pot_ref_roots = [
-            u for u in meta if u not in mismatch_map and u not in sure_valid
-            and ((u in self_ref) or any(s not in sure_out for s, is_r in vote_in.get(u, ()) if is_r))
-            and not any(s in sure_valid for s, is_r in vote_in.get(u, ()) if not is_r)
-        ]
-        sure_tainted = _bfs_taint(sure_ref_roots, downstream, set(mismatch_map))
-        pot_tainted = _bfs_taint(pot_ref_roots, downstream, set(mismatch_map) | sure_valid)
-        changed = False
-        for u in list(undecided):
-            vs = vote_in.get(u, ())
-            has_s_ref = any(s in sure_valid for s, is_r in vs if is_r)
-            has_p_ref = any(s not in sure_out for s, is_r in vs if is_r)
-            if u in sure_tainted or has_s_ref:
-                sure_out.add(u); undecided.remove(u); changed = True
-            elif u not in pot_tainted and not has_p_ref:
-                if u in needs_sup:
-                    if any(s in sure_valid for s, is_r in vs if not is_r):
-                        sure_valid.add(u); undecided.remove(u); changed = True
-                    elif not any(s not in sure_out for s, is_r in vs if not is_r):
-                        sure_out.add(u); undecided.remove(u); changed = True
-                else:
-                    sure_valid.add(u); undecided.remove(u); changed = True
-        if not changed:
-            break
+            elif kind == "used":
+                if role == "target" and can_vote and meta[src][5] == 1:
+                    sc_v = esc.get((es, src, dst, "target"), esc.get((src, dst, "target")))
+                    if meta[src][2] == "REJECT":
+                        vote_in.setdefault(dst, []).append((src, True))
+                        vote_scopes.setdefault((dst, src, True), []).append(sc_v)
+                    elif meta[src][2] == "SUPPORT":
+                        vote_in.setdefault(dst, []).append((src, False))
+                        vote_scopes.setdefault((dst, src, False), []).append(sc_v)
+                elif role == "reopen_if":
+                    reopen_edges.append((src, dst))
+                elif role in _TAINT_USED_ROLES:
+                    if not (role == "evidence" and meta[src][5] == 1 and meta[src][2] == "REJECT"):
+                        downstream.setdefault(dst, []).append(src)
+            elif kind == "generated":
+                downstream.setdefault(src, []).append(dst)
+        self_ref = {nid for nid, m in meta.items() if nid not in mismatch_map and nid not in u_cl and m[3] in _REFUTED_STATUSES}
+        needs_sup = {nid for nid, m in meta.items() if m[1] in ("asm", "assumption", "open_gap", "gap", "run") and m[3] not in _VERIFIED_TMS_STATUSES and not m[6]}
+        s_valid: set[str] = set()
+        scoped_split: set[str] = set()
+        s_out: set[str] = set(mismatch_map) | self_ref | u_cl | {
+            nid for nid, m in meta.items() if m[2] == "CONFLICT" or m[3] in ("disputed", "conflicted", "unverified")
+        }
+        undecided = set(meta) - s_out
+
+        def _is_scoped_pair(u: str, sup_srcs: Sequence[str], ref_srcs: Sequence[str]) -> bool:
+            ss = [sc for s in sup_srcs for sc in vote_scopes.get((u, s, False), ()) if sc not in (None, "", {})]
+            rs = [sc for r in ref_srcs for sc in vote_scopes.get((u, r, True), ()) if sc not in (None, "", {})]
+            sup_all = sum(len(vote_scopes.get((u, s, False), ())) for s in sup_srcs)
+            ref_all = sum(len(vote_scopes.get((u, r, True), ())) for r in ref_srcs)
+            return len(ss) == sup_all and len(rs) == ref_all and _has_disjoint_scopes(ss, rs)
+
+        for _ in range(len(meta) + 2):
+            sure_ref_roots = [
+                u for u in meta if u not in mismatch_map and u not in scoped_split
+                and ((u in self_ref) or any(s in s_valid for s, is_r in vote_in.get(u, ()) if is_r))
+                and not any(s not in s_out for s, is_r in vote_in.get(u, ()) if not is_r)
+            ]
+            pot_ref_roots = [
+                u for u in meta if u not in mismatch_map and u not in s_valid and u not in scoped_split
+                and ((u in self_ref) or any(s not in s_out for s, is_r in vote_in.get(u, ()) if is_r))
+                and not any(s in s_valid for s, is_r in vote_in.get(u, ()) if not is_r)
+            ]
+            sure_tainted = _bfs_taint(sure_ref_roots, downstream, set(mismatch_map))
+            pot_tainted = _bfs_taint(pot_ref_roots, downstream, set(mismatch_map) | s_valid | scoped_split)
+            add_valid, add_scoped, add_out = set(), set(), set()
+            for u in sorted(undecided):
+                vs = vote_in.get(u, ())
+                has_s_ref = any(s in s_valid for s, is_r in vs if is_r)
+                has_p_ref = any(s not in s_out for s, is_r in vs if is_r)
+                has_p_sup = any(s not in s_out for s, is_r in vs if not is_r)
+                has_pending = any(s not in s_out and s not in s_valid for s, _ in vs)
+                s_sups = [s for s, is_r in vs if not is_r and s in s_valid]
+                s_refs = [s for s, is_r in vs if is_r and s in s_valid]
+                if s_sups and s_refs and not has_pending and u not in sure_tainted and _is_scoped_pair(u, s_sups, s_refs):
+                    add_scoped.add(u)
+                elif u in sure_tainted or (has_s_ref and not has_p_sup):
+                    add_out.add(u)
+                elif u not in pot_tainted and not has_p_ref:
+                    if u in needs_sup:
+                        if s_sups:
+                            add_valid.add(u)
+                        elif not has_p_sup:
+                            add_out.add(u)
+                    else:
+                        add_valid.add(u)
+            if not (add_valid or add_scoped or add_out):
+                break
+            s_valid.update(add_valid)
+            scoped_split.update(add_scoped)
+            s_out.update(add_out)
+            undecided.difference_update(add_valid | add_scoped | add_out)
+        out_st: dict[str, tuple[str, str]] = {}
+        for nid, (_sq, k, oc, st, _un, _ia, fv) in meta.items():
+            if nid in mismatch_map:
+                out_st[nid] = ("MISMATCH", mismatch_map[nid])
+            elif nid in scoped_split:
+                out_st[nid] = ("SCOPED_BOUNDARY", "")
+            elif nid in undecided:
+                out_st[nid] = ("DISPUTED", "")
+            else:
+                vs = vote_in.get(nid, ())
+                h_ref = any(s in s_valid for s, is_r in vs if is_r)
+                h_sup = any(s in s_valid for s, is_r in vs if not is_r)
+                out_st[nid] = (_base_node_tms(k, oc, st, (nid in u_cl), fv, has_ref=h_ref, has_sup=h_sup), "")
+        refuted_set = {n for n, (st, _) in out_st.items() if st == "REFUTED"}
+        for dead_id, blk_id in sorted(reopen_edges):
+            if (meta[dead_id][1] in ("dead_end", "dead") or meta[dead_id][3] in ("refuted", "dead", "pruned")) and blk_id in refuted_set:
+                out_st[dead_id] = ("REOPENED", blk_id)
+        roots = sorted((nid for nid, (st, _) in out_st.items() if st == "REFUTED"), key=lambda x: (meta[x][0], x))
+        skip_taint = {nid for nid, (st, _) in out_st.items() if st in _TMS_PRECEDENCE}
+        for nxt, root_id in _bfs_taint(roots, downstream, skip_taint).items():
+            out_st[nxt] = ("TAINTED", root_id)
+        return out_st, s_valid, u_cl
+
+    def _prune_rep(seed: set[str]) -> dict[str, tuple[str, str]]:
+        cand = set(seed)
+        while True:
+            st_p, s_val, u_cl = _solve_pass(cand)
+            keep = {d for s, d in rep_cands if d in cand and s in s_val and s not in u_cl and st_p.get(s, ("", ""))[0] == "VALID"}
+            if keep == cand:
+                return st_p
+            cand = keep
+
+    verified_rep: set[str] = set()
+    rep_hist: list[frozenset[str]] = []
+    seen_reps: dict[frozenset[str], int] = {}
     states: dict[str, tuple[str, str]] = {}
-    for nid, (_sq, k, oc, st, _un, _ia, fv) in meta.items():
-        if nid in mismatch_map:
-            states[nid] = ("MISMATCH", mismatch_map[nid])
-        elif nid in undecided:
-            states[nid] = ("DISPUTED", "")
-        else:
-            vs = vote_in.get(nid, ())
-            h_ref = any(s in sure_valid for s, is_r in vs if is_r)
-            h_sup = any(s in sure_valid for s, is_r in vs if not is_r)
-            states[nid] = (_base_node_tms(k, oc, st, (nid in untr_closure), fv, has_ref=h_ref, has_sup=h_sup), "")
-    refuted_set = {n for n, (st, _) in states.items() if st == "REFUTED"}
-    for dead_id, blk_id in sorted(reopen_edges):
-        if (meta[dead_id][1] in ("dead_end", "dead") or meta[dead_id][3] in ("refuted", "dead", "pruned")) and blk_id in refuted_set:
-            states[dead_id] = ("REOPENED", blk_id)
-    roots = sorted((nid for nid, (st, _) in states.items() if st == "REFUTED"), key=lambda x: (meta[x][0], x))
-    skip_taint = {nid for nid, (st, _) in states.items() if st in _TMS_PRECEDENCE}
-    for nxt, root_id in _bfs_taint(roots, downstream, skip_taint).items():
-        states[nxt] = ("TAINTED", root_id)
+    for _ in range(len(untr_direct) + 2):
+        key = frozenset(verified_rep)
+        seen_reps[key] = len(rep_hist)
+        rep_hist.append(key)
+        states, sure_valid, untr_closure = _solve_pass(verified_rep)
+        cand_rep = {dst for src, dst in rep_cands if src in sure_valid and src not in untr_closure and states.get(src, ("", ""))[0] == "VALID"}
+        if cand_rep == verified_rep:
+            break
+        ckey = frozenset(cand_rep)
+        if ckey in seen_reps:
+            return _prune_rep(set(frozenset.intersection(*rep_hist[seen_reps[ckey] :], ckey)))
+        verified_rep = cand_rep
+    else:
+        return _prune_rep(verified_rep & cand_rep)
     return states
 
 
@@ -409,22 +490,56 @@ def _load_spec_payloads(conn: sqlite3.Connection, ids: Sequence[str]) -> dict[st
     return out
 
 
-def recompute_all_tms(conn: sqlite3.Connection, *, n_cut: int | None = None, e_cut: int | None = None, write: bool = True) -> dict[str, tuple[str, str]]:
+def _load_edge_scopes(conn: sqlite3.Connection, *, e_cut: int | None = None) -> dict[tuple[Any, ...], Any]:
+    e_where, e_p = (" AND seq <= ?", (e_cut,)) if e_cut is not None else ("", ())
+    sql = f"SELECT seq, src, dst, role, raw_json FROM edges WHERE (kind='derived_from' AND role IN ('supports','refutes')) OR (kind='used' AND role='target'){e_where}"
+    out: dict[tuple[Any, ...], Any] = {}
+    for r in conn.execute(sql, e_p):
+        try:
+            sc = json.loads(r[4]).get("scope")
+            if sc not in (None, "", {}):
+                out[(int(r[0]), str(r[1]), str(r[2]), str(r[3]))] = sc
+        except (ValueError, AttributeError):
+            pass
+    return out
+
+
+def _sync_index_meta(conn: sqlite3.Connection, nodes_path: Path | None = None, edges_path: Path | None = None) -> None:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_meta'").fetchone():
+        return
+    e_cnt, e_max = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM edges").fetchone()
+    pairs = [("edge_count", str(int(e_cnt))), ("edge_max_seq", str(int(e_max)))]
+    for key, p in (("nodes_jsonl_size", nodes_path), ("edges_jsonl_size", edges_path)):
+        if p is not None:
+            pairs.append((key, str(p.stat().st_size if p.is_file() else 0)))
+    conn.executemany("INSERT OR REPLACE INTO index_meta(k, v) VALUES (?, ?)", pairs)
+
+
+def recompute_all_tms(
+    conn: sqlite3.Connection, *, n_cut: int | None = None, e_cut: int | None = None,
+    write: bool = True, nodes_path: Path | None = None, edges_path: Path | None = None,
+) -> dict[str, tuple[str, str]]:
     """Compute canonical TMS states from SQLite tables and optionally persist to `node_meta`."""
     cur = conn.cursor()
     cur.row_factory = None
     n_where, n_p = (" WHERE seq <= ?", (n_cut,)) if n_cut is not None else ("", ())
     e_where, e_p = (" WHERE seq <= ?", (e_cut,)) if e_cut is not None else ("", ())
-    node_rows = cur.execute(f"SELECT seq, id, kind, outcome, status, untrusted, is_assessment, formal_verified FROM node_meta{n_where} ORDER BY seq", n_p).fetchall()
+    n_sql = f"SELECT seq, id, kind, outcome, status, untrusted, is_assessment, formal_verified FROM node_meta{n_where} ORDER BY seq"
+    node_rows = cur.execute(n_sql, n_p).fetchall()
     edge_rows = cur.execute(f"SELECT seq, src, dst, kind, role FROM edges{e_where} ORDER BY seq", e_p).fetchall()
     spec_ids = [x for _s, src, dst, k, r in edge_rows if k == "used" and r == "spec" for x in (src, dst)]
-    states = compute_tms_states(node_rows, edge_rows, _load_spec_payloads(conn, spec_ids) if spec_ids else None)
+    esc = _load_edge_scopes(conn, e_cut=e_cut)
+    states = compute_tms_states(node_rows, edge_rows, _load_spec_payloads(conn, spec_ids) if spec_ids else None, esc)
     if write and _meta_has_tms_cols(conn):
         conn.executemany("UPDATE node_meta SET effective_state = ?, taint_root_id = ? WHERE id = ?", [(st, tr, nid) for nid, (st, tr) in states.items()])
+        _sync_index_meta(conn, nodes_path=nodes_path, edges_path=edges_path)
     return states
 
 
-def sync_tms_on_commit(conn: sqlite3.Connection, new_nodes: Sequence[dict[str, Any]], new_edges: Sequence[dict[str, Any]]) -> None:
+def sync_tms_on_commit(
+    conn: sqlite3.Connection, new_nodes: Sequence[dict[str, Any]], new_edges: Sequence[dict[str, Any]],
+    *, nodes_path: Path | None = None, edges_path: Path | None = None,
+) -> None:
     """Fast node-only init when zero edges touch new nodes; canonical `recompute_all_tms()` otherwise for 100% parity."""
     if (not new_nodes and not new_edges) or not _meta_has_tms_cols(conn):
         return
@@ -433,14 +548,15 @@ def sync_tms_on_commit(conn: sqlite3.Connection, new_nodes: Sequence[dict[str, A
         if nids:
             ph = ",".join("?" for _ in nids)
             if conn.execute(f"SELECT 1 FROM edges WHERE src IN ({ph}) OR dst IN ({ph}) LIMIT 1", (*nids, *nids)).fetchone():
-                recompute_all_tms(conn)
+                recompute_all_tms(conn, nodes_path=nodes_path, edges_path=edges_path)
                 return
         for nid in nids:
             r = conn.execute("SELECT kind, outcome, status, untrusted, formal_verified FROM node_meta WHERE id = ?", (nid,)).fetchone()
             if r is not None and (st := _base_node_tms(str(r[0]), str(r[1]), str(r[2]), bool(r[3]), bool(r[4]))) != "VALID":
                 conn.execute("UPDATE node_meta SET effective_state = ?, taint_root_id = '' WHERE id = ?", (st, nid))
+        _sync_index_meta(conn, nodes_path=nodes_path, edges_path=edges_path)
         return
-    recompute_all_tms(conn)
+    recompute_all_tms(conn, nodes_path=nodes_path, edges_path=edges_path)
 
 
 def fetch_effective_states(conn: sqlite3.Connection, node_ids: Sequence[str] | None = None, *, n_cut: int | None = None, e_cut: int | None = None) -> dict[str, tuple[str, str]]:
@@ -473,20 +589,33 @@ def insert_derived_node(conn: sqlite3.Connection, seq: int, obj: dict[str, Any])
         )
 
 
-def has_current_index(conn: sqlite3.Connection) -> bool:
-    """Return True iff `node_meta` & `node_families` exist and match `nodes` count & max(seq)."""
+def has_current_index(conn: sqlite3.Connection, *, nodes_path: Path | None = None, edges_path: Path | None = None) -> bool:
+    """Return True iff `node_meta`, `node_families`, `edges` seq, and optional JSONL sizes match current state."""
     try:
         tbls = {
             r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('node_meta', 'node_families')"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('node_meta', 'node_families', 'index_meta')"
             )
         }
-        if tbls != {"node_meta", "node_families"}:
+        if not {"node_meta", "node_families"}.issubset(tbls):
             return False
         n_cnt, n_max = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM nodes").fetchone()
         m_cnt, m_max = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM node_meta").fetchone()
-        return int(n_cnt) == int(m_cnt) and int(n_max) == int(m_max)
-    except sqlite3.Error:
+        if int(n_cnt) != int(m_cnt) or int(n_max) != int(m_max):
+            return False
+        if conn.execute("SELECT 1 FROM node_families WHERE seq > ? LIMIT 1", (int(n_max),)).fetchone():
+            return False
+        if "index_meta" in tbls:
+            im = {str(r[0]): str(r[1]) for r in conn.execute("SELECT k, v FROM index_meta")}
+            if im:
+                e_cnt, e_max = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM edges").fetchone()
+                if im.get("edge_count") != str(int(e_cnt)) or im.get("edge_max_seq") != str(int(e_max)):
+                    return False
+                for key, p in (("nodes_jsonl_size", nodes_path), ("edges_jsonl_size", edges_path)):
+                    if key in im and p is not None and im[key] != str(p.stat().st_size if p.is_file() else 0):
+                        return False
+        return True
+    except (sqlite3.Error, OSError):
         return False
 
 
@@ -527,7 +656,11 @@ def verify_derived_index(
             (e_seq_by_id.get(str(e.get("id") or ""), idx_e), str(e.get("src") or ""), str(e.get("dst") or ""), str(e.get("kind") or ""), str(e.get("role") or ""))
             for idx_e, e in enumerate(edge_list, start=1)
         ]
-        canon_tms = compute_tms_states(tms_node_rows, tms_edge_rows, canon_payloads)
+        esc = {
+            (e_seq_by_id.get(str(e.get("id") or ""), idx_e), str(e.get("src") or ""), str(e.get("dst") or ""), str(e.get("role") or "")): e.get("scope")
+            for idx_e, e in enumerate(edge_list, start=1) if e.get("scope") not in (None, "", {}) and str(e.get("role") or "") in ("supports", "refutes", "target")
+        }
+        canon_tms = compute_tms_states(tms_node_rows, tms_edge_rows, canon_payloads, esc)
     cols_use = NODE_META_COLS if has_tms else _BASE_NODE_META_COLS
     col_sql = ", ".join(cols_use)
     seen_meta: set[str] = set()

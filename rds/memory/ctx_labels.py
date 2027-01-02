@@ -395,23 +395,37 @@ def _safe_display_kind(raw: Any, *, untrusted: bool) -> str:
     return tok or "node"
 
 
-def build_graph_delta_lines(graph_dir: Any, since_seq: int, *, limit: int = 3) -> tuple[int, list[str]]:
-    """Return `(max_seq, compact safe-labeled ctx/TMS delta lines)` for newest nodes & alert states."""
+def build_graph_delta_lines(
+    graph_dir: Any, since_seq: int, *, limit: int = 3,
+    seen_alerts: dict[str, str] | None = None, alerts_out: dict[str, str] | None = None,
+) -> tuple[int, list[str]]:
+    """Return `(max_seq, compact safe-labeled ctx/TMS delta lines)` with `(id, effective_state)` alert dedupe."""
     try:
         g = _cg.ContextGraph(graph_dir, auto_init=False, read_only=True)
         try:
             with g._conn_ctx() as conn:  # noqa: SLF001
                 max_seq, rows = _cidx.fetch_latest_nodes_since(conn, int(since_seq), limit=limit)
                 alerts: list[dict[str, Any]] = []
-                if int(since_seq) < 10**11 and _cidx.has_current_index(conn) and _cidx._meta_has_tms_cols(conn):  # noqa: SLF001
+                if _cidx.has_current_index(conn) and _cidx._meta_has_tms_cols(conn):  # noqa: SLF001
                     col_sql = _cidx._meta_col_sql(conn)  # noqa: SLF001
-                    alerts = [_cidx._meta_row_dict(r) for r in conn.execute(  # noqa: SLF001
-                        f"SELECT {col_sql} FROM node_meta WHERE effective_state IN ('MISMATCH','REOPENED','TAINTED','DISPUTED') ORDER BY seq DESC LIMIT 2"
+                    raw_alerts = [_cidx._meta_row_dict(r) for r in conn.execute(  # noqa: SLF001
+                        f"SELECT {col_sql} FROM node_meta WHERE effective_state IN ('MISMATCH','REOPENED','TAINTED','REFUTED','DISPUTED') ORDER BY seq DESC LIMIT 16"
                     )]
+                    cur_active = {str(ar["id"]): str(ar.get("effective_state") or "VALID") for ar in raw_alerts}
+                    if int(since_seq) < 10**11:
+                        alerts = [ar for ar in raw_alerts if seen_alerts is None or seen_alerts.get(str(ar["id"])) != str(ar.get("effective_state") or "VALID")][:2]
+                    if alerts_out is not None:
+                        if seen_alerts is None:
+                            alerts_out.update(cur_active)
+                        else:
+                            alerts_out.update({aid: seen_alerts[aid] for aid in cur_active if aid in seen_alerts})
+                            for ar in alerts:
+                                alerts_out[str(ar["id"])] = str(ar.get("effective_state") or "VALID")
                 all_rows, seen_ids = [], set()
                 for r in (*alerts, *rows):
                     if (rid := str(r["id"])) not in seen_ids:
-                        seen_ids.add(rid); all_rows.append(r)
+                        seen_ids.add(rid)
+                        all_rows.append(r)
                 if not all_rows:
                     return max_seq, []
                 lbl = FastLabeler(g)

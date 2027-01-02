@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import collections, contextlib, hashlib, json, math, os, re, sys, time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 sys.dont_write_bytecode = True
 
@@ -265,13 +265,13 @@ def _find_indexed(
             params = (*sorted(q_fams), n_cut) if n_cut is not None else tuple(sorted(q_fams))
             for nid, fam in conn.execute(sql, params):
                 cand_fams.setdefault(str(nid), set()).add(str(fam))
-        # Pull FTS5 token candidates when no family matched or when query tokens may supply non-family matches.
-        if q_tok_list and (not cand_fams or len(cand_fams) < eff_limit * 5) and getattr(graph, "_has_fts5", False):
-            fts_q = " OR ".join(f'"{t}"' for t in q_tok_list[:8] if t.isalnum() or "_" in t)
+        # Pull FTS5 token candidates whenever query has lexical tokens so indexed & fallback stay in exact parity.
+        if q_tok_list and getattr(graph, "_has_fts5", False):
+            fts_q = " OR ".join(f'"{t}"*' for t in q_tok_list[:10] if t.isalnum() or "_" in t)
             if fts_q:
                 try:
                     n_filt = " AND n.seq <= ?" if n_cut is not None else ""
-                    fsql = f"SELECT n.id FROM nodes_fts f JOIN nodes n ON n.seq = f.rowid WHERE nodes_fts MATCH ?{n_filt} LIMIT 250"
+                    fsql = f"SELECT n.id FROM nodes_fts f JOIN nodes n ON n.id = f.id WHERE nodes_fts MATCH ?{n_filt} ORDER BY bm25(nodes_fts) LIMIT 500"
                     for (nid,) in conn.execute(fsql, (fts_q, n_cut) if n_cut is not None else (fts_q,)):
                         cand_fams.setdefault(str(nid), set())
                 except Exception: pass
@@ -309,7 +309,6 @@ def _find_indexed(
             shared = sorted(cand_fams.get(nid_s, ()))
             low_t = f"{title or ''} {lid_s}".lower()
             tok_hits = sum(1 for t in q_tok_list if t in low_t) if q_tok_list else 0
-            if not shared and tok_hits < 2: continue
             k_lbl, prio = _meta_prio(kind_s, str(status or ""), tags)
             base_sc = round(3.0 * len(shared) + (0.5 if q_fams and len(shared) == len(q_fams) else 0.0) + prio, 4)
             pre_cands.append((base_sc, prio, lid_s, nid_s, shared, tok_hits, k_lbl))
@@ -331,7 +330,8 @@ def _find_indexed(
                     if nd is None: continue
                     low = _sig.payload_text(_payload(nd))[:600].lower()
                     th = sum(1 for t in q_tok_list if t in low) if q_tok_list else 0
-                    if not shared and th < 2: continue
+                    if not shared and th < (1 if len(q_tok_list) <= 2 else 2):
+                        continue
                     sc = round(base_sc + 0.4 * min(th, 8), 4)
                     heapq.heappush(heap, (-sc, -prio, lid_s, nid_s, shared, th, k_lbl))
             if not heap: break
@@ -401,21 +401,25 @@ def _find_fallback(
                 continue
             latest_tool_idx[nd.logical_id] = len(rows)
         rows.append(row)
-    fast_q_kws = tuple(kw for f in q_fams for kw in _sig.FAST_KWS[f])
     scored, scanned = [], 0
+    edge_by_src: dict[str, list[tuple[str, str]]] = {}
+    for e in edges:
+        edge_by_src.setdefault(e.src, []).append((e.kind, e.role))
     for nid, lid, k_lbl, prio, proj_set, sf_set, fields, low, nd in rows:
-        if eff_limit == 0: break
-        if _is_excluded(lid, nd.tags, proj_set, excl_norm): continue
+        if eff_limit == 0:
+            break
+        if _is_excluded(lid, nd.tags, proj_set, excl_norm):
+            continue
         scanned += 1
         shared_fams: list[str] = []
         tok_hits = sum(1 for t in q_tok_list if t in low) if q_tok_list else 0
         if sf_set is not None:
             shared_fams = sorted(q_fams & sf_set)
-        elif fast_q_kws and any(kw in low for kw in fast_q_kws):
-            fam_hits, seen_f = {}, {f: set() for f in q_fams}
-            for fld in fields: _sig.scan_field_families(fld, fam_hits, seen_f, q_fams)
-            shared_fams = sorted(q_fams & set(fam_hits))
-        if not shared_fams and tok_hits < 2: continue
+        elif q_fams:
+            cand_f = set(_sig.extract_structural_signature("", _payload(nd), graph_edges=edge_by_src.get(nid))["families"])
+            shared_fams = sorted(q_fams & cand_f)
+        if not shared_fams and tok_hits < (1 if len(q_tok_list) <= 2 else 2):
+            continue
         sc = round(3.0 * len(shared_fams) + (0.5 if q_fams and len(shared_fams) == len(q_fams) else 0.0) + 0.4 * min(tok_hits, 8) + prio, 4)
         scored.append((sc, prio, lid, nid, nd, shared_fams, proj_set, tok_hits, k_lbl))
     scored.sort(key=lambda r: (-r[0], -r[1], r[2], r[3]))
@@ -454,9 +458,11 @@ def _find_fallback(
 def find_cross_domain_analogies(
     graph: _cg.ContextGraph, query: str, *, exclude_project: str = "",
     current_assumptions: Sequence[str] = (), limit: int = 3, snapshot: str | dict[str, Any] | None = None,
+    rerank_fn: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Zero-cache cross-domain analogy retrieval using indexed `node_families` when available."""
+    """Zero-cache cross-domain analogy retrieval using domain-agnostic motifs & optional pluggable `rerank_fn`."""
     t0, eff_limit = time.perf_counter(), max(0, int(limit))
+    fetch_limit = max(eff_limit, min(eff_limit * 3, 24)) if (rerank_fn is not None and eff_limit > 0) else eff_limit
     n_cut, e_cut = graph.snapshot_cut(snapshot) if hasattr(graph, "snapshot_cut") else (None, None)
     q_sig = _sig.extract_structural_signature(query)
     q_fams, q_tok_list = set(q_sig["families"]), tuple(q_sig["tokens"])
@@ -465,9 +471,18 @@ def find_cross_domain_analogies(
     in_batch = getattr(graph, "_batch_depth", 0) > 0 or getattr(graph, "_batch_conn", None) is not None
     use_idx = (not in_batch) and hasattr(graph, "has_indexed_projection") and bool(graph.has_indexed_projection())
     if use_idx:
-        res = _find_indexed(graph, query, q_fams, q_tok_list, excl_norm, cur_norms, eff_limit, snapshot, n_cut, e_cut, t0)
+        res = _find_indexed(graph, query, q_fams, q_tok_list, excl_norm, cur_norms, fetch_limit, snapshot, n_cut, e_cut, t0)
     else:
-        res = _find_fallback(graph, query, q_fams, q_tok_list, excl_norm, cur_norms, eff_limit, snapshot, t0)
+        res = _find_fallback(graph, query, q_fams, q_tok_list, excl_norm, cur_norms, fetch_limit, snapshot, t0)
+    if rerank_fn is not None and res["analogies"]:
+        # Reranker sees ONLY post-exclusion, post-redaction dicts and cannot inject unverified external items.
+        by_id = {a["node_id"]: a for a in res["analogies"]}
+        reranked = rerank_fn(query, [dict(a) for a in res["analogies"]])
+        kept = [by_id[str(it.get("node_id") or "")] for it in reranked if isinstance(it, dict) and str(it.get("node_id") or "") in by_id]
+        seen_k = {a["node_id"] for a in kept}
+        kept.extend(a for a in res["analogies"] if a["node_id"] not in seen_k)
+        res["analogies"] = kept[:eff_limit]
+        res["reranked"] = True
     res["exclude_project"] = exclude_project
     return res
 

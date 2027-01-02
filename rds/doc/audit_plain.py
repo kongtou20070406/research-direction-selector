@@ -113,12 +113,8 @@ def _eval_pvalues(window: str) -> tuple[bool, bool]:
                 val = float(s)
         except ValueError:
             continue
-        if op in ("<", "<=", "≤"):
-            has_sig = has_sig or (val <= 0.05 + 1e-12)
-            has_nonsig = has_nonsig or (val > 0.05 + 1e-12)
-        else:
-            has_sig = has_sig or (op == "=" and val < 0.05)
-            has_nonsig = has_nonsig or not (op == "=" and val < 0.05)
+        is_sig = (val <= 0.05 + 1e-12) if op in ("<", "<=", "≤") else (op == "=" and val < 0.05)
+        has_sig, has_nonsig = has_sig or is_sig, has_nonsig or (not is_sig)
     return has_sig, has_nonsig
 
 
@@ -126,17 +122,14 @@ def build_text_views(text: str, *, is_latex: bool | None = None) -> dict[str, An
     """Build 4 line-preserving text views (`prose`, `stat`, `link`, `sections`) plus `doc_scope`."""
     latex_mode = bool(_LATEX_HINT_RE.search(text)) if is_latex is None else bool(is_latex)
     if latex_mode:
-        out_lines = []
-        for ln in text.splitlines():
-            prot = [m.span() for m in _URL_PROTECT_RE.finditer(ln)]
-            cut = next((i for i, ch in enumerate(ln) if ch == "%" and not (i > 0 and ln[i - 1] == "\\") and not any(a <= i < b for a, b in prot)), len(ln))
-            out_lines.append(ln[:cut])
-        link_view = "\n".join(out_lines)
+        link_view = "\n".join(
+            ln[: next((i for i, ch in enumerate(ln) if ch == "%" and not (i > 0 and ln[i - 1] == "\\") and not any(a <= i < b for a, b in prot)), len(ln))]
+            for ln in text.splitlines() for prot in ([m.span() for m in _URL_PROTECT_RE.finditer(ln)],)
+        )
     else:
         link_view = text
     stat_view = _CITE_REF_RE.sub(_blank_keep_newlines, _BLOCK_ENV_STAT_RE.sub(_blank_keep_newlines, _CODE_FENCE_RE.sub(_blank_keep_newlines, link_view)))
-    prose_base = _CODE_FENCE_RE.sub(_blank_keep_newlines, link_view)
-    prose_base = _BLOCK_ENV_PROSE_RE.sub(_blank_keep_newlines, prose_base)
+    prose_base = _BLOCK_ENV_PROSE_RE.sub(_blank_keep_newlines, _CODE_FENCE_RE.sub(_blank_keep_newlines, link_view))
     prose_base = _INLINE_MATH_RE.sub(_blank_keep_newlines, _DISPLAY_MATH_RE.sub(_blank_keep_newlines, prose_base))
     prose_view = _CITE_REF_RE.sub(_blank_keep_newlines, prose_base)
     raw_lines, prose_lines, stat_lines = link_view.splitlines(), prose_view.splitlines(), stat_view.splitlines()
@@ -148,29 +141,21 @@ def build_text_views(text: str, *, is_latex: bool | None = None) -> dict[str, An
     )
     markers = []
     for m in _SEC_HEADING_RE.finditer(link_view):
-        title = (m.group(2) or m.group(4) or m.group(5) or "").strip()
-        if title:
+        if title := (m.group(2) or m.group(4) or m.group(5) or "").strip():
             low = re.sub(r"[^a-z\s]", " ", title.lower()).strip()
             skey = next((k for k, cues in sec_rules if any(c in low for c in cues)), (low.split()[0] if low else "body"))
             markers.append((link_view.count("\n", 0, m.start()) + 1, skey, title))
-    sections: list[dict[str, Any]] = []
+    _mk_sec = lambda sk, st, sl, el: {
+        "key": sk, "title": st, "start_line": sl, "end_line": el,
+        "raw": "\n".join(raw_lines[sl - 1 : el]), "prose": "\n".join(prose_lines[sl - 1 : el]), "stat": "\n".join(stat_lines[sl - 1 : el]),
+    }
     if markers:
-        if markers[0][0] > 1:
-            e0 = markers[0][0] - 1
-            sections.append({
-                "key": "preamble", "title": "preamble", "start_line": 1, "end_line": e0,
-                "raw": "\n".join(raw_lines[:e0]), "prose": "\n".join(prose_lines[:e0]), "stat": "\n".join(stat_lines[:e0]),
-            })
-        for idx, (sl, sk, st) in enumerate(markers):
-            el = (markers[idx + 1][0] - 1) if idx + 1 < len(markers) else len(raw_lines)
-            sections.append({
-                "key": sk, "title": st, "start_line": sl, "end_line": el,
-                "raw": "\n".join(raw_lines[sl - 1 : el]),
-                "prose": "\n".join(prose_lines[sl - 1 : el]),
-                "stat": "\n".join(stat_lines[sl - 1 : el]),
-            })
+        sections = ([_mk_sec("preamble", "preamble", 1, markers[0][0] - 1)] if markers[0][0] > 1 else []) + [
+            _mk_sec(sk, st, sl, (markers[idx + 1][0] - 1) if idx + 1 < len(markers) else len(raw_lines))
+            for idx, (sl, sk, st) in enumerate(markers)
+        ]
     else:
-        sections.append({"key": "body", "title": "body", "start_line": 1, "end_line": max(1, len(raw_lines)), "raw": link_view, "prose": prose_view, "stat": stat_view})
+        sections = [{"key": "body", "title": "body", "start_line": 1, "end_line": max(1, len(raw_lines)), "raw": link_view, "prose": prose_view, "stat": stat_view}]
     doc_scope = "manuscript" if (re.search(r"\\documentclass\b|\\begin\{document\}", link_view) or sum(1 for m in markers if m[1] != "preamble") >= 3) else "snippet"
     return {"is_latex": latex_mode, "doc_scope": doc_scope, "link_view": link_view, "stat_view": stat_view, "prose_view": prose_view, "sections": sections}
 
@@ -204,27 +189,24 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = False) -
         eff_venue = next((n for n, p in v_pats if re.search(p, link, re.I)), "general")
     findings: list[dict[str, Any]] = []
 
+    n5, n80, n90 = 5, 80, 90
     def _mk(code: str, sev: str, axis: str, cnt: int, prefer: str, rewrite: str, samples: list[dict[str, Any]]) -> None:
         fl = next((int(s["line"]) for s in samples if isinstance(s, dict) and s.get("line")), 1)
-        findings.append({"code": code, "severity": sev, "axis": axis, "count": cnt, "line": fl, "prefer": prefer, "rewrite": rewrite, "samples": samples[:5]})
+        findings.append({"code": code, "severity": sev, "axis": axis, "count": cnt, "line": fl, "prefer": prefer, "rewrite": rewrite, "samples": samples[:n5]})
 
     body_sents = [item for sec in sections if sec["key"] not in ("preamble", "acknowledgments") for item in _split_sents_lines(sec["prose"], sec["start_line"])]
     sent_lens = [len(re.findall(r"[A-Za-z][A-Za-z'-]*", s)) for _, s in body_sents]
     long_runs, run_start = [], -1
     for idx, sl in enumerate(sent_lens + [0]):
-        if sl >= 32:
-            if run_start == -1:
-                run_start = idx
-        elif run_start != -1:
+        if sl >= 32 and run_start == -1:
+            run_start = idx
+        elif sl < 32 and run_start != -1:
             if idx - run_start >= 3:
-                long_runs.append({"line": body_sents[run_start][0], "run_len": idx - run_start, "snippet": body_sents[run_start][1][:80]})
+                long_runs.append({"line": body_sents[run_start][0], "run_len": idx - run_start, "snippet": body_sents[run_start][1][:n80]})
             run_start = -1
     if long_runs:
-        _mk(
-            "RHYTHM-LONG-RUN", "warn", "rhythm", len(long_runs),
-            "break runs of >=3 consecutive long sentences (>=32 words)",
-            "Split one overloaded sentence into two shorter sentences.", long_runs,
-        )
+        _mk("RHYTHM-LONG-RUN", "warn", "rhythm", len(long_runs), "break runs of >=3 consecutive long sentences (>=32 words)",
+            "Split one overloaded sentence into two shorter sentences.", long_runs)
 
     stat_sents = _split_sents_lines(stat, 1)
     unsup_sig = []
@@ -233,13 +215,10 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = False) -
             win = " ".join(stat_sents[j][1] for j in range(max(0, idx - 1), min(len(stat_sents), idx + 2)))
             has_sig, has_nonsig = _eval_pvalues(win)
             if has_nonsig or (not has_sig and not _STAT_EVIDENCE_RE.search(win)):
-                unsup_sig.append({"line": ln, "snippet": s[:90]})
+                unsup_sig.append({"line": ln, "snippet": s[:n90]})
     if unsup_sig:
-        _mk(
-            "RHET-UNSUPPORTED-SIGNIFICANT", "warn", "honesty", len(unsup_sig),
-            "'significantly' without nearby statistical test",
-            "Add p-value/95% CI/paired test or report the exact numeric difference.", unsup_sig,
-        )
+        _mk("RHET-UNSUPPORTED-SIGNIFICANT", "warn", "honesty", len(unsup_sig), "'significantly' without nearby statistical test",
+            "Add p-value/95% CI/paired test or report the exact numeric difference.", unsup_sig)
 
     spin_hits = [
         {"line": ln, "snippet": m.group(0)} for ln, s in stat_sents
@@ -248,45 +227,29 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = False) -
     if spin_hits:
         _mk("RHET-EVASIVE-SPIN", "warn", "honesty", len(spin_hits), "evasive euphemism hides a measured gap", "State the exact delta and failure regime directly.", spin_hits)
 
-    words = re.findall(r"[A-Za-z][A-Za-z'-]*", prose)
-    lim_secs = [s for s in sections if s["key"] == "limitations"]
+    words, lim_secs = re.findall(r"[A-Za-z][A-Za-z'-]*", prose), [s for s in sections if s["key"] == "limitations"]
     if doc_scope == "manuscript":
         if eff_venue == "acl" and not lim_secs:
-            _mk(
-                "ARR-LIMITATIONS-MISSING", "blocker", "arr", 1,
-                "ACL ARR requires a dedicated Limitations section",
-                "Add `\\section{Limitations}` before references.", [{"line": 1, "snippet": "missing \\section{Limitations}"}],
-            )
+            _mk("ARR-LIMITATIONS-MISSING", "blocker", "arr", 1, "ACL ARR requires a dedicated Limitations section",
+                "Add `\\section{Limitations}` before references.", [{"line": 1, "snippet": "missing \\section{Limitations}"}])
         for lsec in lim_secs:
             if re.search(r"\\begin\{(?:figure|table)\*?\}|\\includegraphics\b", lsec["raw"], re.I):
-                _mk(
-                    "ARR-LIMITATIONS-CONTAMINATED", "blocker", "arr", 1,
-                    "Limitations section must not contain figures/tables",
-                    "Move figures/tables out of Limitations.", [{"line": lsec["start_line"], "snippet": lsec["title"]}],
-                )
+                _mk("ARR-LIMITATIONS-CONTAMINATED", "blocker", "arr", 1, "Limitations section must not contain figures/tables",
+                    "Move figures/tables out of Limitations.", [{"line": lsec["start_line"], "snippet": lsec["title"]}])
         if len(words) >= 250 and not _BOUNDARY_HONESTY_RE.search(prose):
-            _mk(
-                "ARR-NO-BOUNDARY-HONESTY", "warn", "honesty", 1,
-                "manuscript contains no discussion of failure modes or assumptions",
-                "State at least one concrete boundary condition or failure regime.", [{"line": 1, "snippet": "no boundary/failure cues found"}],
-            )
+            _mk("ARR-NO-BOUNDARY-HONESTY", "warn", "honesty", 1, "manuscript contains no discussion of failure modes or assumptions",
+                "State at least one concrete boundary condition or failure regime.", [{"line": 1, "snippet": "no boundary/failure cues found"}])
         if not _CAMERA_READY_RE.search(link):
             anon_hits = [
                 {"line": _line_of(link, m.start()), "snippet": m.group(0)} for m in _ANON_REPO_URL_RE.finditer(link)
                 if not re.fullmatch(r"(?:anon(?:ymous)?(?:[-_][a-z0-9_-]+)?|placeholder|example|your[-_][a-z0-9_-]+)", m.group(1).lower())
-            ]
-            anon_hits.extend({"line": _line_of(link, m.start()), "snippet": m.group(0)} for m in _SELF_CITE_LEAK_RE.finditer(link))
-            anon_hits.extend(
-                {"line": _line_of(link, m.start()), "snippet": m.group(0)}
-                for m in _ACK_SECTION_RE.finditer(link)
+            ] + [{"line": _line_of(link, m.start()), "snippet": m.group(0)} for m in _SELF_CITE_LEAK_RE.finditer(link)] + [
+                {"line": _line_of(link, m.start()), "snippet": m.group(0)} for m in _ACK_SECTION_RE.finditer(link)
                 if not re.search(r"\\if[a-z]*final", link[max(0, m.start() - 120) : m.start()], re.I)
-            )
+            ]
             if anon_hits:
-                _mk(
-                    "ARR-ANONYMITY-LEAK", "blocker", "arr", len(anon_hits),
-                    "double-blind anonymity leak",
-                    "Anonymize repo links, guard Acknowledgments, and cite prior work in third person.", anon_hits,
-                )
+                _mk("ARR-ANONYMITY-LEAK", "blocker", "arr", len(anon_hits), "double-blind anonymity leak",
+                    "Anonymize repo links, guard Acknowledgments, and cite prior work in third person.", anon_hits)
 
     counts = {"blocker": sum(1 for f in findings if f["severity"] == "blocker"), "warn": sum(1 for f in findings if f["severity"] == "warn"), "nit": 0}
     return {
@@ -300,12 +263,7 @@ def check_prose(text: str, *, venue: str = "auto", include_nits: bool = False) -
 def check_chat(text: str, *, max_chars: int | None = None) -> dict[str, Any]:
     """Lightweight advisory check for live chat replies (never a blocking Route-B gate)."""
     del max_chars
-    findings: list[dict[str, Any]] = []
-    if _CHAT_FORMULA_RE.search(text):
-        findings.append({"code": "CHAT-FORMULA", "count": len(_CHAT_FORMULA_RE.findall(text)), "prefer": "explain the relation in plain words without inline LaTeX formulas"})
-    if len(acronyms := sorted({m.group(1) for m in _CHAT_ACRONYM_RE.finditer(text) if m.group(1) not in _CHAT_COMMON_ACRONYMS})) >= 3:
-        findings.append({"code": "CHAT-ACRONYM-LOAD", "count": len(acronyms), "prefer": f"translate private acronyms into plain words ({', '.join(acronyms[:6])})"})
-    lines, max_rows, i = text.splitlines(), 0, 0
+    findings, lines, max_rows, i, n4, n6 = [], text.splitlines(), 0, 0, 4, 6
     while i < len(lines) - 1:
         if lines[i].lstrip().startswith("|") and _CHAT_TABLE_SEP_RE.match(lines[i + 1]):
             j = i + 2
@@ -314,30 +272,28 @@ def check_chat(text: str, *, max_chars: int | None = None) -> dict[str, Any]:
             max_rows, i = max(max_rows, j - (i + 2)), j
         else:
             i += 1
-    if _CHAT_NUMBERED_HEADING_RE.search(text) or len(_CHAT_HEADING_RE.findall(text)) >= 3 or max_rows > 5:
-        findings.append({"code": "CHAT-REPORT-WALL", "count": 1, "prefer": "use at most one clean card header and <=5-row tables"})
+    acronyms = sorted({m.group(1) for m in _CHAT_ACRONYM_RE.finditer(text) if m.group(1) not in _CHAT_COMMON_ACRONYMS})
     bricks = [
-        {"line": idx, "chars": len(s), "numbers": len(nums)}
-        for idx, ln in enumerate(lines, 1)
+        {"line": idx, "chars": len(s), "numbers": len(nums)} for idx, ln in enumerate(lines, 1)
         if (s := ln.strip()) and not s.startswith("|") and len(s) >= 140 and len(nums := _CHAT_NUM_TOKEN_RE.findall(s)) >= 8
     ]
-    if bricks:
-        findings.append({"code": "CHAT-NUMBER-BRICK", "count": len(bricks), "prefer": "present multi-arm metrics in a compact <=5-row table"})
-    spam = [
-        {"line": idx, "count": len(t)}
-        for idx, ln in enumerate(lines, 1)
-        if (s := ln.strip()) and not s.startswith("```") and len(t := _CHAT_INLINE_TICK_RE.findall(s)) >= 5
-    ]
-    if spam:
-        findings.append({"code": "CHAT-BACKTICK-SPAM", "count": len(spam), "prefer": "reserve inline backticks for commands/paths"})
-    if len(bc := _CHAT_BOLD_COLON_RE.findall(text)) >= 3:
-        findings.append({"code": "CHAT-BOLD-OUTLINE", "count": len(bc), "prefer": "avoid multi-item '**Heading**:' outline lists in routine chat"})
-    if hype := _CHAT_HYPE_RE.findall(text):
-        findings.append({"code": "CHAT-HYPE", "count": len(hype), "prefer": f"replace hype ({', '.join(hype[:4])}) with concrete numbers and baselines"})
+    spam = [{"line": idx, "count": len(t)} for idx, ln in enumerate(lines, 1) if (s := ln.strip()) and not s.startswith("```") and len(t := _CHAT_INLINE_TICK_RE.findall(s)) >= 5]
+    bc, hype = _CHAT_BOLD_COLON_RE.findall(text), _CHAT_HYPE_RE.findall(text)
     ref_opts = {next(g for g in m.groups() if g).upper() for m in _CHAT_OPTION_REF_RE.finditer(text)}
     def_opts = {next(g for g in m.groups() if g).upper() for m in _CHAT_OPTION_DEF_RE.finditer(text)}
-    if ref_opts and (not (ref_opts <= def_opts) or len(def_opts) < 2):
-        findings.append({"code": "CHAT-ORPHAN-OPTION", "count": len(ref_opts), "prefer": f"list explicit A/B options before recommending {'/'.join(sorted(ref_opts))}"})
+    checks = (
+        ("CHAT-FORMULA", len(_CHAT_FORMULA_RE.findall(text)), "explain the relation in plain words without inline LaTeX formulas"),
+        ("CHAT-ACRONYM-LOAD", len(acronyms) if len(acronyms) >= 3 else 0, f"translate private acronyms into plain words ({', '.join(acronyms[:n6])})"),
+        ("CHAT-REPORT-WALL", int(bool(_CHAT_NUMBERED_HEADING_RE.search(text)) or len(_CHAT_HEADING_RE.findall(text)) >= 3 or max_rows > 5),
+         "use at most one clean card header and <=5-row tables"),
+        ("CHAT-NUMBER-BRICK", len(bricks), "present multi-arm metrics in a compact <=5-row table"),
+        ("CHAT-BACKTICK-SPAM", len(spam), "reserve inline backticks for commands/paths"),
+        ("CHAT-BOLD-OUTLINE", len(bc) if len(bc) >= 3 else 0, "avoid multi-item '**Heading**:' outline lists in routine chat"),
+        ("CHAT-HYPE", len(hype), f"replace hype ({', '.join(hype[:n4])}) with concrete numbers and baselines"),
+        ("CHAT-ORPHAN-OPTION", len(ref_opts) if (ref_opts and (not (ref_opts <= def_opts) or len(def_opts) < 2)) else 0,
+         f"list explicit A/B options before recommending {'/'.join(sorted(ref_opts))}"),
+    )
+    findings = [{"code": c, "count": cnt, "prefer": pref} for c, cnt, pref in checks if cnt]
     return {"mode": "chat", "advisory_only": True, "chars": len(text.strip()), "finding_count": len(findings), "findings": findings}
 
 
@@ -475,8 +431,8 @@ def find_latex_process_leaks(source: str, lang: str | None = None) -> list[dict[
 def find_codename_leaks(sources: list[tuple[str, str]] | str) -> list[dict[str, Any]]:
     """Advisory scan for internal-experiment codenames in labels, graphics paths, and uncited table method labels."""
     cleaned = [(rel, tex_parse.strip_tex_comments(raw)) for rel, raw in ([("manuscript.tex", sources)] if isinstance(sources, str) else list(sources))]
-    prose_blob = "\n".join(_TAB_ENV_RE.sub(" ", t) for _, t in cleaned)
-    hits, seen = [], set()
+    prose_blob, hits, seen = "\n".join(_TAB_ENV_RE.sub(" ", t) for _, t in cleaned), [], set()
+    strip_rx = r"\\(?:toprule|midrule|bottomrule|hline|textbf|textit|emph|texttt|textsc|multirow\*?(?:\[[^\]]*\])?\{[^}]*\}\{[^}]*\})|\s+"
     for rel, txt in cleaned:
         for m in _LABEL_GFX_RE.finditer(txt):
             val = m.group(2).strip()
@@ -488,12 +444,7 @@ def find_codename_leaks(sources: list[tuple[str, str]] | str) -> list[dict[str, 
             for row in re.split(r"\\\\", tm.group(0)):
                 if "&" not in row or "\\cite" in row:
                     continue
-                row_cell0 = row.split("&", 1)[0]
-                first = re.sub(
-                    r"\\(?:toprule|midrule|bottomrule|hline|textbf|textit|emph|texttt|textsc"
-                    r"|multirow\*?(?:\[[^\]]*\])?\{[^}]*\}\{[^}]*\})|\s+",
-                    " ", row_cell0,
-                )
+                first = re.sub(strip_rx, " ", row.split("&", 1)[0])
                 for pat, kind in ((_CODENAME_ID_RE, "codename_table"), (_CAMEL_EXP_RE, "codename_camel")):
                     for cm in pat.finditer(first):
                         tok = cm.group(1)
@@ -553,27 +504,21 @@ def number_explained_by_old(tok: str, old_tokens: set[str]) -> bool:
     v_new, dec_new, is_pct_new = parsed
     if dec_new == 0 and not is_pct_new and not norm_new.startswith(("+", "-")) and 0 <= v_new < 10:
         return True
-    tol, old_vals = 0.55 * (10.0 ** (-dec_new)) + 1e-9, []
+    tol, old_vals, n200 = 0.55 * (10.0 ** (-dec_new)) + 1e-9, [], 200
     for ot in old_tokens:
         if (op := _parse_num_token(ot)) is None:
             continue
         v_old, _, is_pct_old = op
         old_vals.append(v_old)
-        if is_pct_new and not is_pct_old:
-            scales = [1.0, 100.0]
-        elif is_pct_old and not is_pct_new:
-            scales = [1.0, 0.01]
-        elif not is_pct_new and not is_pct_old:
-            scales = [1.0, 100.0, 0.01]
-        else:
-            scales = [1.0]
+        scales = (1.0, 100.0) if (is_pct_new and not is_pct_old) else ((1.0, 0.01) if (is_pct_old and not is_pct_new) else ((1.0, 100.0, 0.01) if not is_pct_new else (1.0,)))
         if any(abs(v_old * sc - v_new) <= tol for sc in scales):
             return True
-    uniq = sorted(set(old_vals))[:200]
+    uniq = sorted(set(old_vals))[:n200]
     for i, a in enumerate(uniq):
         for b in uniq[i + 1 :]:
             cands = [b - a] + ([b / a, (b - a) / abs(a) * 100.0] if abs(a) > 1e-12 else []) + ([(b - a) / abs(b) * 100.0] if abs(b) > 1e-12 else [])
-            if any(abs(c - v_new) <= tol or abs(c * 100.0 - v_new) <= tol for c in cands): return True
+            if any(abs(c - v_new) <= tol or abs(c * 100.0 - v_new) <= tol for c in cands):
+                return True
     return False
 
 
@@ -600,25 +545,20 @@ def _plain_body(raw_text: str) -> str:
 
 
 def _detect_deleted_sentences(old_text: str, new_text: str) -> list[dict[str, Any]]:
-    if not old_text or old_text == new_text: return []
+    if not old_text or old_text == new_text:
+        return []
+    n180 = 180
     _toks = lambda s: {w.lower() for w in _SENT_TOK_RE.findall(s) if len(w) >= 4 or any(c.isdigit() for c in w)}
-    def _sents(t: str) -> list[str]:
-        safe = _ABBREV_DOT_RE.sub(lambda m: m.group(0)[:-1] + "\x00", t)
-        return [
-            p.replace("\x00", ".").strip()
-            for p in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])", safe)
-            if len(_SENT_TOK_RE.findall(p)) >= 6
-        ]
+    _sents = lambda t: [
+        p.replace("\x00", ".").strip()
+        for p in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])", _ABBREV_DOT_RE.sub(lambda m: m.group(0)[:-1] + "\x00", t))
+        if len(_SENT_TOK_RE.findall(p)) >= 6
+    ]
     new_plain = _plain_body(new_text)
     new_st, new_all = [_toks(s) for s in _sents(new_plain)], _toks(new_plain)
     return [
-        {"sentence": s[:180], "words": len(s.split())}
-        for s in _sents(_plain_body(old_text))
-        if (
-            len(st := _toks(s)) >= 3
-            and max((len(st & nt) / len(st) for nt in new_st), default=0.0) < 0.40
-            and (len(st & new_all) / len(st)) < 0.55
-        )
+        {"sentence": s[:n180], "words": len(s.split())} for s in _sents(_plain_body(old_text))
+        if len(st := _toks(s)) >= 3 and max((len(st & nt) / len(st) for nt in new_st), default=0.0) < 0.40 and (len(st & new_all) / len(st)) < 0.55
     ]
 
 

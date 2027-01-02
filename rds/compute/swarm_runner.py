@@ -2,27 +2,12 @@
 
 from __future__ import annotations
 
-import argparse
-import contextlib
-import datetime as dt
-import fnmatch
-import json
-import math
-import os
-import re
-import subprocess
-import sys
-import time
+import argparse, contextlib, datetime as dt, fnmatch, json, math, os, re, subprocess, sys, time
 from pathlib import Path
 from typing import Any
 
-from rds.compute import exec as _exec
-from rds.compute import harness as rds_harness
-from rds.compute import harness_route as _route
-from rds.compute import metering as _tier
-from rds.compute import swarm_store as store
-from rds.kernel import fs as _fs
-from rds.kernel import profile as _profile
+from rds.compute import exec as _exec, harness as rds_harness, harness_route as _route, metering as _tier, swarm_store as store
+from rds.kernel import fs as _fs, profile as _profile, state as _state
 
 sys.dont_write_bytecode = True
 
@@ -149,18 +134,29 @@ def collect_parent_context_refs(
     return merge_context_refs(combined, extra_refs or [], max_items=max_items, overflow_index_path=overflow_index_path)
 
 
+def _get_kernel_hook(name: str):
+    if (hook := _state.DEFAULT_REGISTRAR.get_hook(name)) is None:
+        with contextlib.suppress(Exception):
+            from rds.kernel.cli import ensure_hooks_registered  # noqa: PLC0415
+            ensure_hooks_registered()
+        hook = _state.DEFAULT_REGISTRAR.get_hook(name)
+    return hook if callable(hook) else None
+
+
 def parse_worker_protocol(text: str, parsed_json: dict[str, Any] | None) -> dict[str, Any]:
-    """Parse structured worker output (`gist`, `artifact_paths`, `context_refs`, `mentions`, `metrics`)."""
+    """Parse structured worker output (`gist`, `artifact_paths`, `context_refs`, `mentions`, `metrics`, `ctx_lines`)."""
     obj = parsed_json if isinstance(parsed_json, dict) else {}
-    raw_arts, raw_ments = obj.get("artifact_paths"), obj.get("mentions")
+    raw_arts, raw_ments, raw_ctx = obj.get("artifact_paths"), obj.get("mentions"), obj.get("ctx_lines")
     art_seq = [raw_arts] if isinstance(raw_arts, str) else (raw_arts if isinstance(raw_arts, (list, tuple)) else [])
     ment_seq = [raw_ments] if isinstance(raw_ments, str) else (raw_ments if isinstance(raw_ments, (list, tuple)) else [])
+    ctx_seq = [raw_ctx] if isinstance(raw_ctx, str) else (raw_ctx if isinstance(raw_ctx, (list, tuple)) else [])
     return {
         "gist": truncate_gist(str(obj.get("gist") or text or "").strip()),
         "artifact_paths": [str(p).strip() for p in art_seq if isinstance(p, str) and str(p).strip()][:20],
         "context_refs": normalize_context_refs(obj.get("context_refs")),
         "mentions": [str(m).strip().lstrip("@") for m in ment_seq if isinstance(m, str) and str(m).strip()][:12],
         "metrics": sanitize_metrics(obj.get("metrics")),
+        "ctx_lines": [str(c).strip() for c in ctx_seq if isinstance(c, str) and str(c).strip()][:16],
     }
 
 
@@ -272,13 +268,15 @@ def build_worker_prompt(
                 *([f"- Single-Writer Owned Scope (ONLY edit matching paths): `{', '.join(owned_paths)}`"] if owned_paths else []),
             ]))
         parts.append(
-            "## Read-Only Analysis & Historical Recall Tools (Obelisk 1.0)\n"
-            "- When `bash` is enabled in read-only mode, NEVER create or modify repository files.\n"
-            "- On Windows, `bash`/`sh` is POSIX (Git Bash): ALWAYS use `2>/dev/null` (NEVER write `2>nul` or `>nul`).\n"
-            "- Compute exact statistics on raw JSON/CSV/log files via read-only inline Python (`PYTHONDONTWRITEBYTECODE=1` with `-B`).\n"
-            f'- Recall prior sessions lock-free via `obelisk --search "<query>" --no-refresh --limit 5 --project-path "{project_root}"` '
+            "## Read-Only Analysis & Recall Tools\n"
+            "- Read-only mode: NEVER modify repo files; POSIX bash uses `2>/dev/null` (never `2>nul`); Python uses `PYTHONDONTWRITEBYTECODE=1 -B`.\n"
+            f'- Recall: `obelisk --search "<query>" --no-refresh --limit 5 --project-path "{project_root}"` '
             f'or `rds recall "<query>" --project "{project_root}" --no-refresh --ai`.'
         )
+    if (ctx_fn := _get_kernel_hook("build_worker_ctx_hint")) is not None:
+        with contextlib.suppress(Exception):
+            if hint := ctx_fn(Path(project_root), str(worker.get("brief") or "")[:120]):
+                parts.append(f"## Active Context Graph\n{hint}")
     _append_shared_prompt_sections(
         parts, project_root=project_root, compacted_transcript=compacted_transcript, tombstones=tombstones,
         ref_chk=ref_chk, a2a_messages=list(a2a_messages), pending_mentions=pending_mentions, frontier=frontier,
@@ -298,12 +296,11 @@ def build_worker_prompt(
     parts.append(f"## {'Task' if frontier else 'Brief'}\n{worker['brief']}")
     parts.append(
         '## Final Output (JSON object)\n{"gist": "<=12 concise lines", "artifact_paths": ["rel/path"], '
-        '"context_refs": [{"kind": "file|json_receipt|patch|obelisk", "path": "path", "lines": "L1-L40"}], "mentions": [], "metrics": {}}'
+        '"context_refs": [{"kind": "file|json_receipt|patch|obelisk", "path": "path", "lines": "L1-L40"}], "mentions": [], "metrics": {}, "ctx_lines": []}'
         if frontier
-        else '## Required Final Output Protocol (JSON only)\nReturn a single JSON object as your final answer:\n'
-             '{"gist": "<=12 concise lines for human dashboard preview only", "artifact_paths": ["repo-relative/path"], '
-             '"context_refs": [{"kind": "file|json_receipt|patch|obelisk", "path": "path/to/primary_source", "lines": "L1-L40"}], '
-             '"mentions": ["optional-peer-worker"], "metrics": {"optional_metric": 0.0}}'
+        else '## Required Final Output Protocol (JSON only)\nReturn a single JSON object:\n'
+             '{"gist": "<=12 lines", "artifact_paths": ["rel/path"], "context_refs": [{"kind": "file|json_receipt|patch|obelisk", "path": "path", "lines": "L1-L40"}], '
+             '"mentions": [], "metrics": {}, "ctx_lines": []}'
     )
     return "\n\n".join(parts) + "\n"
 
@@ -339,8 +336,7 @@ def build_resume_prompt(
     return "\n\n".join(parts) + "\n"
 
 
-def _is_windows() -> bool:
-    return os.name == "nt"
+def _is_windows() -> bool: return os.name == "nt"
 
 
 def spawn_supervisor(*, db_path: Path, swarm_id: str, worker_name: str, launch_id: str, log_path: Path, write_enabled: bool = False) -> int:
@@ -355,11 +351,9 @@ def spawn_supervisor(*, db_path: Path, swarm_id: str, worker_name: str, launch_i
     win_breakaway, is_win = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000), _is_windows()
     kw["creationflags" if is_win else "start_new_session"] = (_WIN_NO_WINDOW | _WIN_NEW_GROUP | win_breakaway) if is_win else True
     with log_path.open("a", encoding="utf-8") as log_fh:
-        try:
-            proc = subprocess.Popen(argv, stdout=log_fh, stderr=log_fh, **kw)
+        try: proc = subprocess.Popen(argv, stdout=log_fh, stderr=log_fh, **kw)
         except OSError:
-            if not is_win or not (int(kw.get("creationflags", 0)) & win_breakaway):
-                raise
+            if not is_win or not (int(kw.get("creationflags", 0)) & win_breakaway): raise
             kw["creationflags"] = _WIN_NO_WINDOW | _WIN_NEW_GROUP
             proc = subprocess.Popen(argv, stdout=log_fh, stderr=log_fh, **kw)
     return int(proc.pid)
@@ -372,8 +366,9 @@ def _record_worker_event(ws_root: Path, *, exit_code: int, stdout_text: str, std
         ep = Path(ws_root).resolve() / ".rds" / "runtime_events.jsonl"
         ep.parent.mkdir(parents=True, exist_ok=True)
         ev = {
-            "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "provider": provider, "worker_id": worker_id, "cmd_family": "swarm_worker",
-            "raw_exit_code": int(exit_code), "effective_failed": int(exit_code) != 0 or hidden, "hidden_exit0_crash": hidden,
+            "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "provider": provider,
+            "worker_id": worker_id, "cmd_family": "swarm_worker", "raw_exit_code": int(exit_code),
+            "effective_failed": int(exit_code) != 0 or hidden, "hidden_exit0_crash": hidden,
             "crash_signature": m.group(0) if m else "", "duration_ms": int(duration_ms), "agent_tokens": int(tokens),
         }
         with ep.open("a", encoding="utf-8") as fh:
@@ -381,18 +376,15 @@ def _record_worker_event(ws_root: Path, *, exit_code: int, stdout_text: str, std
 
 
 def _safe_sha256(path: Path) -> str:
-    try:
-        return _fs.sha256_file(path)
-    except OSError:
-        return "__unreadable__"
+    try: return _fs.sha256_file(path)
+    except OSError: return "__unreadable__"
 
 
 def _has_git_marker(workdir: Path) -> bool:
     try:
         p = Path(workdir).resolve()
         return any((anc / ".git").exists() for anc in (p, *p.parents))
-    except OSError:
-        return False
+    except OSError: return False
 
 
 def _probe_git_dirty(workdir: Path) -> tuple[str, list[str] | None, str]:
@@ -852,6 +844,12 @@ def _commit_turn_outcome(conn, ctx: dict[str, Any], state: dict[str, Any], auto_
         )
     store.bump_revision(conn, swarm_id, now=end_ts)
     conn.execute("COMMIT")
+    if (hook := _get_kernel_hook("on_swarm_turn_complete")) is not None:
+        with contextlib.suppress(Exception):
+            hook(
+                project_root=Path(ctx["swarm"]["project_root"]), workdir=ctx["workdir"], worker=ctx["worker"],
+                res=res, ver=ver, parsed=parsed, verify_cmd=ctx["verify_cmd"], write_enabled=bool(ctx["base_kw"]["write_enabled"]),
+            )
     return (0 if final_state in ("done", "suspended") else 1), next_lid
 
 
@@ -982,11 +980,11 @@ def run_worker_once(db_path: Path, swarm_id: str, worker_name: str, launch_id: s
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Detached coroutine supervisor runner for one RDS Swarm worker.")
-    ap.add_argument("--db", type=Path, required=True)
-    ap.add_argument("--swarm-id", required=True)
-    ap.add_argument("--worker-name", required=True)
-    ap.add_argument("--launch-id", default="")
-    ap.add_argument("--write", action="store_true")
+    for fl, kw in (
+        ("--db", {"type": Path, "required": True}), ("--swarm-id", {"required": True}),
+        ("--worker-name", {"required": True}), ("--launch-id", {"default": ""}), ("--write", {"action": "store_true"}),
+    ):
+        ap.add_argument(fl, **kw)
     args = ap.parse_args(argv)
     return run_worker_once(args.db, args.swarm_id, args.worker_name, args.launch_id, write_enabled=args.write)
 

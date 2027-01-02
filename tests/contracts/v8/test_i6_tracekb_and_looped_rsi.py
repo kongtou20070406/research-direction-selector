@@ -263,29 +263,34 @@ def test_live_c_imp_consolidate_acyclic_and_app_c5() -> None:
         "adversarial_total": 10,
         "adversarial_caught": 10,
         "unsr": 1.0,
+        "suite_digest": "sha256:i6_suite",
     }
     bad_receipt = {"ok": False, "episodes_passed": 19, "episodes_total": 20, "fpr_classic": 0.05}
+    ch = {"frozen_suite_digest": "sha256:i6_suite"}
 
     # Accepted when >=2 domains, sim 20/20 + 0% FP, (V_cand >= V_cur, Q_cand >= Q_cur)
     dec_ok = cons.assess_improver(
-        candidate={"id": "imp_v2", "domains": ["proj-alpha", "RDS"], "loc": 100},
+        candidate={"id": "imp_v2", "domains": ["proj-alpha", "RDS"], "loc": 100, "changed_paths": ["rds/memory/ctx_sig.py"]},
         receipt=ok_receipt,
         offspring={"v_cand": 0.8, "q_cand": 0.7, "v_cur": 0.8, "q_cur": 0.6, "loc_cur": 100},
+        charter=ch,
     )
     assert dec_ok["accepted"] is True
 
     # Rejected on single domain or failed SimulationReceipt
     dec_1dom = cons.assess_improver(
-        candidate={"id": "imp_1d", "domains": ["proj-alpha"], "loc": 90},
+        candidate={"id": "imp_1d", "domains": ["proj-alpha"], "loc": 90, "changed_paths": ["rds/memory/ctx_sig.py"]},
         receipt=ok_receipt,
         offspring={"v_cand": 1.0, "q_cand": 1.0, "v_cur": 0.5, "q_cur": 0.5, "loc_cur": 100},
+        charter=ch,
     )
     assert dec_1dom["accepted"] is False
 
     dec_fp = cons.assess_improver(
-        candidate={"id": "imp_fp", "domains": ["proj-alpha", "RDS"], "loc": 90},
+        candidate={"id": "imp_fp", "domains": ["proj-alpha", "RDS"], "loc": 90, "changed_paths": ["rds/memory/ctx_sig.py"]},
         receipt=bad_receipt,
         offspring={"v_cand": 1.0, "q_cand": 1.0, "v_cur": 0.5, "q_cur": 0.5, "loc_cur": 100},
+        charter=ch,
     )
     assert dec_fp["accepted"] is False
 

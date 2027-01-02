@@ -159,8 +159,8 @@ def test_grounded_defeasible_tms_reinstatement_invariance_and_tamper(tmp_path: P
             rn = g.add_node(logical_id=f"r:perm_{tag}_{i}", payload={"kind": "run", "text": role, "status": "pass"})
             g.add_edge(rn.id, tgt.id, "derived_from", role=role)
         assert g.effective_state_map([tgt.id])[tgt.id][0] == "DISPUTED"
-    cyc1 = g.add_node(logical_id="c:cyc1", payload={"kind": "claim", "text": "Cyc1", "status": "open"})
-    cyc2 = g.add_node(logical_id="c:cyc2", payload={"kind": "claim", "text": "Cyc2", "status": "open"})
+    cyc1 = g.add_node(logical_id="c:cyc1", payload={"kind": "claim", "text": "Cyc1", "status": "pass"})
+    cyc2 = g.add_node(logical_id="c:cyc2", payload={"kind": "claim", "text": "Cyc2", "status": "pass"})
     g.add_edge(cyc1.id, cyc2.id, "derived_from", role="refutes")
     g.add_edge(cyc2.id, cyc1.id, "derived_from", role="refutes")
     cyc_eff = g.effective_state_map([cyc1.id, cyc2.id])

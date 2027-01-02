@@ -86,14 +86,12 @@ def _dir_has_markers(d: Path, *, allow_md: bool) -> bool:
     try:
         for p in d.iterdir():
             nl = p.name.lower()
-            if p.is_dir():
-                if nl.startswith("sections") and any(p.glob("*.tex")):
-                    return True
-                continue
-            if (nl.startswith("main") and nl.endswith(".tex")) or (allow_md and nl.endswith(".md") and ("blueprint" in nl or nl.startswith("stage0"))):
+            if (p.is_dir() and nl.startswith("sections") and any(p.glob("*.tex"))) or (
+                not p.is_dir() and ((nl.startswith("main") and nl.endswith(".tex")) or (allow_md and nl.endswith(".md") and ("blueprint" in nl or nl.startswith("stage0"))))
+            ):
                 return True
     except OSError:
-        pass
+        return False
     return False
 
 
@@ -126,38 +124,30 @@ def canonical_paper_root(target_path: Path) -> Path:
             saw_export = True
         else:
             if cur != start and saw_export:
-                if pdf_root is None and _dir_has_pdf(cur):
-                    pdf_root = cur
-                if exp_root is None:
-                    exp_root = cur
+                pdf_root = pdf_root or (cur if _dir_has_pdf(cur) else None)
+                exp_root = exp_root or cur
             saw_export = False
         if has_git or cur.parent == cur:
             break
         cur = cur.parent
-    if pdf_root is not None:
-        return pdf_root
-    if exp_root is not None:
-        return exp_root
+    if pdf_root is not None or exp_root is not None:
+        return pdf_root or exp_root
     if not (start / ".git").exists() and start.parent != start and (_is_section_subdir_name(start.name) or (start.name.lower() == "latex" and _latex_parent_is_root(start.parent))):
         return start.parent
     return start
 
 
-def _hash_history_path(p: Path, root: Path) -> Path:
-    norm = str(p).lower() if (os.name == "nt" or sys.platform == "darwin") else str(p)
-    return root / f"{hashlib.sha256(norm.encode('utf-8')).hexdigest()[:16]}.json"
+def _hash_history_path(p: Path, root: Path, prefix: str = "") -> Path:
+    norm, n16 = (str(p).lower() if (os.name == "nt" or sys.platform == "darwin") else str(p)), 16
+    return root / f"{prefix}{hashlib.sha256(norm.encode('utf-8')).hexdigest()[:n16]}.json"
 
 
 def history_file_for_target(target_path: Path, history_dir: Path | None = None) -> Path:
-    root = history_dir if history_dir is not None else (Path.home() / ".rds" / "review_history")
-    return _hash_history_path(canonical_paper_root(target_path), root)
+    return _hash_history_path(canonical_paper_root(target_path), history_dir or (Path.home() / ".rds" / "review_history"))
 
 
 def _budget_file_for_target(target_path: Path, history_dir: Path | None = None) -> Path:
-    root = history_dir if history_dir is not None else (Path.home() / ".rds" / "review_history")
-    canon = canonical_paper_root(target_path)
-    norm = str(canon).lower() if (os.name == "nt" or sys.platform == "darwin") else str(canon)
-    return root / f"budget_{hashlib.sha256(norm.encode('utf-8')).hexdigest()[:16]}.json"
+    return _hash_history_path(canonical_paper_root(target_path), history_dir or (Path.home() / ".rds" / "review_history"), "budget_")
 
 
 def _normalize_full_sha(evidence_sha256: str) -> str:
@@ -192,6 +182,7 @@ def _prune_budget_pending(raw: Any, now: float) -> dict[str, dict[str, Any]]:
 
 def _update_budget_entry(target_path: Path, evidence_sha256: str, *, mode: str, max_rounds: int, history_dir: Path | None, op: str, token: str = "", ttl_s: int = 1800) -> dict[str, Any]:
     full_sha, bpath, cap, now = _normalize_full_sha(evidence_sha256), _budget_file_for_target(target_path, history_dir), max(1, int(max_rounds)), time.time()
+    n16 = 16
     with _fs.program_lock(bpath):
         raw = _fs.read_json_safe(bpath, reject_links=True) if bpath.is_file() else None
         if bpath.is_file() and raw is None:
@@ -200,38 +191,49 @@ def _update_budget_entry(target_path: Path, evidence_sha256: str, *, mode: str, 
         entries = store.setdefault("entries", {})
         cur = dict(entries[full_sha]) if isinstance(entries.get(full_sha), dict) else {"rounds": 0, "modes": [], "events": [], "pending": {}}
         used, modes, events = int(cur.get("rounds") or 0), [str(m) for m in (cur.get("modes") or []) if str(m)], list(cur.get("events") or [])
-        pending, dirty = _prune_budget_pending(cur.get("pending"), now), bool(cur.get("pending")) and len(_prune_budget_pending(cur.get("pending"), now)) != len(cur.get("pending") or {})
-        m_tag = str(mode or "review").strip().lower()
+        pending = _prune_budget_pending(cur.get("pending"), now)
+        dirty, m_tag = bool(cur.get("pending")) and len(pending) != len(cur.get("pending") or {}), str(mode or "review").strip().lower()
+
+        def _save() -> None:
+            entries[full_sha] = {"rounds": used, "modes": modes, "events": events[-n16:], "pending": pending}
+            _fs.atomic_write_json(bpath, store, indent=2, fsync=True)
+
+        def _res(allowed: bool, code: str, u: int, tok: str = "", **kw: Any) -> dict[str, Any]:
+            return {"allowed": allowed, "code": code, "used": u, "limit": cap, "evidence_sha256": full_sha, "modes_used": modes, "token": tok, **kw}
+
+        def _exhausted(u: int) -> dict[str, Any]:
+            msg = (f"HARD STOP (REVIEW_ERROR_BUDGET_EXHAUSTED): {u}/{cap} self-review rounds already spent "
+                   f"for evidence sha {full_sha[:n16]} across modes {modes}. Change the underlying evidence or obtain human review.")
+            return _res(False, "REVIEW_ERROR_BUDGET_EXHAUSTED", u, message=msg)
+
         if op == "release":
             if token and pending.pop(token, None) is not None:
-                entries[full_sha] = {"rounds": used, "modes": modes, "events": events[-16:], "pending": pending}
-                _fs.atomic_write_json(bpath, store, indent=2, fsync=True)
-            return {"allowed": True, "code": "OK", "used": used, "limit": cap, "evidence_sha256": full_sha, "modes_used": modes, "token": ""}
+                _save()
+            return _res(True, "OK", used)
         if op == "commit":
-            pending.pop(token, None) if token else None
+            if token:
+                pending.pop(token, None)
             if used >= cap:
-                entries[full_sha] = {"rounds": used, "modes": modes, "events": events[-16:], "pending": pending}
-                _fs.atomic_write_json(bpath, store, indent=2, fsync=True)
-                return {"allowed": False, "code": "REVIEW_ERROR_BUDGET_EXHAUSTED", "used": used, "limit": cap, "evidence_sha256": full_sha, "modes_used": modes, "token": "", "message": f"HARD STOP (REVIEW_ERROR_BUDGET_EXHAUSTED): {used}/{cap} self-review rounds already spent for evidence sha {full_sha[:16]} across modes {modes}. Change the underlying evidence or obtain human review."}
+                _save()
+                return _exhausted(used)
             used += 1
-            modes.append(m_tag) if m_tag not in modes else None
+            if m_tag not in modes:
+                modes.append(m_tag)
             events.append({"mode": m_tag, "ts": _fs.utc_now(), "round": used})
-            entries[full_sha] = {"rounds": used, "modes": modes, "events": events[-16:], "pending": pending}
-            _fs.atomic_write_json(bpath, store, indent=2, fsync=True)
-            return {"allowed": True, "code": "OK", "used": used, "limit": cap, "evidence_sha256": full_sha, "modes_used": modes, "token": ""}
+            _save()
+            return _res(True, "OK", used)
         eff_used = used + len(pending)
         if eff_used >= cap:
             if dirty:
-                entries[full_sha] = {"rounds": used, "modes": modes, "events": events[-16:], "pending": pending}
-                _fs.atomic_write_json(bpath, store, indent=2, fsync=True)
-            return {"allowed": False, "code": "REVIEW_ERROR_BUDGET_EXHAUSTED", "used": eff_used, "limit": cap, "evidence_sha256": full_sha, "modes_used": modes, "token": "", "message": f"HARD STOP (REVIEW_ERROR_BUDGET_EXHAUSTED): {eff_used}/{cap} self-review rounds already spent for evidence sha {full_sha[:16]} across modes {modes}. Change the underlying evidence or obtain human review."}
+                _save()
+            return _exhausted(eff_used)
         if op == "reserve":
-            tok = uuid.uuid4().hex[:12]
+            n12 = 12
+            tok = uuid.uuid4().hex[:n12]
             pending[tok] = {"mode": m_tag, "pid": os.getpid(), "ts": now, "ttl": float(max(60, ttl_s))}
-            entries[full_sha] = {"rounds": used, "modes": modes, "events": events[-16:], "pending": pending}
-            _fs.atomic_write_json(bpath, store, indent=2, fsync=True)
-            return {"allowed": True, "code": "OK", "used": used, "pending": len(pending), "limit": cap, "evidence_sha256": full_sha, "modes_used": modes, "token": tok}
-        return {"allowed": True, "code": "OK", "used": used, "pending": len(pending), "limit": cap, "evidence_sha256": full_sha, "modes_used": modes, "token": ""}
+            _save()
+            return _res(True, "OK", used, tok, pending=len(pending))
+        return _res(True, "OK", used, pending=len(pending))
 
 
 def reserve_shared_review_budget(target_path: Path, evidence_sha256: str, *, mode: str = "review", max_rounds: int = MAX_SELF_REVIEW_ROUNDS, ttl_s: int = 1800, history_dir: Path | None = None) -> dict[str, Any]:
@@ -253,42 +255,35 @@ def check_shared_review_budget(target_path: Path, evidence_sha256: str, *, mode:
 
 
 def _validate_history_schema(obj: dict[str, Any]) -> bool:
-    if not obj:
+    if not obj or any(k in obj and not _is_nonneg_int(obj[k]) for k in ("review_round", "rollback_gen", "migrated_v")):
         return False
-    for k in ("review_round", "rollback_gen", "migrated_v"):
-        if k in obj and not _is_nonneg_int(obj[k]):
-            return False
-    if obj.get("migrated_v") == 1 and "review_round" not in obj:
+    if (obj.get("migrated_v") == 1 and "review_round" not in obj) or not any(
+        k in obj for k in ("review_round", "tier_history", "best_score_6", "consensus_score_6", "active_reservations")
+    ):
         return False
-    if not any(k in obj for k in ("review_round", "tier_history", "best_score_6", "consensus_score_6", "active_reservations")):
+    if any(k in obj and obj[k] is not None and not _is_valid_score(obj[k]) for k in ("best_score_6", "consensus_score_6", "composite_score_6")):
         return False
-    for k in ("best_score_6", "consensus_score_6", "composite_score_6"):
-        if k in obj and obj[k] is not None and not _is_valid_score(obj[k]):
-            return False
-    if (ar := obj.get("active_reservations")) is not None:
-        if not isinstance(ar, dict):
-            return False
-        for info in ar.values():
-            if not isinstance(info, dict) or type(info.get("pid")) is not int or not (1 <= info["pid"] <= 2**31 - 1):
-                return False
-            if not (_is_finite_num(info.get("ts")) and _is_finite_num(info.get("ttl")) and 0.0 < float(info["ttl"]) <= 1e9):
-                return False
-    if (th := obj.get("tier_history")) is not None:
-        if not isinstance(th, dict):
-            return False
-        for slot in th.values():
-            if not isinstance(slot, dict) or ("round" in slot and not _is_nonneg_int(slot["round"])):
-                return False
-            if any(slot.get(sk) is not None and not _is_valid_score(slot[sk]) for sk in ("best", "last")):
-                return False
-    if (ts := obj.get("tier_scores")) is not None:
-        if not isinstance(ts, dict) or any(v is not None and not _is_valid_score(v) for v in ts.values()):
-            return False
+    if (ar := obj.get("active_reservations")) is not None and (
+        not isinstance(ar, dict) or any(
+            not isinstance(i, dict) or type(i.get("pid")) is not int or not (1 <= i["pid"] <= 2**31 - 1)
+            or not (_is_finite_num(i.get("ts")) and _is_finite_num(i.get("ttl")) and 0.0 < float(i["ttl"]) <= 1e9)
+            for i in ar.values()
+        )
+    ):
+        return False
+    if (th := obj.get("tier_history")) is not None and (
+        not isinstance(th, dict) or any(
+            not isinstance(s, dict) or ("round" in s and not _is_nonneg_int(s["round"]))
+            or any(s.get(sk) is not None and not _is_valid_score(s[sk]) for sk in ("best", "last"))
+            for s in th.values()
+        )
+    ):
+        return False
+    if (ts := obj.get("tier_scores")) is not None and (not isinstance(ts, dict) or any(v is not None and not _is_valid_score(v) for v in ts.values())):
+        return False
     if "pending_rollback" in obj and (not isinstance(obj["pending_rollback"], str) or obj["pending_rollback"] not in ("", "method", "novelty")):
         return False
-    if "rollback_history" in obj and obj["rollback_history"] is not None and not isinstance(obj["rollback_history"], list):
-        return False
-    return True
+    return not ("rollback_history" in obj and obj["rollback_history"] is not None and not isinstance(obj["rollback_history"], list))
 
 
 def get_prev_review_round(prev_summary: dict[str, Any] | None) -> int:
@@ -297,11 +292,8 @@ def get_prev_review_round(prev_summary: dict[str, Any] | None) -> int:
     if _is_nonneg_int(prev_summary.get("review_round")):
         return int(prev_summary["review_round"])
     th = prev_summary.get("tier_history")
-    if isinstance(th, dict):
-        rounds = [int(s["round"]) for s in th.values() if isinstance(s, dict) and _is_nonneg_int(s.get("round"))]
-        if rounds:
-            return max(rounds)
-    return 1 if any(_is_valid_score(prev_summary.get(k)) for k in ("best_score_6", "consensus_score_6")) else 0
+    rounds = [int(s["round"]) for s in th.values() if isinstance(s, dict) and _is_nonneg_int(s.get("round"))] if isinstance(th, dict) else []
+    return max(rounds) if rounds else int(any(_is_valid_score(prev_summary.get(k)) for k in ("best_score_6", "consensus_score_6")))
 
 
 def _read_json_state(path: Path) -> tuple[str, dict[str, Any] | None]:
@@ -326,40 +318,32 @@ def _belongs_to_canon_root(tp: Path, canon_root: Path) -> bool:
     cr_norm = os.path.normcase(str(canon_root))
     cur = tp.parent if (tp.is_file() or (not tp.exists() and tp.suffix.lower() in (".tex", ".pdf", ".md"))) else tp
     while os.path.normcase(str(cur)) != cr_norm:
-        if cur.parent == cur or (cur / ".git").exists():
-            return False
-        if not _is_section_subdir_name(cur.name) and cur.name.lower() != "latex" and _is_paper_root(cur):
+        if cur.parent == cur or (cur / ".git").exists() or (not _is_section_subdir_name(cur.name) and cur.name.lower() != "latex" and _is_paper_root(cur)):
             return False
         cur = cur.parent
     return True
 
 
 def read_history_state(target_path: Path, *, history_dir: Path | None = None) -> tuple[str, dict[str, Any] | None, bool]:
-    canon_file = history_file_for_target(target_path, history_dir)
-    st, direct = _read_json_state(canon_file)
-    if st == "corrupt":
-        return "corrupt", None, False
-    return ("ok", direct, False) if (st == "ok" and direct is not None) else ("missing", None, False)
+    st, direct = _read_json_state(history_file_for_target(target_path, history_dir))
+    return ("corrupt", None, False) if st == "corrupt" else (("ok", direct, False) if (st == "ok" and direct is not None) else ("missing", None, False))
 
 
 def load_review_history(target_path: Path, *, prior_summary: Path | None = None, history_dir: Path | None = None) -> dict[str, Any] | None:
-    if prior_summary is not None:
-        return _fs.safe_read_json(prior_summary, max_bytes=2 * 1024 * 1024)
-    return read_history_state(target_path, history_dir=history_dir)[1]
+    return _fs.safe_read_json(prior_summary, max_bytes=2 * 1024 * 1024) if prior_summary is not None else read_history_state(target_path, history_dir=history_dir)[1]
 
 
 def _prune_reservations(raw: Any, now: float) -> tuple[dict[str, dict[str, Any]], bool]:
     if not isinstance(raw, dict):
         return {}, bool(raw)
-    live, changed = {}, False
-    for tok, info in raw.items():
-        if not (isinstance(info, dict) and _is_finite_num(info.get("ts")) and _is_finite_num(info.get("ttl")) and type(info.get("pid")) is int and 1 <= info["pid"] <= 2**31 - 1):
-            changed = True; continue
-        ts, ttl, pid = float(info["ts"]), max(60.0, float(info["ttl"])), int(info["pid"])
-        if (now - ts) > ttl or not _fs.pid_alive(pid, default_invalid=True):
-            changed = True; continue
-        live[str(tok)] = {"pid": pid, "ts": ts, "ttl": ttl}
-    return live, changed
+    live = {
+        str(tok): {"pid": int(info["pid"]), "ts": float(info["ts"]), "ttl": max(60.0, float(info["ttl"]))}
+        for tok, info in raw.items()
+        if isinstance(info, dict) and _is_finite_num(info.get("ts")) and _is_finite_num(info.get("ttl"))
+        and type(info.get("pid")) is int and 1 <= info["pid"] <= 2**31 - 1
+        and (now - float(info["ts"])) <= max(60.0, float(info["ttl"])) and _fs.pid_alive(int(info["pid"]), default_invalid=True)
+    }
+    return live, len(live) != len(raw)
 
 
 def acquire_review_slot(
@@ -404,36 +388,25 @@ def release_review_slot(target_path: Path, token: str, *, history_dir: Path | No
 
 
 def normalize_review(
-    obj: dict[str, Any], persona: str, *, enforce_threatens: bool = False,
-    require_blockers: bool = False, formative: bool = False,
+    obj: dict[str, Any], persona: str, *, enforce_threatens: bool = False, require_blockers: bool = False, formative: bool = False,
 ) -> dict[str, Any] | None:
     if not isinstance(obj, dict):
         return None
-    s6: float | None = None
-    if not formative:
-        if not _is_finite_num(obj.get("score_6")):
-            return None
-        s6 = float(obj["score_6"])
-        if not (1.0 <= s6 <= 6.0):
-            return None
-    raw_conf = obj.get("confidence", 3)
-    if not (_is_finite_num(raw_conf) and float(raw_conf).is_integer() and 1 <= raw_conf <= 5):
-        return None
-    raw_blk = obj.get("blockers", None if require_blockers else [])
-    if not isinstance(raw_blk, list):
+    s6 = None if formative else (float(obj["score_6"]) if _is_valid_score(obj.get("score_6")) else -1.0)
+    raw_conf, raw_blk = obj.get("confidence", 3), obj.get("blockers", None if require_blockers else [])
+    if (not formative and s6 == -1.0) or not (_is_finite_num(raw_conf) and float(raw_conf).is_integer() and 1 <= raw_conf <= 5) or not isinstance(raw_blk, list):
         return None
     blockers, demoted, kept_major_count = [], [], 0
     for b in raw_blk:
         if not (isinstance(b, dict) and isinstance(b.get("issue"), str) and b["issue"].strip()):
             return None
-        if b.get("severity") is not None and (not isinstance(b.get("severity"), str) or b["severity"].strip().lower() not in SEV_RANK):
-            return None
-        if b.get("kind") is not None and (not isinstance(b.get("kind"), str) or b["kind"].strip().lower() not in KIND_RANK):
+        if (b.get("severity") is not None and (not isinstance(b.get("severity"), str) or b["severity"].strip().lower() not in SEV_RANK)) or (
+            b.get("kind") is not None and (not isinstance(b.get("kind"), str) or b["kind"].strip().lower() not in KIND_RANK)
+        ):
             return None
         sev = b["severity"].strip().lower() if isinstance(b.get("severity"), str) else "major"
         kind = b["kind"].strip().lower() if isinstance(b.get("kind"), str) else "evidence"
-        has_th, threatens = ("threatens" in b), str(b.get("threatens") or "").strip()
-        demote_reason = ""
+        has_th, threatens, demote_reason = ("threatens" in b), str(b.get("threatens") or "").strip(), ""
         if sev in ("fatal", "critical", "major"):
             if (enforce_threatens or has_th) and not threatens:
                 demote_reason = "empty_threatens"
@@ -443,15 +416,13 @@ def normalize_review(
                 kept_major_count += 1
         raw_sq = b.get("search_quote") if isinstance(b.get("search_quote"), str) and b.get("search_quote").strip() else b.get("search")
         entry: dict[str, Any] = {
-            "severity": "minor" if demote_reason else sev, "severity_given": sev,
-            "kind": kind if kind in KIND_RANK else "evidence", "destination": _core.norm_destination(b.get("destination")),
-            "location": str(b.get("location") or "").strip(), "search_quote": raw_sq.strip() if isinstance(raw_sq, str) else "",
-            "issue": b["issue"].strip(), "fix": str(b.get("fix") or "").strip(),
-            "threatens": threatens, "cheapest_fix": _norm_cheapest_fix(b.get("cheapest_fix")),
-            "cheapest_fix_why": str(b.get("cheapest_fix_why") or "").strip(),
+            "severity": "minor" if demote_reason else sev, "severity_given": sev, "kind": kind if kind in KIND_RANK else "evidence",
+            "destination": _core.norm_destination(b.get("destination")), "location": str(b.get("location") or "").strip(),
+            "search_quote": raw_sq.strip() if isinstance(raw_sq, str) else "", "issue": b["issue"].strip(), "fix": str(b.get("fix") or "").strip(),
+            "threatens": threatens, "cheapest_fix": _norm_cheapest_fix(b.get("cheapest_fix")), "cheapest_fix_why": str(b.get("cheapest_fix_why") or "").strip(),
+            **({"demote_reason": demote_reason} if demote_reason else {}),
         }
         if demote_reason:
-            entry["demote_reason"] = demote_reason
             demoted.append(entry)
         blockers.append(entry)
     summary, strengths, weaknesses = str(obj.get("summary") or "").strip(), as_str_list(obj.get("strengths")), as_str_list(obj.get("weaknesses"))
@@ -459,7 +430,7 @@ def normalize_review(
         return None
     cs_raw, ai_risk_raw = str(obj.get("common_sense_counterexample") or "").strip(), str(obj.get("ai_slop_risk") or "").strip().lower()
     raw_sub = {} if formative else (obj.get("subscores") if isinstance(obj.get("subscores"), dict) else {})
-    subscores = {k: round(float(raw_sub[k]), 2) for k in ("method", "novelty", "exposition", "question_tension", "evidence_validity") if _is_finite_num(raw_sub.get(k)) and 1.0 <= float(raw_sub[k]) <= 6.0}
+    subscores = {k: round(float(raw_sub[k]), 2) for k in ("method", "novelty", "exposition", "question_tension", "evidence_validity") if _is_valid_score(raw_sub.get(k))}
     esc_raw = str(obj.get("escalation_needed") or "").strip().lower()
     amplifies = [
         {"lever": (lv if (lv := str(a.get("lever") or "framing").lower()) in {"framing", "exhibit", "contrast", "scope"} else "framing"),
@@ -468,24 +439,22 @@ def normalize_review(
     ]
     mu_ideas = [
         {"pain_in_paper": str(m.get("pain_in_paper") or "").strip(), "kind": str(m.get("kind") or "fix_gap").strip(),
-         "suggestion": str(m.get("suggestion") or "").strip(), "why_better_than_prose_patch": str(m.get("why_better_than_prose_patch") or "").strip(), "cost": str(m.get("cost") or "").strip()}
+         "suggestion": str(m.get("suggestion") or "").strip(), "why_better_than_prose_patch": str(m.get("why_better_than_prose_patch") or "").strip(),
+         "cost": str(m.get("cost") or "").strip()}
         for m in (obj.get("method_upgrade_ideas") if isinstance(obj.get("method_upgrade_ideas"), list) else []) if isinstance(m, dict) and str(m.get("suggestion") or "").strip()
     ]
     cm = [c for c in (obj.get("claim_evidence_matrix") or []) if isinstance(c, dict)] if isinstance(obj.get("claim_evidence_matrix"), list) else []
     return {
         "persona": persona, "score_6": None if formative else round(float(s6), 2), "confidence": int(raw_conf),
         "claim_alignment": str(obj.get("claim_alignment") or "partial").lower(), "summary": summary,
-        "peak_contribution": str(obj.get("peak_contribution") or "").strip(),
-        "big_discovery_one_liner": str(obj.get("big_discovery_one_liner") or "").strip(),
+        "peak_contribution": str(obj.get("peak_contribution") or "").strip(), "big_discovery_one_liner": str(obj.get("big_discovery_one_liner") or "").strip(),
         "patchwork_bloat_flag": bool(obj.get("patchwork_bloat_flag") is True),
         "common_sense_counterexample": "" if cs_raw.lower() in ("", "none", "n/a", "null", "na") else cs_raw,
-        "ai_slop_risk": ai_risk_raw if ai_risk_raw in ("low", "medium", "high") else "unknown",
-        "ai_slop_tells": as_str_list(obj.get("ai_slop_tells")), "subscores": subscores,
-        "escalation_needed": esc_raw if esc_raw in ESCALATION_ENUM else ("none" if not esc_raw else "invalid"),
-        "escalation_reason": str(obj.get("escalation_reason") or "").strip(),
-        "strengths": strengths, "weaknesses": weaknesses, "buried_assets": as_str_list(obj.get("buried_assets")),
-        "amplify_moves": amplifies, "method_upgrade_ideas": mu_ideas, "blockers": blockers,
-        "demoted_count": len(demoted), "claim_evidence_matrix": cm, "manuscript_sha": str(obj.get("manuscript_sha") or ""),
+        "ai_slop_risk": ai_risk_raw if ai_risk_raw in ("low", "medium", "high") else "unknown", "ai_slop_tells": as_str_list(obj.get("ai_slop_tells")),
+        "subscores": subscores, "escalation_needed": esc_raw if esc_raw in ESCALATION_ENUM else ("none" if not esc_raw else "invalid"),
+        "escalation_reason": str(obj.get("escalation_reason") or "").strip(), "strengths": strengths, "weaknesses": weaknesses,
+        "buried_assets": as_str_list(obj.get("buried_assets")), "amplify_moves": amplifies, "method_upgrade_ideas": mu_ideas,
+        "blockers": blockers, "demoted_count": len(demoted), "claim_evidence_matrix": cm, "manuscript_sha": str(obj.get("manuscript_sha") or ""),
     }
 
 
@@ -493,24 +462,15 @@ def detect_repeated_claim_stall(prev_summary: dict[str, Any] | None, cur_triage:
     if not isinstance(prev_summary, dict):
         return {"same_claim_stall": False, "matched_claims": []}
     ptri = prev_summary.get("triage") if isinstance(prev_summary.get("triage"), dict) else {}
-    prev_open = [b for b in (ptri.get("evidence_blockers") or []) if isinstance(b, dict) and b.get("severity") in ("fatal", "critical", "major")]
-    cur_open = [b for b in (cur_triage.get("evidence_blockers") or []) if isinstance(b, dict) and b.get("severity") in ("fatal", "critical", "major")]
+    _open = lambda d: [b for b in (d.get("evidence_blockers") or []) if isinstance(b, dict) and b.get("severity") in ("fatal", "critical", "major")]
+    prev_words = [_content_words(str(b.get("threatens") or b.get("issue") or "").strip()) for b in _open(ptri)]
     matched: list[str] = []
-    for cb in cur_open:
+    for cb in _open(cur_triage):
         c_txt = str(cb.get("threatens") or cb.get("issue") or "").strip()
-        c_words = _content_words(c_txt)
-        if not c_words:
-            continue
-        for pb in prev_open:
-            p_words = _content_words(str(pb.get("threatens") or pb.get("issue") or "").strip())
-            if p_words and len(shared := c_words & p_words) >= 3 and len(shared) * 2 >= min(len(c_words), len(p_words)):
-                if c_txt not in matched:
-                    matched.append(c_txt)
-                break
-    return {
-        "same_claim_stall": bool(matched), "matched_claims": matched,
-        "advice": ("STOP: consecutive rounds carry open blockers on the same claim; run `rds review --mode advisor`." if matched else ""),
-    }
+        if (cw := _content_words(c_txt)) and any(pw and len(sh := cw & pw) >= 3 and len(sh) * 2 >= min(len(cw), len(pw)) for pw in prev_words) and c_txt not in matched:
+            matched.append(c_txt)
+    return {"same_claim_stall": bool(matched), "matched_claims": matched,
+            "advice": ("STOP: consecutive rounds carry open blockers on the same claim; run `rds review --mode advisor`." if matched else "")}
 
 
 def detect_score_regression(
@@ -520,6 +480,7 @@ def detect_score_regression(
     if isinstance(prev_summary, dict):
         th = prev_summary.get("tier_history") if isinstance(prev_summary.get("tier_history"), dict) else None
         slot = th.get(cur_tier) if (th is not None and isinstance(th.get(cur_tier), dict)) else None
+        prev_best_sha = str(prev_summary.get("best_manuscript_sha") or prev_summary.get("manuscript_sha") or "")
         if slot is not None:
             prev_best = float(slot["best"]) if _is_finite_num(slot.get("best")) else None
             prev_best_sha = str(slot.get("best_sha") or slot.get("sha") or prev_summary.get("best_manuscript_sha") or "")
@@ -531,33 +492,21 @@ def detect_score_regression(
                 prev_best = max(vals) if vals else None
             elif _is_finite_num(prev_ts.get(cur_tier)):
                 prev_best = float(prev_ts[cur_tier])
-            prev_best_sha = str(prev_summary.get("best_manuscript_sha") or prev_summary.get("manuscript_sha") or "")
-        else:
-            prev_best_sha = str(prev_summary.get("best_manuscript_sha") or prev_summary.get("manuscript_sha") or "")
-    cur_round = prev_round + (1 if (cur_score is not None and not freeze) else 0)
+    cur_round = prev_round + int(cur_score is not None and not freeze)
     hist_vals = [float(x) for x in ([prev_summary.get("best_score_6"), prev_summary.get("consensus_score_6")] if isinstance(prev_summary, dict) else []) if _is_finite_num(x)]
     overall_prev_best = max(hist_vals) if hist_vals else None
     overall_prev_sha = str((prev_summary or {}).get("best_manuscript_sha") or (prev_summary or {}).get("manuscript_sha") or "") if isinstance(prev_summary, dict) else ""
-    if cur_score is not None and (overall_prev_best is None or cur_score >= overall_prev_best):
-        new_best, new_best_sha = round(float(cur_score), 2), cur_sha or overall_prev_sha
-    else:
-        new_best, new_best_sha = overall_prev_best, overall_prev_sha
+    better = cur_score is not None and (overall_prev_best is None or cur_score >= overall_prev_best)
+    new_best, new_best_sha = (round(float(cur_score), 2), cur_sha or overall_prev_sha) if better else (overall_prev_best, overall_prev_sha)
     delta = round(float(cur_score) - prev_best, 2) if (cur_score is not None and prev_best is not None) else None
     regressed = bool(prev_best is not None and cur_score is not None and prev_best >= 4.0 and (prev_best - cur_score) >= 0.5)
     round_cap = bool(not freeze and cur_round >= 3 and prev_best is not None and cur_score is not None and (cur_score - prev_best) < 0.5)
     code = "SCORE_REGRESSION_REVERT" if regressed else ("REVIEW_ROUND_CAP" if round_cap else "")
-    advice = (
-        f"STOP (SCORE_REGRESSION_REVERT): score dropped from peak {prev_best:.1f} to {cur_score:.1f} ({delta:+.1f}). Revert or run `rds review --compare <baseline>` first."
-        if regressed else (
-            f"STOP (REVIEW_ROUND_CAP): {cur_round} consecutive review rounds without >=0.5 gain over {prev_best:.1f}."
-            if round_cap else ""
-        )
-    )
+    advice = (f"STOP (SCORE_REGRESSION_REVERT): score dropped from peak {prev_best:.1f} to {cur_score:.1f} ({delta:+.1f}). Revert or run `rds review --compare <baseline>` first."
+              if regressed else (f"STOP (REVIEW_ROUND_CAP): {cur_round} consecutive review rounds without >=0.5 gain over {prev_best:.1f}." if round_cap else ""))
     return {
-        "regression": regressed, "round_cap_exceeded": round_cap, "code": code,
-        "prev_best_score_6": prev_best, "prev_best_sha": prev_best_sha,
-        "best_score_6": new_best, "best_manuscript_sha": new_best_sha,
-        "review_round": cur_round, "delta_vs_best": delta, "advice": advice,
+        "regression": regressed, "round_cap_exceeded": round_cap, "code": code, "prev_best_score_6": prev_best, "prev_best_sha": prev_best_sha,
+        "best_score_6": new_best, "best_manuscript_sha": new_best_sha, "review_round": cur_round, "delta_vs_best": delta, "advice": advice,
     }
 
 
@@ -672,15 +621,11 @@ def build_triage(
     ai_risk_rank, max_ai_risk = {"unknown": -1, "low": 0, "medium": 1, "high": 2}, "unknown"
     valid_reviews = [r for r in reviews if r.get("ok")]
     for r in valid_reviews:
-        if str(r.get("claim_alignment") or "").lower() == "undersold":
-            undersold += 1
-        if r.get("patchwork_bloat_flag") is True:
-            patchwork_bloat_votes += 1
+        undersold += int(str(r.get("claim_alignment") or "").lower() == "undersold")
+        patchwork_bloat_votes += int(r.get("patchwork_bloat_flag") is True)
         r_ai = s if (s := str(r.get("ai_slop_risk") or "unknown").lower()) in ai_risk_rank else "unknown"
-        if ai_risk_rank[r_ai] > ai_risk_rank[max_ai_risk]:
-            max_ai_risk = r_ai
-        if r_ai in ("medium", "high"):
-            ai_slop_votes += 1
+        max_ai_risk = r_ai if ai_risk_rank[r_ai] > ai_risk_rank[max_ai_risk] else max_ai_risk
+        ai_slop_votes += int(r_ai in ("medium", "high"))
         ai_tells.extend(as_str_list(r.get("ai_slop_tells")))
         if bd := str(r.get("big_discovery_one_liner") or "").strip():
             big_discs.append(bd)
@@ -830,18 +775,16 @@ def pairwise_verdict(votes: dict[str, int], *, first_n: int = 3, max_n: int = 5)
     n, tally = w + l + t, f"{w}W/{l}L/{t}T"
     regress, dilutions = int(votes.get("candidate_soundness_regressions", 0)), int(votes.get("candidate_contribution_dilutions", 0))
     simpler, salience = int(votes.get("candidate_simpler", 0)), int(votes.get("candidate_salience_wins", 0))
-    if n < first_n:
-        return "need_more", f"only {n} judge(s); need >= {first_n}"
-    if regress * 2 > n:
-        return "revert_soundness_regression", f"majority ({regress}/{n}) flagged soundness regression in candidate"
-    if dilutions * 2 > n:
-        return "revert_contribution_dilution", f"majority ({dilutions}/{n}) flagged contribution dilution in candidate"
-    if w - l >= 2:
-        return "keep_candidate", f"candidate ahead by >= 2 votes ({tally})"
-    if l - w >= 2:
-        return "keep_baseline", f"baseline ahead by >= 2 votes ({tally})"
-    if n < max_n:
-        return "need_more", f"inconclusive after {n} judges ({tally}); run up to {max_n}"
+    for cond, code, msg in (
+        (n < first_n, "need_more", f"only {n} judge(s); need >= {first_n}"),
+        (regress * 2 > n, "revert_soundness_regression", f"majority ({regress}/{n}) flagged soundness regression in candidate"),
+        (dilutions * 2 > n, "revert_contribution_dilution", f"majority ({dilutions}/{n}) flagged contribution dilution in candidate"),
+        (w - l >= 2, "keep_candidate", f"candidate ahead by >= 2 votes ({tally})"),
+        (l - w >= 2, "keep_baseline", f"baseline ahead by >= 2 votes ({tally})"),
+        (n < max_n, "need_more", f"inconclusive after {n} judges ({tally}); run up to {max_n}"),
+    ):
+        if cond:
+            return code, msg
     if (simpler * 2 > n or salience * 2 > n) and regress == 0 and dilutions == 0:
         basis = f"{salience}/{n} sharper contribution" if salience * 2 > n else f"{simpler}/{n} simpler"
         return "keep_candidate", f"tie after {n} judges ({tally}) broken by {basis} (0 regressions, 0 dilutions)"

@@ -658,16 +658,22 @@ def build_brief(
     if local_gdir is not None:
         from rds.memory import ctx_labels as _clb
 
+        cur_alerts: dict[str, str] = {}
         if is_delta:
             prev_seq = int(prev.get("last_graph_seq") or 0)
-            cur_seq, g_lines = _clb.build_graph_delta_lines(local_gdir, prev_seq, limit=3)
+            prev_alerts = prev.get("seen_alerts") if isinstance(prev.get("seen_alerts"), dict) else {}
+            cur_seq, g_lines = _clb.build_graph_delta_lines(
+                local_gdir, prev_seq, limit=3, seen_alerts=prev_alerts, alerts_out=cur_alerts,
+            )
             delta_parts = [c for gl in g_lines if (c := _clip_delta_line("", gl, 200))]
             if cfile is not None:
-                _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "last_graph_seq": max(prev_seq, cur_seq)})
+                trimmed = dict(list(cur_alerts.items())[-64:])
+                _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "last_graph_seq": max(prev_seq, cur_seq), "seen_alerts": trimmed})
             return "" if not delta_parts else (delta_hdr + "\n" + "\n".join(delta_parts))
-        init_seq, _ = _clb.build_graph_delta_lines(local_gdir, 10**12, limit=1)
+        init_seq, _ = _clb.build_graph_delta_lines(local_gdir, 10**12, limit=1, alerts_out=cur_alerts)
         if cfile is not None:
-            _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "last_graph_seq": init_seq})
+            trimmed = dict(list(cur_alerts.items())[-64:])
+            _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "last_graph_seq": init_seq, "seen_alerts": trimmed})
         return ""
 
     nb_src = (root / "BELIEFS.md") if (root / "BELIEFS.md").is_file() else (root / "NOTEBOOK.md")

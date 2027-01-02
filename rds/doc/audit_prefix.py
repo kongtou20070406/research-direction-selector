@@ -83,7 +83,8 @@ _TABLE_ENV_RE = re.compile(r"\\begin\{table\*?\}(.*?)\\end\{table\*?\}", re.S | 
 _SETUP_TITLE_RE = re.compile(r"\b(?:setup|preliminar|problem\s+setting|notation|formulation)\b|预备|设定", re.I)
 _DEF_OR_EX_RE = re.compile(r"\\begin\{(?:definition|example|remark)\*?\}", re.I)
 _SCORE10_RE = re.compile(
-    r"(?:可读性(?:裁决)?|总评|评分|score)[^\d\n]{0,18}(\d+(?:\.\d+)?)\s*/\s*10(?!\d)|\*\*(\d+(?:\.\d+)?)\s*/\s*10(?!\d)\*\*",
+    r"(?:可读性(?:裁决)?|总评|评分|score)[^\d\n]{0,18}(\d+(?:\.\d+)?)\s*/\s*10(?!\d)"
+    r"|\*\*(\d+(?:\.\d+)?)\s*/\s*10(?!\d)\*\*|(\d+(?:\.\d+)?)\s*/\s*10\s*分",
     re.I,
 )
 
@@ -164,28 +165,29 @@ def _mask_currency_dollars(text: str) -> str:
 
 def _detect_doc_format(text: str) -> str:
     masked = _MD_INLINE_CODE_RE.sub(" ", _MD_FENCE_RE.sub(" ", text or ""))
-    if re.search(
-        r"\\(?:documentclass|begin\{(?:document|abstract|theorem|lemma|proposition|proof|equation|align)\}|(?:sub)*section\*?(?:\[[^\]]*\])?\{)",
-        masked,
-    ):
-        return "latex"
-    return "markdown"
+    pat = r"\\(?:documentclass|begin\{(?:document|abstract|theorem|lemma|proposition|proof|equation|align)\}|(?:sub)*section\*?(?:\[[^\]]*\])?\{)"
+    return "latex" if re.search(pat, masked) else "markdown"
 
 
 def _strip_md_main(md_text: str) -> str:
     lines = (md_text or "").splitlines()
     idx = 0
     if lines and lines[0].strip() == "---":
-        for j in range(1, min(len(lines), 45)):
-            if lines[j].strip() in ("---", "..."):
-                idx = j + 1
-                break
+        lim = min(len(lines), 45)
+        idx = next((j + 1 for j in range(1, lim) if lines[j].strip() in ("---", "...")), 0)
     body = re.sub(r"<!--[\s\S]*?-->", " ", "\n".join(lines[idx:]))
     fences = [m.span() for m in _MD_FENCE_RE.finditer(body)]
-    for m_cut in _MD_TAIL_CUT_RE.finditer(body):
-        if m_cut.start() > 600 and not any(a <= m_cut.start() < b for a, b in fences):
-            return body[: m_cut.start()]
-    return body
+    cut = next((m.start() for m in _MD_TAIL_CUT_RE.finditer(body) if m.start() > 600 and not any(a <= m.start() < b for a, b in fences)), None)
+    return body[:cut] if cut is not None else body
+
+
+def _md_headings(clean: str) -> list[re.Match[str]]:
+    fences = [m.span() for m in _MD_FENCE_RE.finditer(clean)]
+    out_ok = lambda p: not any(a <= p < b for a, b in fences)
+    heads = [m for m in _MD_H2_RE.finditer(clean) if out_ok(m.start())]
+    if not heads and len(h1s := [m for m in _MD_H1_RE.finditer(clean) if out_ok(m.start())]) >= 2:
+        heads = h1s
+    return heads
 
 
 def _unwrap_md_slug_or_blank(m: re.Match[str]) -> str:
@@ -196,27 +198,17 @@ def _unwrap_md_slug_or_blank(m: re.Match[str]) -> str:
 def _split_markdown_blocks(md_text: str, *, mask_code: bool = False) -> list[tuple[str, str, bool]]:
     clean = _strip_md_main(md_text)
     if mask_code:
-        clean = _MD_FENCE_RE.sub(lambda m: "\n" * m.group(0).count("\n"), clean)
-        clean = _MD_INLINE_CODE_RE.sub(_unwrap_md_slug_or_blank, clean)
-    fence_spans = [m.span() for m in _MD_FENCE_RE.finditer(clean)]
-    in_fence = lambda pos: any(a <= pos < b for a, b in fence_spans)
-    h2s = [m for m in _MD_H2_RE.finditer(clean) if not in_fence(m.start())]
-    if not h2s:
-        h1s = [m for m in _MD_H1_RE.finditer(clean) if not in_fence(m.start())]
-        if len(h1s) >= 2:
-            h2s = h1s
+        clean = _MD_INLINE_CODE_RE.sub(_unwrap_md_slug_or_blank, _MD_FENCE_RE.sub(lambda m: "\n" * m.group(0).count("\n"), clean))
+    h2s = _md_headings(clean)
     if not h2s:
         return [("Opening", clean.strip(), True)] if clean.strip() else []
-    blocks: list[tuple[str, str, bool]] = []
     pre = clean[: h2s[0].start()].strip()
-    if pre:
-        blocks.append(("Opening (Title & Lead)", pre, True))
+    blocks: list[tuple[str, str, bool]] = [("Opening (Title & Lead)", pre, True)] if pre else []
+    front_rx = r"^(?:\d+[.、\s]*)?(?:intro(?:duction)?\b|overview\b|motivation\b|引言|导言|背景|概述|总览)"
     for i, hm in enumerate(h2s):
         stitle = re.sub(r"[ \t]+#+$", "", hm.group(1)).strip()
         end = h2s[i + 1].start() if i + 1 < len(h2s) else len(clean)
-        is_front = (i == 0 and not pre) or (
-            i == 0 and bool(re.search(r"^(?:\d+[.、\s]*)?(?:intro(?:duction)?\b|overview\b|motivation\b|引言|导言|背景|概述|总览)", stitle, re.I))
-        )
+        is_front = i == 0 and (not pre or bool(re.search(front_rx, stitle, re.I)))
         blocks.append((stitle, clean[hm.end() : end].strip(), is_front))
     return blocks
 
@@ -352,17 +344,18 @@ def scan_causal_prefix_dag(tex_text: str, *, state: dict[str, Any] | None = None
     defined_vars: set[str] = set()
     max_table_seen = max_fig_seen = 0
 
+    def _add(code: str, sec: str, para: int, detail: str, **extra: Any) -> None:
+        faults.append({"code": code, "section": sec, "paragraph": para, **extra, "detail": detail})
+
     raw_forbidden_ids: list[str] = []
     if isinstance(state, dict):
         slots = state.get("slots") or {}
         for entry in (slots.get("champion"), slots.get("baseline"), *(slots.get("challengers") or [])):
             if isinstance(entry, dict):
-                for raw_tok in (entry.get("machine_id"), entry.get("run_id"), *(entry.get("aliases") or [])):
-                    if raw_tok and str(raw_tok).strip():
-                        raw_forbidden_ids.append(str(raw_tok).strip())
-        for probe in state.get("anonymous_probes") or []:
-            if isinstance(probe, dict) and probe.get("run_id"):
-                raw_forbidden_ids.append(str(probe["run_id"]).strip())
+                raw_forbidden_ids.extend(
+                    str(t).strip() for t in (entry.get("machine_id"), entry.get("run_id"), *(entry.get("aliases") or [])) if t and str(t).strip()
+                )
+        raw_forbidden_ids.extend(str(p["run_id"]).strip() for p in (state.get("anonymous_probes") or []) if isinstance(p, dict) and p.get("run_id"))
 
     if doc_fmt == "latex":
         main = _strip_main_only(tex_text)
@@ -374,8 +367,7 @@ def scan_causal_prefix_dag(tex_text: str, *, state: dict[str, Any] | None = None
             for idx, sm in enumerate(sec_matches):
                 stitle = sm.group(1).strip()
                 end = sec_matches[idx + 1].start() if idx + 1 < len(sec_matches) else len(main)
-                is_front = idx == 0 and bool(re.search(r"intro(?:duction)?|overview|引言|导言|概述", stitle, re.I))
-                blocks.append((stitle, main[sm.end() : end].strip(), is_front))
+                blocks.append((stitle, main[sm.end() : end].strip(), idx == 0 and bool(re.search(r"intro(?:duction)?|overview|引言|导言|概述", stitle, re.I))))
         else:
             blocks.append(("Front", main.strip(), True))
         if abs_m := _ABSTRACT_RE.search(main):
@@ -383,23 +375,19 @@ def scan_causal_prefix_dag(tex_text: str, *, state: dict[str, Any] | None = None
             abs_words = len(re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", tex_parse.latex_to_text(abs_raw)))
             abs_parens = len(re.findall(r"\([^()\n]{8,}\)", re.sub(r"\$[^$\n]*\$", " ", abs_raw)))
             if abs_words > 260 or abs_parens >= 5:
-                faults.append({
-                    "code": "PREFIX_ABSTRACT_CALIPER_BREACH", "section": "Abstract", "paragraph": 1,
-                    "detail": f"Abstract ({abs_words}w, {abs_parens} parentheticals) exceeds exemplar caliper (<=220w, 0-2 parens).",
-                })
+                _add("PREFIX_ABSTRACT_CALIPER_BREACH", "Abstract", 1,
+                     f"Abstract ({abs_words}w, {abs_parens} parentheticals) exceeds exemplar caliper (<=220w, 0-2 parens).")
     else:
         blocks = _split_markdown_blocks(tex_text, mask_code=True)
 
-    p_global = 0
+    p_global, n4, n6, n8, n60 = 0, 4, 6, 8, 60
     for stitle, sbody, is_front in blocks:
         for tm_full in _THM_FULL_RE.finditer(sbody):
             tbody = tm_full.group(2)
-            tlines, titems = len([ln for ln in tbody.splitlines() if ln.strip()]), len(re.findall(r"\\item\b", tbody))
+            tlines, titems = sum(1 for ln in tbody.splitlines() if ln.strip()), len(re.findall(r"\\item\b", tbody))
             if tlines >= 22 or titems >= 4:
-                faults.append({
-                    "code": "PREFIX_JUMBO_OMNIBUS_THEOREM", "section": stitle, "paragraph": p_global + 1,
-                    "detail": f"`{stitle}` packs a {tlines}-line / {titems}-item omnibus `{tm_full.group(1)}`; split into 3-8 line atomic Definitions/Lemmas/Theorems.",
-                })
+                _add("PREFIX_JUMBO_OMNIBUS_THEOREM", stitle, p_global + 1,
+                     f"`{stitle}` packs a {tlines}-line / {titems}-item omnibus `{tm_full.group(1)}`; split into 3-8 line atomic Definitions/Lemmas/Theorems.")
         if _SETUP_TITLE_RE.search(stitle):
             tab_iter = list(_TABLE_ENV_RE.finditer(sbody)) if doc_fmt == "latex" else list(_MD_PIPE_TABLE_RE.finditer(sbody))
             for tab_m in tab_iter:
@@ -412,57 +400,42 @@ def scan_causal_prefix_dag(tex_text: str, *, state: dict[str, Any] | None = None
                     if vm.group(1) not in _STD_FUNC_TOKS
                 }
                 if len(unseen_tab := sorted(tab_vars - pre_tab_vars)) >= 3:
-                    faults.append({
-                        "code": "PREFIX_SETUP_SPOILER_TABLE", "section": stitle, "paragraph": p_global + 1,
-                        "symbols": unseen_tab[:8],
-                        "detail": f"Table inside `{stitle}` previews {len(unseen_tab)} undefined symbols ({', '.join(unseen_tab[:6])}); relocate summary table after main claims.",
-                    })
+                    _add("PREFIX_SETUP_SPOILER_TABLE", stitle, p_global + 1,
+                         f"Table inside `{stitle}` previews {len(unseen_tab)} undefined symbols ({', '.join(unseen_tab[:n6])}); relocate summary table after main claims.",
+                         symbols=unseen_tab[:n8])
         thm_m = _THM_START_RE.search(sbody) if doc_fmt == "latex" else _MD_THM_START_RE.search(sbody)
         def_re = _DEF_OR_EX_RE if doc_fmt == "latex" else _MD_DEF_OR_EX_RE
         if thm_m and not is_front and len(blocks) >= 2:
             lead = sbody[: thm_m.start()]
             lead_words = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]", tex_parse.latex_to_text(lead) if doc_fmt == "latex" else lead)
             if len(lead_words) < 15 and not def_re.search(lead):
-                faults.append({
-                    "code": "PREFIX_THEOREM_BEFORE_INTUITION", "section": stitle, "paragraph": p_global + 1,
-                    "detail": f"Section `{stitle}` opens directly with a formal theorem after only {len(lead_words)} tokens of setup/intuition.",
-                })
+                _add("PREFIX_THEOREM_BEFORE_INTUITION", stitle, p_global + 1,
+                     f"Section `{stitle}` opens directly with a formal theorem after only {len(lead_words)} tokens of setup/intuition.")
         for para in (p.strip() for p in re.split(r"\n\s*\n+", sbody) if p.strip()):
             p_global += 1
             if fm_dep := _FWD_SEC_DEP_RE.search(para):
-                faults.append({
-                    "code": "PREFIX_FORWARD_SECTION_DEPENDENCY", "section": stitle, "paragraph": p_global,
-                    "detail": f"`{stitle}` (¶{p_global}) relies on a later section's definition (`{fm_dep.group(0)[:60]}`); define or intuit before use.",
-                })
+                _add("PREFIX_FORWARD_SECTION_DEPENDENCY", stitle, p_global,
+                     f"`{stitle}` (¶{p_global}) relies on a later section's definition (`{fm_dep.group(0)[:n60]}`); define or intuit before use.")
             if raw_forbidden_ids and (leaked := [fid for fid in raw_forbidden_ids if re.search(rf"(?<![A-Za-z0-9_]){re.escape(fid)}(?![A-Za-z0-9_])", para)]):
-                faults.append({
-                    "code": "PREFIX_UNGLOSSED_INSIDER_SLUG", "section": stitle, "paragraph": p_global,
-                    "detail": f"`{stitle}` (¶{p_global}) leaks raw machine/probe ID(s) ({', '.join(leaked[:4])}) into human view.",
-                })
+                _add("PREFIX_UNGLOSSED_INSIDER_SLUG", stitle, p_global,
+                     f"`{stitle}` (¶{p_global}) leaks raw machine/probe ID(s) ({', '.join(leaked[:n4])}) into human view.")
             if is_front:
                 if doc_fmt == "markdown" and len(slugs := sorted({m.group(0) for m in _MD_INSIDER_SLUG_RE.finditer(para)})) >= 2:
-                    faults.append({
-                        "code": "PREFIX_UNGLOSSED_INSIDER_SLUG", "section": stitle, "paragraph": p_global,
-                        "detail": f"Opening `{stitle}` (¶{p_global}) leaks internal run/script slugs ({', '.join(slugs[:4])}) before plain explanation.",
-                    })
+                    _add("PREFIX_UNGLOSSED_INSIDER_SLUG", stitle, p_global,
+                         f"Opening `{stitle}` (¶{p_global}) leaks internal run/script slugs ({', '.join(slugs[:n4])}) before plain explanation.")
                 faults.extend(_scan_unit_symbols(para, defined_vars, section=stitle, paragraph=p_global))
-                for tm in _TABLE_REF_RE.finditer(para):
-                    tnum = int(tm.group(1) or tm.group(2))
-                    if tnum >= 3 and max_table_seen == 0:
-                        faults.append({"code": "PREFIX_FORWARD_EXHIBIT_JUMP", "section": stitle, "paragraph": p_global,
-                                       "detail": f"`{stitle}` (¶{p_global}) jumps to Table {tnum} on first read before introducing Table 1 or setup."})
-                    max_table_seen = max(max_table_seen, tnum)
-                for fm in _FIG_REF_RE.finditer(para):
-                    fnum = int(fm.group(1) or fm.group(2))
-                    if fnum >= 3 and max_fig_seen == 0:
-                        faults.append({"code": "PREFIX_FORWARD_EXHIBIT_JUMP", "section": stitle, "paragraph": p_global,
-                                       "detail": f"`{stitle}` (¶{p_global}) jumps to Figure {fnum} on first read before Figure 1."})
-                    max_fig_seen = max(max_fig_seen, fnum)
-            else:
-                for tm in _TABLE_REF_RE.finditer(para):
-                    max_table_seen = max(max_table_seen, int(tm.group(1) or tm.group(2)))
-                for fm in _FIG_REF_RE.finditer(para):
-                    max_fig_seen = max(max_fig_seen, int(fm.group(1) or fm.group(2)))
+            for rx, kind_n, cur_max in ((_TABLE_REF_RE, "Table", max_table_seen), (_FIG_REF_RE, "Figure", max_fig_seen)):
+                for rm in rx.finditer(para):
+                    num = int(rm.group(1) or rm.group(2))
+                    if is_front and num >= 3 and cur_max == 0:
+                        sfx = " or setup" if kind_n == "Table" else ""
+                        _add("PREFIX_FORWARD_EXHIBIT_JUMP", stitle, p_global,
+                             f"`{stitle}` (¶{p_global}) jumps to {kind_n} {num} on first read before introducing {kind_n} 1{sfx}.")
+                    cur_max = max(cur_max, num)
+                if kind_n == "Table":
+                    max_table_seen = cur_max
+                else:
+                    max_fig_seen = cur_max
             defined_vars |= _extract_vars_outside_spans(para, [])
 
     return {"ok": not faults, "doc_format": doc_fmt, "paragraphs_scanned": p_global, "fault_count": len(faults), "faults": faults}
@@ -470,65 +443,55 @@ def scan_causal_prefix_dag(tex_text: str, *, state: dict[str, Any] | None = None
 
 def build_causal_prefix_slices(full_tex: str, *, mode: str = "front2", total_main_pages: int = 9) -> list[dict[str, Any]]:
     """Construct zero-lookahead cumulative prefix slices (`front2` = Opening + §1; `all_sections` = §1..§k)."""
+    def _mk_slice(key: str, title: str, pref: str, focus: str, pages: int) -> dict[str, Any]:
+        return {"key": key, "title": title, "visible_prefix": pref, "focus_span": focus, "max_pdf_pages": pages, "includes_paper_basis": False}
+
     if _detect_doc_format(full_tex or "") == "markdown":
         clean_md = _strip_md_main(full_tex)
-        fence_spans = [m.span() for m in _MD_FENCE_RE.finditer(clean_md)]
-        in_fence = lambda pos: any(a <= pos < b for a, b in fence_spans)
-        heads = [m for m in _MD_H2_RE.finditer(clean_md) if not in_fence(m.start())]
+        heads = _md_headings(clean_md)
         if not heads:
-            h1s = [m for m in _MD_H1_RE.finditer(clean_md) if not in_fence(m.start())]
-            if len(h1s) >= 2:
-                heads = h1s
-        if not heads:
-            return [{"key": "p00_abstract_only", "title": "Gate A: Opening Document Only",
-                     "visible_prefix": s0, "focus_span": s0, "max_pdf_pages": 1, "includes_paper_basis": False}] if (s0 := clean_md.strip()) else []
-        md_slices: list[dict[str, Any]] = []
-        if pre_md := clean_md[: heads[0].start()].strip():
-            md_slices.append({"key": "p00_abstract_only", "title": "Gate A: Opening Lead Only (0 bytes of §1+)",
-                              "visible_prefix": pre_md, "focus_span": pre_md, "max_pdf_pages": 1, "includes_paper_basis": False})
+            return [_mk_slice("p00_abstract_only", "Gate A: Opening Document Only", s0, s0, 1)] if (s0 := clean_md.strip()) else []
+        pre_md = clean_md[: heads[0].start()].strip()
+        md_slices = [_mk_slice("p00_abstract_only", "Gate A: Opening Lead Only (0 bytes of §1+)", pre_md, pre_md, 1)] if pre_md else []
         end_first = heads[1].start() if len(heads) > 1 else len(clean_md)
-        md_slices.append({
-            "key": "p01_front_intro" if pre_md else "p00_abstract_only",
-            "title": f"Gate {'B' if pre_md else 'A'}: {heads[0].group(1).strip()} (0 bytes of later sections)",
-            "visible_prefix": clean_md[:end_first].strip(), "focus_span": clean_md[heads[0].start() : end_first].strip(),
-            "max_pdf_pages": 2, "includes_paper_basis": False,
-        })
+        md_slices.append(_mk_slice(
+            "p01_front_intro" if pre_md else "p00_abstract_only",
+            f"Gate {'B' if pre_md else 'A'}: {heads[0].group(1).strip()} (0 bytes of later sections)",
+            clean_md[:end_first].strip(), clean_md[heads[0].start() : end_first].strip(), 2,
+        ))
         if str(mode).strip().lower() == "all_sections":
             for idx in range(1, len(heads)):
                 end_k = heads[idx + 1].start() if idx + 1 < len(heads) else len(clean_md)
-                md_slices.append({
-                    "key": f"p{idx + 1:02d}_sec_{idx + 1}",
-                    "title": f"Prefix §1..§{idx + 1}: {heads[idx].group(1).strip()} (0 bytes of §{idx + 2}+)",
-                    "visible_prefix": clean_md[:end_k].strip(), "focus_span": clean_md[heads[idx].start() : end_k].strip(),
-                    "max_pdf_pages": min(max(1, total_main_pages), idx + 2), "includes_paper_basis": False,
-                })
+                md_slices.append(_mk_slice(
+                    f"p{idx + 1:02d}_sec_{idx + 1}",
+                    f"Prefix §1..§{idx + 1}: {heads[idx].group(1).strip()} (0 bytes of §{idx + 2}+)",
+                    clean_md[:end_k].strip(), clean_md[heads[idx].start() : end_k].strip(), min(max(1, total_main_pages), idx + 2),
+                ))
         return md_slices
 
     main = _strip_main_only(full_tex)
     total_chars, sec_matches, slices = max(1, len(main)), list(_SEC_HEAD_RE.finditer(main)), []
     abs_m, pre_sec = _ABSTRACT_RE.search(main), (main[: sec_matches[0].start()].strip() if sec_matches else main.strip())
     if abs_m:
-        slices.append({"key": "p00_abstract_only", "title": "Gate A: Title & Abstract Only (0 bytes of §1+)",
-                       "visible_prefix": main[: abs_m.end()].strip(), "focus_span": abs_m.group(0).strip(), "max_pdf_pages": 1, "includes_paper_basis": False})
+        slices.append(_mk_slice("p00_abstract_only", "Gate A: Title & Abstract Only (0 bytes of §1+)", main[: abs_m.end()].strip(), abs_m.group(0).strip(), 1))
     elif pre_sec:
-        slices.append({"key": "p00_abstract_only", "title": "Gate A: Opening Front Matter Only",
-                       "visible_prefix": pre_sec, "focus_span": pre_sec, "max_pdf_pages": 1, "includes_paper_basis": False})
+        slices.append(_mk_slice("p00_abstract_only", "Gate A: Opening Front Matter Only", pre_sec, pre_sec, 1))
     if sec_matches:
         end_s1 = sec_matches[1].start() if len(sec_matches) > 1 else len(main)
-        slices.append({"key": "p01_front_intro", "title": f"Gate B: Title + Abstract + {sec_matches[0].group(1).strip()} (0 bytes of §2+)",
-                       "visible_prefix": main[:end_s1].strip(), "focus_span": main[sec_matches[0].start() : end_s1].strip(),
-                       "max_pdf_pages": min(max(1, total_main_pages), 2), "includes_paper_basis": False})
+        slices.append(_mk_slice(
+            "p01_front_intro", f"Gate B: Title + Abstract + {sec_matches[0].group(1).strip()} (0 bytes of §2+)",
+            main[:end_s1].strip(), main[sec_matches[0].start() : end_s1].strip(), min(max(1, total_main_pages), 2),
+        ))
         if str(mode).strip().lower() == "all_sections":
             for idx in range(1, len(sec_matches)):
                 end_k = sec_matches[idx + 1].start() if idx + 1 < len(sec_matches) else len(main)
                 prefix_k = main[:end_k].strip()
-                slices.append({
-                    "key": f"p{idx + 1:02d}_sec_{idx + 1}",
-                    "title": f"Prefix §1..§{idx + 1}: {sec_matches[idx].group(1).strip()} (0 bytes of §{idx + 2}+)",
-                    "visible_prefix": prefix_k, "focus_span": main[sec_matches[idx].start() : end_k].strip(),
-                    "max_pdf_pages": min(max(1, total_main_pages), max(2, int(math.ceil(total_main_pages * (len(prefix_k) / total_chars))))),
-                    "includes_paper_basis": False,
-                })
+                pg = min(max(1, total_main_pages), max(2, int(math.ceil(total_main_pages * (len(prefix_k) / total_chars)))))
+                slices.append(_mk_slice(
+                    f"p{idx + 1:02d}_sec_{idx + 1}",
+                    f"Prefix §1..§{idx + 1}: {sec_matches[idx].group(1).strip()} (0 bytes of §{idx + 2}+)",
+                    prefix_k, main[sec_matches[idx].start() : end_k].strip(), pg,
+                ))
     return slices
 
 
@@ -666,7 +629,7 @@ def parse_causal_score_10(text: str) -> float | None:
     if not (m := _SCORE10_RE.search(text or "")):
         return None
     try:
-        val = float(m.group(1) or m.group(2))
+        val = float(m.group(1) or m.group(2) or m.group(3))
         return val if 0.0 <= val <= 10.0 else None
     except ValueError:
         return None
@@ -687,7 +650,7 @@ def check_front_door_readability(
     main_body: str, emit: Callable[[str, str], None], *, latex_to_text_fn: Callable[[str], str] | None = None,
 ) -> None:
     """0-token Page-1 guard: dangling symbols, zip-archives, subject ellipsis, and orphan contrast words."""
-    l2t = latex_to_text_fn or tex_parse.latex_to_text
+    l2t, n3, n4 = (latex_to_text_fn or tex_parse.latex_to_text), 3, 4
     abs_txt = abs_m.group(1) if (abs_m := _ABSTRACT_RE.search(main_body)) else ""
     intro_txt = ""
     if intro_m := _INTRO_SEC_RE.search(main_body):
@@ -700,55 +663,40 @@ def check_front_door_readability(
     front_plain_all = l2t(front_clean + ("\n\n" + "\n\n".join(front_caps) if front_caps else ""))
     ellip_hits = [
         em.group(0).strip() for em in _PAGE1_INTERNAL_PROP_RE.finditer(front_plain_all)
-        if em.group(2) not in _PAGE1_NON_DATASET_ON
-        and not _PAGE1_PROP_OWNER_BEFORE_RE.search(front_plain_all[max(0, em.start() - 48) : em.start()])
+        if em.group(2) not in _PAGE1_NON_DATASET_ON and not _PAGE1_PROP_OWNER_BEFORE_RE.search(front_plain_all[max(0, em.start() - 48) : em.start()])
     ]
     if ellip_hits:
-        emit("PAGE1-SUBJECT-ELLIPSIS", f"Abstract/Intro/Fig.1 compresses grammatical owner ({'; '.join(dict.fromkeys(ellip_hits[:3]))}); name the model/network explicitly")
+        emit("PAGE1-SUBJECT-ELLIPSIS", f"Abstract/Intro/Fig.1 compresses grammatical owner ({'; '.join(dict.fromkeys(ellip_hits[:n3]))}); name the model/network explicitly")
     if orphan_hits := [
         desc for mod_re, foil_re, desc in _PAGE1_ORPHAN_CONTRAST_SPECS
         if (om := mod_re.search(front_plain_all)) and not foil_re.search(front_plain_all[: om.start() + 140])
     ]:
-        emit(
-            "PAGE1-ORPHAN-CONTRAST",
-            f"Abstract/Intro/Fig.1 uses insider contrast modifier without its foil ({'; '.join(orphan_hits[:3])}); "
-            "use plain wording or introduce the contrast pair first",
-        )
-    dangling: list[str] = []
-    for bm in _BIGO_MATH_RE.finditer(front_clean):
-        inner = _BIGO_CMD_RE.sub(" ", bm.group(1))
-        prev_txt = front_clean[: bm.start()]
-        after_txt = front_clean[bm.end() : bm.end() + 90]
-        ctx_win = front_clean[max(0, bm.start() - 120) : bm.end() + 90]
-        for v in dict.fromkeys(re.findall(r"(?<![A-Za-z])([A-Za-z])(?![A-Za-z])", inner)):
-            if v in ("a", "I", "e", "i", "o", "O") or (v in ("n", "N", "L") and _BIGO_IMPLICIT_CTX_RE.search(ctx_win)):
-                continue
-            if re.search(rf"(?<![A-Za-z\\]){re.escape(v)}(?![A-Za-z])", prev_txt) or re.search(rf"\b(?:where|with)\s+\$?{re.escape(v)}\$?\b", after_txt, re.I):
-                continue
-            dangling.append(f"{v} in {bm.group(0).strip()}")
+        emit("PAGE1-ORPHAN-CONTRAST",
+             f"Abstract/Intro/Fig.1 uses insider contrast modifier without its foil ({'; '.join(orphan_hits[:n3])}); use plain wording or introduce the contrast pair first")
+    dangling = [
+        f"{v} in {bm.group(0).strip()}" for bm in _BIGO_MATH_RE.finditer(front_clean)
+        for v in dict.fromkeys(re.findall(r"(?<![A-Za-z])([A-Za-z])(?![A-Za-z])", _BIGO_CMD_RE.sub(" ", bm.group(1))))
+        if not (v in ("a", "I", "e", "i", "o", "O") or (v in ("n", "N", "L") and _BIGO_IMPLICIT_CTX_RE.search(front_clean[max(0, bm.start() - 120) : bm.end() + 90])))
+        and not re.search(rf"(?<![A-Za-z\\]){re.escape(v)}(?![A-Za-z])", front_clean[: bm.start()])
+        and not re.search(rf"\b(?:where|with)\s+\$?{re.escape(v)}\$?\b", front_clean[bm.end() : bm.end() + 90], re.I)
+    ]
     if dangling:
-        emit("INTRO-DANGLING-SYMBOL", f"Abstract/Intro uses unbound symbol(s) ({'; '.join(dangling[:4])}); define before use or move complexity bounds to §Method")
+        emit("INTRO-DANGLING-SYMBOL", f"Abstract/Intro uses unbound symbol(s) ({'; '.join(dangling[:n4])}); define before use or move complexity bounds to §Method")
     if not intro_txt:
         return
     intro_prose = re.sub(r"\\begin\{(?:itemize|enumerate)\}.*?\\end\{(?:itemize|enumerate)\}", " ", _FLOAT_BLOCK_RE.sub(" ", intro_txt), flags=re.S)
     for idx, raw_p in enumerate(re.split(r"\n\s*\n", intro_prose), 1):
         p = raw_p.strip()
-        if len(p) < 120 or p.startswith("\\begin{"):
+        if len(p) < 120 or p.startswith("\\begin{") or (words := len(re.findall(r"[A-Za-z]{2,}", l2t(p)))) < 45:
             continue
-        if (words := len(re.findall(r"[A-Za-z]{2,}", l2t(p)))) < 45:
-            continue
-        pm_cnt = len(_INTRO_PREMATURE_MATH_RE.findall(p))
-        p_no_ref = re.sub(r"\\(?:ref|cref|Cref|autoref|eqref)\{[^}]+\}", "REF", p)
+        pm_cnt, p_no_ref = len(_INTRO_PREMATURE_MATH_RE.findall(p)), re.sub(r"\\(?:ref|cref|Cref|autoref|eqref)\{[^}]+\}", "REF", p)
         parens = [m.group(1).strip() for m in _PAGE1_PAREN_RE.finditer(p_no_ref)
                   if not _INTRO_BENIGN_PAREN_RE.search(m.group(1).strip()) and not _INTRO_PURE_CITE_PAREN_RE.fullmatch(m.group(1).strip())]
         zip_hits = sum(1 for pat in _INTRO_ZIP_PATTERNS if pat.search(p))
         if (pm_cnt >= 2 and (len(parens) >= 1 or zip_hits >= 1)) or (words >= 115 and zip_hits >= 2 and (pm_cnt >= 1 or len(parens) >= 1)) or (len(parens) >= 3 and words >= 100):
-            emit(
-                "INTRO-ZIP-ARCHIVE",
-                f"Intro P{idx} ({words}w) packs premature Method/rebuttal details "
-                f"(math={pm_cnt}, parens={len(parens)}, template={zip_hits}); "
-                "keep Intro to plain intuition and evict complexity/norm/prior-variant defenses to §Method/§Ablation",
-            )
+            emit("INTRO-ZIP-ARCHIVE",
+                 f"Intro P{idx} ({words}w) packs premature Method/rebuttal details (math={pm_cnt}, parens={len(parens)}, template={zip_hits}); "
+                 "keep Intro to plain intuition and evict complexity/norm/prior-variant defenses to §Method/§Ablation")
 
 
 def page1_density(text: str, *, strip_cites_fn: Callable[[str, str], str] | None = None) -> tuple[int, int]:
@@ -772,38 +720,30 @@ def format_outline_compact(payload: dict[str, Any], *, out_dir: Path | None = No
     f_blk, f_ev = int(payload.get("front_blocking_count") or 0), int(payload.get("front_eviction_count") or 0)
     ch_drop = int((fr.get("challenge") or {}).get("dropped_count") or 0) if isinstance(fr.get("challenge"), dict) else 0
     f_hdr = f" front_block={f_blk} front_evict={f_ev}" + (f" chal_drop={ch_drop}" if ch_drop else "") if fr else ""
-    lines = [
-        f"OUTLINE_DIGEST [{ok_lbl}{comp_s}] paras={len(ro)} flagged={payload.get('flagged_paragraphs', 0)} "
-        f"claims={len(cm)} drifted={payload.get('drifted_claim_count', 0)} "
-        f"unsupported={payload.get('unsupported_claim_count', 0)} prior_art={payload.get('prior_art_count', 0)}{f_hdr}"
-    ]
-    if ca.get("drifted_claim_ids"):
-        lines.append(f"  CLAIM_DRIFT: {ca['drifted_claim_ids']}")
-    if ca.get("missing_claim_ids"):
-        lines.append(f"  CLAIMS_OMITTED: {ca['missing_claim_ids']}")
-    if int(payload.get("lock_breach_count") or 0) > 0:
-        lines.append(f"  LOCK_BREACH={int(payload['lock_breach_count'])}")
     ov = payload.get("verdict") if isinstance(payload.get("verdict"), dict) else {}
-    if ov.get("top_structural_defect"):
-        lines.append(f"  TOP_DEFECT: {str(ov['top_structural_defect'])[:150]}")
-    if ov.get("laundering_risk") in ("medium", "high"):
-        lines.append(f"  LAUNDERING_RISK={ov['laundering_risk']} (polished text hides evidence/qualifier gap)")
     fv = fr.get("verdict") if isinstance(fr.get("verdict"), dict) else {}
-    if fv.get("zip_archive_risk") in ("medium", "high"):
-        lines.append(f"  FRONT_ZIP_RISK={fv['zip_archive_risk']}: {str(fv.get('top_front_friction') or '')[:120]}")
-    for u in (fr.get("undefined_forward_refs") or [])[:2]:
-        lines.append(f"  [FRONT/undef/{u.get('impact', 'block')}] {u.get('location', '?')}: {u.get('quote', '')[:50]} — {u.get('why_confusing', '')[:65]}")
-    for e in (fr.get("page1_evictions") or [])[:2]:
-        lines.append(f"  [FRONT/evict->{e.get('evict_to', 'method')}] {e.get('location', '?')}: {e.get('quote', '')[:60]}")
-    for row in [r for r in ro if isinstance(r, dict) and r.get("flag") != "ok"][:4]:
-        lines.append(f"  [OUTLINE/{row['flag']}] {row['section']}§P{row['para']}: {row['actual_argument'][:90]} -> {row['bridge_to_next'][:40]}")
-    for crow in (ca.get("unsupported_claims") or [])[:3]:
-        lines.append(f"  [CLAIM/{crow['verdict']}/{crow['grounding']}] {crow['claim_id']} ({crow['location']}): {crow['proposition'][:90]}")
+    n2, n3, n4, n20, n40, n50, n60, n65, n90, n120, n150 = 2, 3, 4, 20, 40, 50, 60, 65, 90, 120, 150
+    lines = [
+        f"OUTLINE_DIGEST [{ok_lbl}{comp_s}] paras={len(ro)} flagged={payload.get('flagged_paragraphs', 0)} claims={len(cm)} "
+        f"drifted={payload.get('drifted_claim_count', 0)} unsupported={payload.get('unsupported_claim_count', 0)} prior_art={payload.get('prior_art_count', 0)}{f_hdr}",
+        *([f"  CLAIM_DRIFT: {ca['drifted_claim_ids']}"] if ca.get("drifted_claim_ids") else []),
+        *([f"  CLAIMS_OMITTED: {ca['missing_claim_ids']}"] if ca.get("missing_claim_ids") else []),
+        *([f"  LOCK_BREACH={int(payload['lock_breach_count'])}"] if int(payload.get("lock_breach_count") or 0) > 0 else []),
+        *([f"  TOP_DEFECT: {str(ov['top_structural_defect'])[:n150]}"] if ov.get("top_structural_defect") else []),
+        *([f"  LAUNDERING_RISK={ov['laundering_risk']} (polished text hides evidence/qualifier gap)"] if ov.get("laundering_risk") in ("medium", "high") else []),
+        *([f"  FRONT_ZIP_RISK={fv['zip_archive_risk']}: {str(fv.get('top_front_friction') or '')[:n120]}"] if fv.get("zip_archive_risk") in ("medium", "high") else []),
+        *(f"  [FRONT/undef/{u.get('impact', 'block')}] {u.get('location', '?')}: {u.get('quote', '')[:n50]} — {u.get('why_confusing', '')[:n65]}"
+          for u in (fr.get("undefined_forward_refs") or [])[:n2]),
+        *(f"  [FRONT/evict->{e.get('evict_to', 'method')}] {e.get('location', '?')}: {e.get('quote', '')[:n60]}"
+          for e in (fr.get("page1_evictions") or [])[:n2]),
+        *(f"  [OUTLINE/{r['flag']}] {r['section']}§P{r['para']}: {r['actual_argument'][:n90]} -> {r['bridge_to_next'][:n40]}"
+          for r in [r for r in ro if isinstance(r, dict) and r.get("flag") != "ok"][:n4]),
+        *(f"  [CLAIM/{c['verdict']}/{c['grounding']}] {c['claim_id']} ({c['location']}): {c['proposition'][:n90]}"
+          for c in (ca.get("unsupported_claims") or [])[:n3]),
+    ]
     footer = f"FULL_REPORT: {out_dir}" if out_dir is not None else None
-    phys = [ln for row in lines for ln in (row.splitlines() or [""])][: (19 if footer else 20)]
-    if footer:
-        phys.append(footer)
-    return "\n".join(phys[:20]) + "\n"
+    phys = [ln for row in lines for ln in (row.splitlines() or [""])][: (19 if footer else n20)]
+    return "\n".join((phys + ([footer] if footer else []))[:n20]) + "\n"
 
 
 def load_advisor_spine(advisor_path: Path | None, option_idx: int = 1) -> dict[str, Any] | None:

@@ -21,20 +21,23 @@ from rds.solve import zero_to_one as zto  # noqa: E402
 
 
 def test_structural_signatures_en_zh_and_negation_guards() -> None:
-    s_en = can.extract_structural_signature("vanishing retention gate collapse in recurrent loop")
-    assert "state_decay_or_collapse" in s_en["families"]
-    s_zh = can.extract_structural_signature("崩溃恢复期间的非原子覆写导致状态失步")
-    assert "non_atomic_state_drift" in s_zh["families"]
-    s_cache = can.extract_structural_signature("warm cache residency bypasses cold memory lower bound")
-    assert "boundary_or_cache_bypass" in s_cache["families"]
-    s_obs = can.extract_structural_signature("局部可观与零空间导致混叠")
-    assert "observation_blind_spot" in s_obs["families"]
+    from rds.memory import ctx_sig as sig  # noqa: PLC0415
 
-    # Negation guards exclude negated clauses while preserving constructive avoid/non-atomic forms
-    assert "state_decay_or_collapse" not in can.extract_structural_signature("no state collapse observed")["families"]
-    assert "boundary_or_cache_bypass" not in can.extract_structural_signature("确认无泄漏，基线干净")["families"]
-    assert "observation_blind_spot" not in can.extract_structural_signature("not an observation blind spot")["families"]
-    assert "state_decay_or_collapse" in can.extract_structural_signature("avoid collapse of gate retention")["families"]
+    # PR #556 removed hardcoded ML FAMILY_TERMS; signatures use domain-agnostic motifs + negation-guarded tokens
+    s_en = can.extract_structural_signature("vanishing retention gate collapse in recurrent loop")
+    assert "collapse" in s_en["tokens"] and "retention" in s_en["tokens"]
+    assert all(f in sig.MOTIF_KINDS for f in s_en["families"] if f.startswith("motif:"))
+    s_zh = can.extract_structural_signature("崩溃恢复期间的非原子覆写导致状态失步")
+    assert s_zh["tokens"]
+    s_bnd = can.extract_structural_signature("bound x <= 1.0 yields invariant transform")
+    assert "motif:bound_or_invariant" in s_bnd["families"]
+
+    # Negation guards route negated clauses to negated_tokens while preserving constructive avoid forms
+    s_neg = can.extract_structural_signature("no state collapse observed")
+    assert "collapse" not in s_neg["tokens"] and "collapse" in s_neg["negated_tokens"]
+    s_neg_zh = can.extract_structural_signature("确认无泄漏，基线干净")
+    assert not any("泄漏" in t for t in s_neg_zh["tokens"])
+    assert "collapse" in can.extract_structural_signature("avoid collapse of gate retention")["tokens"]
 
 
 def test_cross_domain_analogy_exclude_project_duhem_quine_and_untrusted_redaction(tmp_path: Path) -> None:
@@ -354,13 +357,15 @@ def test_w3_p0_1_2_3_4_5_analogy_security_and_cache(tmp_path: Path) -> None:
 
 
 def test_w3_p1_1_2_3_negation_duhem_quine_and_catalog_json(tmp_path: Path) -> None:
-    # P1-1: contrastive clause splits & long word-count negation window
-    assert "state_decay_or_collapse" in can.extract_structural_signature("no decay but collapse")["families"]
-    assert "state_decay_or_collapse" in can.extract_structural_signature("无泄漏但有坍缩")["families"]
-    assert "boundary_or_cache_bypass" in can.extract_structural_signature("no leakage but cache bypass")["families"]
-    assert "state_decay_or_collapse" not in can.extract_structural_signature(
-        "without statistically significant recurrent collapse"
-    )["families"]
+    # P1-1: contrastive clause splits & long word-count negation window (domain-agnostic tokens/negated_tokens)
+    s_con = can.extract_structural_signature("no decay but collapse")
+    assert "collapse" in s_con["tokens"] and "decay" in s_con["negated_tokens"]
+    s_con_zh = can.extract_structural_signature("无泄漏但有坍缩")
+    assert any("坍缩" in t for t in s_con_zh["tokens"]) and not any("泄漏" in t for t in s_con_zh["tokens"])
+    s_b = can.extract_structural_signature("no leakage but cache bypass")
+    assert "bypass" in s_b["tokens"] and "leakage" in s_b["negated_tokens"]
+    s_long = can.extract_structural_signature("without statistically significant recurrent collapse")
+    assert "collapse" not in s_long["tokens"] and "collapse" in s_long["negated_tokens"]
 
     # P1-2: exact normalized equality preserves <, >, and negation cues
     g = cg.ContextGraph(tmp_path / "w3_p1_2")

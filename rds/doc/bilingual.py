@@ -4,24 +4,12 @@ Keeps EN `.tex` as sole source (`single_tex_source`), binds translatable spans b
 `.bib`-fingerprinted SHA-1 in `zh_cache.json`, preserves math/figures/tables/cites/labels verbatim,
 and compiles in an isolated ASCII sandbox.
 """
-
 from __future__ import annotations
-
-import difflib
-import hashlib
-import json
-import os
+import difflib, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
 from typing import Any
-
 from rds.doc import tex_parse
 from rds.kernel import fs as _fs
-
 _VERB_BLK_RE = re.compile(r"\\begin\{(verbatim\*?|Verbatim|lstlisting|minted)\}[\s\S]*?\\end\{\1\}")
 _VERB_INL_RE = re.compile(r"\\verb\*?(?P<vd>[^\sA-Za-z\r\n])[^\r\n]*?(?P=vd)")
 _VERB_ANY_RE = re.compile(_VERB_BLK_RE.pattern + "|" + _VERB_INL_RE.pattern)
@@ -71,12 +59,11 @@ _TEX_ESC = {
     "_": r"\_", "{": r"\{", "}": r"\}", "^": r"\textasciicircum{}", "~": r"\textasciitilde{}",
 }
 _THM_ENVS = frozenset({"theorem", "lemma", "proposition", "corollary", "definition", "remark", "assumption", "example", "proof"})
-_UNSAFE_MACROS = frozenset({
-    "baselinestretch", "headrulewidth", "footrulewidth", "rmdefault", "sfdefault", "ttdefault", "familydefault",
-    "encodingdefault", "thepage", "thesection", "thesubsection", "figurename", "tablename", "abstractname",
-    "refname", "bibname", "contentsname", "maketitle", "cite", "citep", "citet", "section", "subsection",
-    "subsubsection", "caption", "includegraphics",
-})
+_UNSAFE_MACROS = frozenset((
+    "baselinestretch headrulewidth footrulewidth rmdefault sfdefault ttdefault familydefault encodingdefault "
+    "thepage thesection thesubsection figurename tablename abstractname refname bibname contentsname maketitle "
+    "cite citep citet section subsection subsubsection caption includegraphics"
+).split())
 _PENDING_TAG = r"\erpend{[待译]}"
 _QUIET_TAG = r"\ergray{\textsf{\footnotesize [EN]}}\,"
 _REF_KEY_RE = re.compile(r"(?<!\\)\\(?:eq|c|C|auto|page)?ref\*?(?![A-Za-z@])\s*\{([^{}]+)\}")
@@ -104,11 +91,9 @@ _OPT_PKGS = (
 )
 _IMG_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".eps")
 
-
 def _is_safe_rel(ref: str) -> bool:
     s = ref.strip().strip('"').strip("'")
     return bool(s) and not re.match(r"^[A-Za-z]:", s) and not s.startswith(("/", "\\")) and not Path(s).is_absolute() and ".." not in Path(s).parts
-
 
 def _is_within(path: Path, roots: list[Path]) -> bool:
     try:
@@ -116,10 +101,7 @@ def _is_within(path: Path, roots: list[Path]) -> bool:
         return any(rp == (rr := r.resolve()) or rr in rp.parents for r in roots)
     except OSError:
         return False
-
-
 _is_link = _fs.is_reparse_or_link
-
 
 def _check_safe_output(dest: Path, protected: set[Path], *, must_stay_in: Path | None = None) -> None:
     if _is_link(dest) or (dest.parent.name == "_easyread" and _is_link(dest.parent)):
@@ -129,29 +111,20 @@ def _check_safe_output(dest: Path, protected: set[Path], *, must_stay_in: Path |
     if dest.resolve() in protected or (dest.exists() and any(p.exists() and os.path.samefile(dest, p) for p in protected)):
         raise ValueError(f"Refusing to overwrite protected input file: {dest}")
 
-
 def _mask_verb(text: str, rx: re.Pattern[str], tag: str) -> tuple[str, list[str]]:
     st: list[str] = []
     return rx.sub(lambda m: (st.append(m.group(0)) or f"@@{tag}{len(st) - 1}@@"), text), st
 
-
 def _unmask_verb(text: str, st: list[str], tag: str) -> str:
     return re.sub(rf"@@{tag}(\d+)@@", lambda m: st[int(m.group(1))], text) if st else text
 
-
 def _load_tex(
-    source: Path,
-    seen: set[Path] | None = None,
-    *,
-    root_dir: Path | None = None,
-    loaded: set[Path] | None = None,
-    missing_inputs: list[str] | None = None,
+    source: Path, seen: set[Path] | None = None, *, root_dir: Path | None = None, loaded: set[Path] | None = None, missing_inputs: list[str] | None = None,
 ) -> str:
     base = (root_dir or (source if source.is_dir() else source.parent)).resolve()
     if source.is_dir():
         texs = sorted(source.glob("*.tex"))
-        bad = next((p for p in texs if not _is_within(p, [base])), None)
-        if bad is not None:
+        if (bad := next((p for p in texs if not _is_within(p, [base])), None)) is not None:
             raise ValueError(f"Symlink escapes paper root: {bad}")
         return "\n\n".join(_load_tex(p, seen, root_dir=base, loaded=loaded, missing_inputs=missing_inputs) for p in texs if p.is_file())
     if not _is_within(source, [base]):
@@ -164,7 +137,6 @@ def _load_tex(
         if loaded is not None:
             loaded.add(rp)
         masked, vstash = _mask_verb(rp.read_text(encoding="utf-8-sig", errors="replace"), _LOAD_MASK_RE, "RDSVANY")
-
         def _repl(m: re.Match[str]) -> str:
             rel = (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
             if "#" in rel or "\\" in rel:
@@ -172,17 +144,14 @@ def _load_tex(
                     missing_inputs.append(rel or m.group(0))
                 return m.group(0)
             cands = (rp.parent / rel, rp.parent / f"{rel}.tex", base / rel, base / f"{rel}.tex")
-            hit = None if not _is_safe_rel(rel) else next((c for c in cands if _is_within(c, [base]) and c.is_file()), None)
-            if hit is not None:
+            if _is_safe_rel(rel) and (hit := next((c for c in cands if _is_within(c, [base]) and c.is_file()), None)) is not None:
                 return "\n" + _load_tex(hit, visited, root_dir=base, loaded=loaded, missing_inputs=missing_inputs) + "\n"
             if missing_inputs is not None:
                 missing_inputs.append(rel or m.group(0))
             return ""
-
         return _unmask_verb(_INPUT_RE.sub(_repl, tex_parse.strip_tex_comments(masked)), vstash, "RDSVANY")
     finally:
         visited.discard(rp)
-
 
 def discover_bilingual_sources(target: Path, *, zh_path: Path | None = None, en_path: Path | None = None) -> tuple[Path, Path | None, Path]:
     """Return `(paper_root, zh_source_or_None, en_source)`. English `.tex` is always authoritative."""
@@ -199,7 +168,6 @@ def discover_bilingual_sources(target: Path, *, zh_path: Path | None = None, en_
     pr = en.parent.parent if en.name in ("sections_en", "sections_zh") else en.parent
     return (root if (target.is_dir() and _is_within(en, [root])) else pr), zh_path, en
 
-
 def _load_bibs(en_tex: str, search_roots: list[Path], allowed_roots: list[Path], explicit_bib: Path | None = None) -> tuple[list[Path], dict[str, str]]:
     bibs: list[Path] = [explicit_bib.resolve()] if (explicit_bib and explicit_bib.is_file()) else []
     refs = [x.strip() for m in _BIB_CMD_RE.finditer(_VERB_BLK_RE.sub("", en_tex)) for x in m.group(1).split(",") if _is_safe_rel(x)]
@@ -207,15 +175,13 @@ def _load_bibs(en_tex: str, search_roots: list[Path], allowed_roots: list[Path],
     for c in cands:
         if _is_within(c, allowed_roots) and c.is_file() and (rc := c.resolve()) not in bibs:
             bibs.append(rc)
-    str_defs: dict[str, str] = {}
-    entries: list[tuple[str, str, str]] = []
+    str_defs, entries, n12 = {}, [], 12
     for bp in bibs:
         raw = bp.read_text(encoding="utf-8-sig", errors="replace")
         for m in re.finditer(r"@([A-Za-z]+)\s*([{(])", raw):
             et, op, pos = m.group(1).lower(), m.group(2), m.end() - 1
             if op == "{":
-                grp = tex_parse._group(raw, pos, "{")
-                inner = grp[0] if grp else None
+                inner = grp[0] if (grp := tex_parse._group(raw, pos, "{")) else None
             else:
                 d, i = 1, pos + 1
                 while i < len(raw) and d > 0:
@@ -230,15 +196,10 @@ def _load_bibs(en_tex: str, search_roots: list[Path], allowed_roots: list[Path],
             elif et not in ("comment", "preamble") and "," in inner and (k := inner.split(",", 1)[0].strip()):
                 entries.append((et, k, re.sub(r"\s+", " ", inner.split(",", 1)[1].strip())))
     sfp = "|".join(f"{k}={v}" for k, v in sorted(str_defs.items()))
-    return bibs, {k: hashlib.sha1((f"{et}|{b}" + (f"|STR:{sfp}" if sfp else "")).encode("utf-8")).hexdigest()[:12] for et, k, b in entries}
-
+    return bibs, {k: hashlib.sha1((f"{et}|{b}" + (f"|STR:{sfp}" if sfp else "")).encode("utf-8")).hexdigest()[:n12] for et, k, b in entries}
 
 def _extract_preamble_macros(pre: str) -> tuple[dict[str, str], dict[str, str], list[str], list[str]]:
-    m0: dict[str, str] = {}
-    m1: dict[str, str] = {}
-    defs: list[str] = []
-    tikz: list[str] = []
-    guard = 0
+    m0, m1, defs, tikz, guard = {}, {}, [], [], 0
     for m in _MACRO_DECL_RE.finditer(pre):
         if m.start() < guard:
             continue
@@ -279,7 +240,6 @@ def _extract_preamble_macros(pre: str) -> tuple[dict[str, str], dict[str, str], 
             tikz.append(pre[m.start() : guard])
     return m0, m1, defs, tikz
 
-
 def _expand_macros(text: str, m0: dict[str, str], m1: dict[str, str]) -> str:
     budget, seen = max(65_536, len(text) * 8), {text}
     specs = [
@@ -300,12 +260,10 @@ def _expand_macros(text: str, m0: dict[str, str], m1: dict[str, str]) -> str:
         seen.add(text)
     return text
 
-
 def _block_hash(raw_en: str, *, bib_map: dict[str, str] | None = None, m0: dict[str, str] | None = None, m1: dict[str, str] | None = None) -> str:
-    m0, m1 = m0 or {}, m1 or {}
+    m0, m1, n12 = m0 or {}, m1 or {}, 12
     exp = _expand_macros(raw_en, m0, m1)
-    norm = re.sub(r"\s+", " ", exp.strip())
-    all_m = {**m0, **m1}
+    norm, all_m = re.sub(r"\s+", " ", exp.strip()), {**m0, **m1}
     if all_m:
         used = {n for n in all_m if re.search(rf"\\{re.escape(n)}(?![A-Za-z])", raw_en)}
         frontier = list(used)
@@ -316,18 +274,15 @@ def _block_hash(raw_en: str, *, bib_map: dict[str, str] | None = None, m0: dict[
                     used.add(n)
                     frontier.append(n)
         if used:
-            norm += "||MAC:" + hashlib.sha1("|".join(f"{n}={all_m[n]}" for n in sorted(used)).encode("utf-8")).hexdigest()[:12]
+            norm += "||MAC:" + hashlib.sha1("|".join(f"{n}={all_m[n]}" for n in sorted(used)).encode("utf-8")).hexdigest()[:n12]
     if bib_map and (cited := sorted({k for k in tex_parse.cite_keys(exp) if k in bib_map})):
         norm += "||BIB:" + ",".join(f"{k}={bib_map[k]}" for k in cited)
-    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
-
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:n12]
 
 def _is_safe_math(span: str) -> bool:
-    if _DANGEROUS_TEX_RE.search(span) or re.search(r"(?<!\\)(?:\\\\)*%", span):
+    if _DANGEROUS_TEX_RE.search(span) or re.search(r"(?<!\\)(?:\\\\)*%", span) or ("\\begin{" not in span and re.search(r"(?<!\\)(?:\\\\)*&", span)):
         return False
-    if "\\begin{" not in span and re.search(r"(?<!\\)(?:\\\\)*&", span):
-        return False
-    d, i = 0, 0
+    d = i = 0
     while i < len(span):
         if span[i] == "\\":
             i += 2
@@ -338,14 +293,11 @@ def _is_safe_math(span: str) -> bool:
         i += 1
     return d == 0
 
-
 def _sanitize_zh_tex(text: str, *, safe_macros: set[str] | frozenset[str] = frozenset(), allow_markup: bool = True, _stash: list[str] | None = None) -> str:
     top, stash = (_stash is None), ([] if _stash is None else _stash)
-
     def _hold(tok: str) -> str:
         stash.append(tok)
         return f"\x01ST{len(stash) - 1}\x02"
-
     src = text.replace("\x01", "").replace("\x02", "") if top else text
     work = _SAFE_MATH_RE.sub(lambda m: _hold(m.group(0)) if _is_safe_math(m.group(0)) else m.group(0), src)
     work = _SAFE_REF_RE.sub(lambda m: _hold(m.group(0)), work)
@@ -369,7 +321,6 @@ def _sanitize_zh_tex(text: str, *, safe_macros: set[str] | frozenset[str] = froz
         work = re.sub(r"\x01ST(\d+)\x02", lambda m: stash[int(m.group(1))], work)
     return work
 
-
 def _peel_structural(text: str, s: int, e: int) -> tuple[int, int] | None:
     while mt := re.search(r"\S(?:[\s\S]*\S)?", text[s:e]):
         s, e = s + mt.start(), s + mt.end()
@@ -381,49 +332,37 @@ def _peel_structural(text: str, s: int, e: int) -> tuple[int, int] | None:
             return (s, e) if re.search(r"[A-Za-z]{2,}|[\u4e00-\u9fff]", _STRUCT_TOK_RE.sub("", text[s:e])) else None
     return None
 
-
 def _scan_region(text: str, start: int, end: int, state: dict[str, int], *, kind_hint: str = "para") -> list[dict[str, Any]]:
-    spans: list[dict[str, Any]] = []
-    pos = gap_s = start
-
-    def _trim(a: int, b: int) -> tuple[int, int] | None:
-        mt = re.search(r"\S(?:[\s\S]*\S)?", text[a:b])
-        return (a + mt.start(), a + mt.end()) if mt else None
-
+    spans, pos, gap_s = [], start, start
+    _trim = lambda a, b: ((a + mt.start(), a + mt.end()) if (mt := re.search(r"\S(?:[\s\S]*\S)?", text[a:b])) else None)
     def _emit_gap(gs: int, ge: int) -> None:
         cur = gs
         for sep in [*re.finditer(r"\n[ \t]*\n+", text[gs:ge]), None]:
             if p := _peel_structural(text, cur, (gs + sep.start()) if sep else ge):
                 spans.append({"start": p[0], "end": p[1], "kind": kind_hint, "raw": text[p[0] : p[1]], "fmt": "block"})
             cur = (gs + sep.end()) if sep else ge
-
     while pos < end and (m := _SCAN_RE.search(text, pos, end)):
         if m.group("vblk"):
             _emit_gap(gap_s, m.start())
             pos = gap_s = m.end()
         elif m.group("math"):
             closer = r"\]" if m.group("math") == r"\[" else "$$"
-            stop = re.search(r"(?<!\\)(?:\\\\)*" + re.escape(closer), text[m.end() : end])
-            if not stop:
+            if not (stop := re.search(r"(?<!\\)(?:\\\\)*" + re.escape(closer), text[m.end() : end])):
                 pos = m.end()
                 continue
             _emit_gap(gap_s, m.start("math"))
             pos = gap_s = m.end() + stop.end()
         elif m.group("sec"):
             _emit_gap(gap_s, m.start())
-            sp = tex_parse.brace_span(text, tex_parse._skip_options(text, m.end()))
-            if not sp:
+            if not (sp := tex_parse.brace_span(text, tex_parse._skip_options(text, m.end()))):
                 pos = gap_s = m.end()
                 continue
             is_par = m.group("sec") == "paragraph"
-            if not is_par:
-                state["sec"] += 1
+            state["sec"] += int(not is_par)
             if tr := _trim(sp[0], sp[1]):
                 extra = {} if is_par else {"cmd_start": m.start(), "cmd": text[m.start() : m.end()], "cmd_end": sp[2]}
-                spans.append({
-                    "start": tr[0], "end": tr[1], "kind": "paragraph" if is_par else f"section_{state['sec']}",
-                    "raw": text[tr[0] : tr[1]], "fmt": "paragraph" if is_par else "heading", **extra,
-                })
+                spans.append({"start": tr[0], "end": tr[1], "kind": "paragraph" if is_par else f"section_{state['sec']}",
+                              "raw": text[tr[0] : tr[1]], "fmt": "paragraph" if is_par else "heading", **extra})
             pos = gap_s = sp[2]
         else:
             env, base, depth, ee = m.group("env"), m.group("env").rstrip("*").lower(), 1, None
@@ -432,15 +371,11 @@ def _scan_region(text: str, start: int, end: int, state: dict[str, int], *, kind
                 if depth == 0:
                     ee = (m.end() + em.start(), m.end() + em.end())
                     break
-            if not ee:
-                pos = m.end()
-                continue
             gtxt = text[gap_s : m.start()]
-            if (
-                len(re.findall(r"(?<!\\)(?:\\\\)*\$(?!\$)", gtxt)) % 2 == 1
-                or len(re.findall(r"(?<!\\)(?:\\\\)*\\\(", gtxt)) > len(re.findall(r"(?<!\\)(?:\\\\)*\\\)", gtxt))
+            if not ee or len(re.findall(r"(?<!\\)(?:\\\\)*\$(?!\$)", gtxt)) % 2 == 1 or (
+                len(re.findall(r"(?<!\\)(?:\\\\)*\\\(", gtxt)) > len(re.findall(r"(?<!\\)(?:\\\\)*\\\)", gtxt))
             ):
-                pos = ee[1]
+                pos = ee[1] if ee else m.end()
                 continue
             _emit_gap(gap_s, m.start())
             in_s, in_e, full_e = m.end(), ee[0], ee[1]
@@ -457,10 +392,8 @@ def _scan_region(text: str, start: int, end: int, state: dict[str, int], *, kind
             elif base in ("itemize", "enumerate", "description"):
                 ld, starts = 0, []
                 for im in re.finditer(r"\\(begin|end)\{[^}]+\}|\\item(?![A-Za-z@])", text[in_s:in_e]):
-                    if im.group(1) == "begin":
-                        ld += 1
-                    elif im.group(1) == "end":
-                        ld = max(0, ld - 1)
+                    if im.group(1):
+                        ld = ld + 1 if im.group(1) == "begin" else max(0, ld - 1)
                     elif ld == 0:
                         starts.append((in_s + im.start(), tex_parse._skip_options(text, in_s + im.end())))
                 for idx, (_, bs) in enumerate(starts):
@@ -470,7 +403,6 @@ def _scan_region(text: str, start: int, end: int, state: dict[str, int], *, kind
             pos = gap_s = full_e
     _emit_gap(gap_s, end)
     return spans
-
 
 def _strip_icml_front(body: str, meta: dict[str, str]) -> str:
     while m := re.search(r"\\twocolumn(?![A-Za-z@])", body):
@@ -484,17 +416,14 @@ def _strip_icml_front(body: str, meta: dict[str, str]) -> str:
         else:
             body = body[: m.start()] + body[m.end() :]
     body = re.sub(r"\\begin\{icmlauthorlist\}[\s\S]*?\\end\{icmlauthorlist\}", "", body)
-    icml_cmds = (
-        ("icmltitle", 1), ("icmlsetsymbol", 2), ("icmlaffiliation", 2),
-        ("icmlcorrespondingauthor", 2), ("icmlkeywords", 1), ("icmltitlerunning", 1), ("printAffiliationsAndNotice", 1),
-    )
+    icml_cmds = (("icmltitle", 1), ("icmlsetsymbol", 2), ("icmlaffiliation", 2), ("icmlcorrespondingauthor", 2),
+                 ("icmlkeywords", 1), ("icmltitlerunning", 1), ("printAffiliationsAndNotice", 1))
     for cmd, n in icml_cmds:
         while m := re.search(rf"\\{cmd}(?![A-Za-z@])", body):
             if cmd == "icmltitle" and not meta["title"] and (sp := tex_parse.brace_span(body, tex_parse._skip_options(body, m.end()))):
                 meta["title"] = body[sp[0] : sp[1]].strip()
             body = body[: m.start()] + body[tex_parse._skip_args(body, m.end(), n) :]
     return body
-
 
 def _parse_document(en_tex: str, *, bib_map: dict[str, str]) -> dict[str, Any]:
     masked, verb_stash = _mask_verb(en_tex, _VERB_BLK_RE, "RDSVBLK")
@@ -507,9 +436,7 @@ def _parse_document(en_tex: str, *, bib_map: dict[str, str]) -> dict[str, Any]:
     body = _strip_icml_front(body, meta)
     for cmd in meta:
         for in_body, src in ((False, preamble), (True, body)):
-            cm = re.search(rf"\\{cmd}\*?(?![A-Za-z@])", src)
-            sp = tex_parse.brace_span(src, tex_parse._skip_options(src, cm.end())) if cm else None
-            if cm and sp:
+            if (cm := re.search(rf"\\{cmd}\*?(?![A-Za-z@])", src)) and (sp := tex_parse.brace_span(src, tex_parse._skip_options(src, cm.end()))):
                 meta[cmd] = src[sp[0] : sp[1]].strip()
                 if in_body:
                     body = body[: cm.start()] + body[sp[2] :]
@@ -522,12 +449,10 @@ def _parse_document(en_tex: str, *, bib_map: dict[str, str]) -> dict[str, Any]:
         "has_begin_document": bool(md), "is_biblatex": bool(re.search(r"\\(?:addbibresource|printbibliography)\b", mall)),
     }
 
-
 def collect_translatable_units(en_doc: dict[str, Any]) -> list[dict[str, str]]:
     bm, m0, m1 = en_doc.get("bib_map"), en_doc.get("m0") or {}, en_doc.get("m1") or {}
     items = ([("title", en_doc["title_raw"])] if en_doc.get("title_raw") else []) + [(s["kind"], s["raw"]) for s in en_doc.get("spans") or []]
     return [{"hash": _block_hash(raw, bib_map=bm, m0=m0, m1=m1), "kind": k, "en": _expand_macros(raw, m0, m1)} for k, raw in items]
-
 
 def _load_zh_cache(cache_path: Path, *, strict: bool = False) -> dict[str, dict[str, str]]:
     if not cache_path.is_file():
@@ -542,11 +467,9 @@ def _load_zh_cache(cache_path: Path, *, strict: bool = False) -> dict[str, dict[
             raise ValueError(f"Malformed zh_cache.json ({cache_path}): {exc}") from exc
         return {}
 
-
 def _cache_zh_value(cache: dict[str, Any], h: str) -> str:
     ent = cache.get(h)
     return str(ent.get("zh") or "").strip() if isinstance(ent, dict) else (str(ent).strip() if isinstance(ent, str) else "")
-
 
 def _format_span(raw_en: str, zh_raw: str | None, fmt: str, *, bilingual: bool, safe_macros: set[str], quiet_pending: bool = False) -> str:
     if not zh_raw:
@@ -556,23 +479,19 @@ def _format_span(raw_en: str, zh_raw: str | None, fmt: str, *, bilingual: bool, 
     if not bilingual:
         return zh
     en = _LABEL_RE.sub("", raw_en).strip()
-    if fmt == "title":
-        return rf"{zh}\\[0.3em]{{\large\normalfont\ergray{{{en}}}}}"
-    if fmt == "heading":
-        return rf"{zh}\texorpdfstring{{\ {{\small\normalfont\ergray{{({en})}}}}}}{{}}"
-    if fmt == "paragraph":
-        return rf"{zh}\ {{\small\normalfont\ergray{{({en})}}}}"
-    if fmt == "caption":
-        return rf"{zh}\ {{\footnotesize\ergray{{({en})}}}}"
-    return f"{zh}\n\\begin{{easyreaden}}\n{en}\n\\end{{easyreaden}}"
-
+    tmpls = {
+        "title": rf"{zh}\\[0.3em]{{\large\normalfont\ergray{{{en}}}}}",
+        "heading": rf"{zh}\texorpdfstring{{\ {{\small\normalfont\ergray{{({en})}}}}}}{{}}",
+        "paragraph": rf"{zh}\ {{\small\normalfont\ergray{{({en})}}}}",
+        "caption": rf"{zh}\ {{\footnotesize\ergray{{({en})}}}}",
+    }
+    return tmpls.get(fmt, f"{zh}\n\\begin{{easyreaden}}\n{en}\n\\end{{easyreaden}}")
 
 def _rewrite_floats_and_images(
     tex: str, *, search_roots: list[Path], allowed_roots: list[Path], stage_dir: Path | None, verb_stash: list[str], found_assets: set[Path] | None = None
 ) -> tuple[str, int]:
     work = re.sub(r"\\twocolumn(?![A-Za-z@])", "", re.sub(r"\\(begin|end)\{(figure|table)\*\}", r"\\\1{\2}", tex))
     missing, idx = 0, 0
-
     def _img_repl(m: re.Match[str]) -> str:
         nonlocal missing, idx
         opts, ref = (m.group(1) or "").strip(), m.group(2).strip().strip('"').strip("'")
@@ -598,15 +517,12 @@ def _rewrite_floats_and_images(
             shutil.copy2(chosen, dst)
             return f"\\includegraphics[{opts}]{{assets/{dst.name}}}"
         return f"\\includegraphics[{opts}]{{{ref}}}"
-
     return _unmask_verb(_IMG_CMD_RE.sub(_img_repl, work), verb_stash, "RDSVBLK"), missing
-
 
 def _render_easyread_tex(
     en_doc: dict[str, Any], *, cache: dict[str, dict[str, str]], title_override: str = "", bilingual: bool = False, quiet_pending: bool = False, bib_files: list[Path] = ()
 ) -> tuple[str, dict[str, int]]:
     bm, m0, m1, sm, translated, pending = en_doc["bib_map"], en_doc["m0"], en_doc["m1"], set(en_doc["m0"]), 0, 0
-
     def _lookup(raw_en: str) -> str | None:
         nonlocal translated, pending
         zh = _cache_zh_value(cache, _block_hash(raw_en, bib_map=bm, m0=m0, m1=m1))
@@ -615,7 +531,6 @@ def _render_easyread_tex(
         else:
             pending += 1
         return zh or None
-
     t_raw = en_doc["title_raw"]
     t_tex = (
         _sanitize_zh_tex(title_override, safe_macros=sm, allow_markup=False) if title_override
@@ -655,15 +570,13 @@ def _render_easyread_tex(
     ]
     return "\n".join(lines), {"sections": en_doc["counts"]["sec"], "figures": en_doc["counts"]["figure"], "tables": en_doc["counts"]["table"], "translated": translated, "pending": pending}
 
-
 def _extract_tex_error(log_path: Path, fallback: str) -> str:
+    n1200 = 1200
     for txt in (log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "", fallback):
         lines = txt.splitlines()
-        idx = next((i for i, ln in enumerate(lines) if ln.startswith("!")), None)
-        if idx is not None:
+        if (idx := next((i for i, ln in enumerate(lines) if ln.startswith("!")), None)) is not None:
             return "\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 12)])
-    return fallback[-1200:]
-
+    return fallback[-n1200:]
 
 def _compile_in_sandbox(
     tex_src: str, *, search_roots: list[Path], allowed_roots: list[Path], bib_files: list[Path], is_biblatex: bool, verb_stash: list[str], out_pdf: Path
@@ -687,18 +600,16 @@ def _compile_in_sandbox(
             else:
                 staged = re.sub(r"\\bibliography(?![A-Za-z@])\s*\{[^{}]*\}", rf"\\bibliography{{{','.join(sb)}}}", staged)
         (work / "paper.tex").write_text(staged, encoding="utf-8")
-
         def _run(cmd: list[str]) -> tuple[int, str]:
             try:
                 r = subprocess.run(cmd, cwd=td, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
                 return r.returncode, (r.stdout or r.stderr)
             except subprocess.TimeoutExpired:
                 return 124, f"{cmd[0]} timed out after 120s"
-
         xe = ["xelatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "paper.tex"]
-        r1 = _run(xe)
-        if r1[0] != 0:
-            return False, r1[1] if r1[0] == 124 else _extract_tex_error(work / "paper.log", r1[1])
+        _fail_xe = lambda r: r[1] if r[0] == 124 else _extract_tex_error(work / "paper.log", r[1])
+        if (r1 := _run(xe))[0] != 0:
+            return False, _fail_xe(r1)
         aux = (work / "paper.aux").read_text(encoding="utf-8", errors="replace") if (work / "paper.aux").is_file() else ""
         bib_tool = "biber" if (is_biblatex and (work / "paper.bcf").is_file()) else ("bibtex" if ((not is_biblatex) and r"\bibdata" in aux and r"\citation" in aux) else None)
         if bib_tool:
@@ -706,13 +617,11 @@ def _compile_in_sandbox(
                 return False, f"Missing .bib file referenced by bibliography ({bib_tool} cannot resolve citations)"
             if shutil.which(bib_tool) is None:
                 return False, f"{bib_tool} not found on PATH (required to resolve citations)"
-            br = _run([bib_tool, "paper"])
-            if br[0] != 0:
+            if (br := _run([bib_tool, "paper"]))[0] != 0:
                 return False, f"{bib_tool} failed (rc={br[0]}): {br[1][-800:]}"
         for _ in range(2 if bib_tool else 1):
-            rn = _run(xe)
-            if rn[0] != 0:
-                return False, rn[1] if rn[0] == 124 else _extract_tex_error(work / "paper.log", rn[1])
+            if (rn := _run(xe))[0] != 0:
+                return False, _fail_xe(rn)
         if not (work / "paper.pdf").is_file() or (work / "paper.pdf").stat().st_size == 0:
             return False, "xelatex exited 0 but paper.pdf was not created"
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
@@ -725,7 +634,6 @@ def _compile_in_sandbox(
             Path(tmp).unlink(missing_ok=True)
             raise
         return True, ""
-
 
 def _load_project(en_source: Path, *, paper_root: Path | None = None, bib_path: Path | None = None) -> dict[str, Any]:
     root = (paper_root or (en_source if en_source.is_dir() else en_source.parent)).resolve()
@@ -745,7 +653,6 @@ def _load_project(en_source: Path, *, paper_root: Path | None = None, bib_path: 
         "search": list(dict.fromkeys([p for p in (root, en_source.parent, *gp_dirs, root / "figures", root / "figs", root / "images") if p.exists()])),
     }
 
-
 def _auth_root_in(d: Path, en_res: Path, *, include_latex: bool = False) -> Path | None:
     if (cfg_c := tex_parse.resolve_cfg_main_tex(d)) is not None and _is_within(cfg_c, [d]):
         return cfg_c
@@ -763,7 +670,6 @@ def _auth_root_in(d: Path, en_res: Path, *, include_latex: bool = False) -> Path
             if en_res in loaded or (en_res.parent != d.resolve() and _INPUT_RE.search(tex_parse.strip_tex_comments(raw))):
                 return p.resolve()
     return None
-
 
 def _check_zh_integrity(en_src: str, zh: str) -> str | None:
     z, e = _VERB_ANY_RE.sub("", zh), _VERB_ANY_RE.sub("", en_src)
@@ -784,7 +690,6 @@ def _check_zh_integrity(en_src: str, zh: str) -> str | None:
     )
     return f"dropped ref keys: {','.join(miss_r)}" if miss_r else None
 
-
 def _parse_zh_input(src: Path) -> list[dict[str, str]]:
     if src.is_dir() or src.suffix.lower() == ".md":
         items: list[dict[str, str]] = []
@@ -792,45 +697,40 @@ def _parse_zh_input(src: Path) -> list[dict[str, str]]:
             txt = fp.read_text(encoding="utf-8-sig")
             ms = list(_MD_BLK_RE.finditer(txt))
             for i, m in enumerate(ms):
-                body = re.sub(r"<!--[\s\S]*?-->", "", txt[m.end() : (ms[i + 1].start() if i + 1 < len(ms) else len(txt))]).strip()
-                if body:
+                if body := re.sub(r"<!--[\s\S]*?-->", "", txt[m.end() : (ms[i + 1].start() if i + 1 < len(ms) else len(txt))]).strip():
                     items.append({"hash": m.group(1), "kind": m.group(2), "zh": body})
         return items
     raw = json.loads(src.read_text(encoding="utf-8-sig"))
     if isinstance(raw, list):
         return raw
-    if isinstance(raw, dict) and isinstance(raw.get("pending"), list):
-        return raw["pending"]
     if isinstance(raw, dict):
+        if isinstance(raw.get("pending"), list):
+            return raw["pending"]
         src_map = raw["blocks"] if isinstance(raw.get("blocks"), dict) else raw
         return [{"hash": k, "zh": v.get("zh") if isinstance(v, dict) else (v if isinstance(v, str) else "")} for k, v in src_map.items()]
     return []
 
-
 def _export_pending_out(
     dest: Path, pending: list[dict[str, str]], cache: dict[str, Any], live_h: set[str], cache_p: Path, chunk_chars: int, protected: set[Path]
 ) -> str | None:
+    n600 = 600
     stale = [
-        (str(v.get("en") or v.get("en_preview") or "")[:600], _cache_zh_value(cache, h))
+        (str(v.get("en") or v.get("en_preview") or "")[:n600], _cache_zh_value(cache, h))
         for h, v in cache.items()
         if h not in live_h and isinstance(v, dict) and _cache_zh_value(cache, h) and (v.get("en") or v.get("en_preview"))
     ]
     for u in pending:
-        if stale and (se := u["en"][:600]):
+        if stale and (se := u["en"][:n600]):
             best = max(((difflib.SequenceMatcher(None, se, oe).ratio(), ozh) for oe, ozh in stale if 0.5 <= len(se) / max(1, len(oe)) <= 2.0), default=(0.0, ""))
             if best[0] >= 0.75:
                 u["fuzzy_zh"] = best[1]
     is_dir = (str(dest) != "-") and (dest.is_dir() or (chunk_chars > 0) or (not dest.exists() and dest.suffix == ""))
     if is_dir or (str(dest) != "-" and dest.suffix.lower() == ".md"):
-        def _fmt(blks: list[dict[str, str]]) -> str:
-            out_b = [
-                f"<!-- RDS_BLOCK hash={u['hash']} kind={u['kind']} -->\n"
-                + (f"<!-- FUZZY_ZH: {u['fuzzy_zh'].replace('-->', '-- >').replace(chr(10), ' ')} -->\n" if u.get("fuzzy_zh") else "")
-                + u["en"]
-                for u in blks
-            ]
-            return "\n\n".join(out_b) + ("\n" if blks else "")
-
+        _fmt = lambda blks: "\n\n".join(
+            f"<!-- RDS_BLOCK hash={u['hash']} kind={u['kind']} -->\n"
+            + (f"<!-- FUZZY_ZH: {u['fuzzy_zh'].replace('-->', '-- >').replace(chr(10), ' ')} -->\n" if u.get("fuzzy_zh") else "") + u["en"]
+            for u in blks
+        ) + ("\n" if blks else "")
         if not is_dir:
             _check_safe_output(dest, protected)
             _fs.atomic_write_text(dest, _fmt(pending))
@@ -855,7 +755,6 @@ def _export_pending_out(
     _check_safe_output(dest, protected)
     _fs.atomic_write_text(dest, txt)
     return None
-
 
 def build_easyread_pdf(
     en_source: Path, *, out_pdf: Path | None = None, out_dir: Path | None = None, paper_root: Path | None = None,
@@ -893,7 +792,6 @@ def build_easyread_pdf(
         **({"error": err} if err else {}),
     }
 
-
 def run_cli(
     target: Path, *, en: Path | None = None, bib: Path | None = None, cache: Path | None = None,
     apply_zh: Path | None = None, export_pending: Path | None = None, prune_cache: bool = False,
@@ -921,7 +819,7 @@ def run_cli(
                     raise ValueError(f"Refusing --prune-cache on non-authoritative source {en_src.name} (authoritative root: {ar})")
     if apply_zh is not None:
         _check_safe_output(cache_p, protected, must_stay_in=cscope)
-        zcache, is_md_in = _load_zh_cache(cache_p, strict=True), (apply_zh.is_dir() or apply_zh.suffix.lower() == ".md")
+        zcache, is_md_in, n600 = _load_zh_cache(cache_p, strict=True), (apply_zh.is_dir() or apply_zh.suffix.lower() == ".md"), 600
         for it in _parse_zh_input(apply_zh):
             if not isinstance(it, dict):
                 rejected.append({"hash": "", "reason": "non-dict item"})
@@ -931,12 +829,11 @@ def run_cli(
                 continue
             if h not in en_by_hash:
                 rejected.append({"hash": h, "reason": "unknown hash"})
-                continue
-            en_snip = en_by_hash[h]
-            if err := _check_zh_integrity(en_snip, zh):
+            elif err := _check_zh_integrity(en_by_hash[h], zh):
                 rejected.append({"hash": h, "reason": err})
-                continue
-            zcache[h] = {"zh": zh, **({"en": en_snip[:600]} if en_snip else {})}
+            else:
+                en_snip = en_by_hash[h]
+                zcache[h] = {"zh": zh, **({"en": en_snip[:n600]} if en_snip else {})}
         _check_safe_output(cache_p, protected, must_stay_in=cscope)
         _fs.atomic_write_json(cache_p, {"schema": "rds_bilingual_cache_v1", "blocks": zcache})
     if export_pending is not None:
@@ -961,20 +858,29 @@ def run_cli(
         res["rejected_translations"] = rejected
     return (0 if res["ok"] else 2), res
 
-
 def main(argv: list[str] | None = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="bilingual_html", description="Build bilingual / Chinese easy-read PDF.")
     ap.add_argument("target", nargs="?", type=Path, default=Path("."))
-    for flg in ("--en", "--bib", "--cache", "--apply-zh", "--export-pending", "--out", "--out-dir", "--emit-tex"): ap.add_argument(flg, type=Path, default=None)
-    ap.add_argument("--prune-cache", action="store_true"); ap.add_argument("--chunk-chars", type=int, default=0)
-    ap.add_argument("--title", default=""); ap.add_argument("--bilingual", action="store_true")
-    ap.add_argument("--quiet-pending", action="store_true"); ap.add_argument("--no-pdf", "--no-compile", dest="compile_pdf", action="store_false")
-    ap.add_argument("--json", action="store_true")
+    for flg in ("--en", "--bib", "--cache", "--apply-zh", "--export-pending", "--out", "--out-dir", "--emit-tex"):
+        ap.add_argument(flg, type=Path, default=None)
+    for flg in ("--prune-cache", "--bilingual", "--quiet-pending", "--json"):
+        ap.add_argument(flg, action="store_true")
+    ap.add_argument("--chunk-chars", type=int, default=0)
+    ap.add_argument("--title", default="")
+    ap.add_argument("--no-pdf", "--no-compile", dest="compile_pdf", action="store_false")
     args = ap.parse_args(argv)
-    try: rc, payload = run_cli(args.target, en=args.en, bib=args.bib, cache=args.cache, apply_zh=args.apply_zh, export_pending=args.export_pending, prune_cache=args.prune_cache, chunk_chars=args.chunk_chars, out=args.out, out_dir=args.out_dir, title=args.title, bilingual=args.bilingual, quiet_pending=args.quiet_pending, compile_pdf=args.compile_pdf, emit_tex=args.emit_tex)
+    _cli_keys = (
+        "en", "bib", "cache", "apply_zh", "export_pending", "prune_cache", "chunk_chars",
+        "out", "out_dir", "title", "bilingual", "quiet_pending", "compile_pdf", "emit_tex",
+    )
+    kw = {k: getattr(args, k) for k in _cli_keys}
+    try:
+        rc, payload = run_cli(args.target, **kw)
     except (OSError, ValueError) as exc:
-        print(f"bilingual_html: {exc}", file=sys.stderr); return 2
+        print(f"bilingual_html: {exc}", file=sys.stderr)
+        return 2
     if rej := payload.get("rejected_translations"):
         print("bilingual_html: rejected " + "; ".join(f"{r.get('hash')}: {r.get('reason')}" for r in rej), file=sys.stderr)
-    print(json.dumps(payload, ensure_ascii=False, indent=2)); return int(rc)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return int(rc)

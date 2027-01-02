@@ -111,145 +111,67 @@ def cmd_review(cli: Any, rest: list[str]) -> int:
 
 
 def cmd_ask(cli: Any, rest: list[str]) -> int:
-    if not rest or rest[0] in ("-h", "--help"):
-        print(
-            'Usage: rds ask [--fast|--no-fast] [--model M] [--effort E] [--pure] [--context f1,f2] '
-            '[--write p1,p2] [--protect p1,p2] [--verify "cmd"] [--repo DIR] [--timeout SEC] '
-            '[--allow-dirty] [--json] "<prompt>"'
-        )
-        return 0
-    opts: dict[str, str] = {}
-    writes, protects, contexts, prompt_parts, bflags = [], [], [], [], set()
-    val_flags = {
-        "-m": "model", "--model": "model", "--effort": "effort", "--out": "out",
-        "--verify": "verify", "--repo": "repo", "--timeout": "timeout",
-        "--idle-timeout": "idle_timeout",
-        "--max-context-file-chars": "max_context_file_chars",
-        "--max-context-chars": "max_context_chars",
-        "--measured-ms": "measured_ms", "--floor-ms": "floor_ms",
-        "--floor-spec": "floor_spec", "--failure-log": "failure_log", "--diff-file": "diff_file",
-    }
-    bool_flags = {
-        "--allow-dirty", "--pure", "--no-browse", "--json", "--strict-context",
-        "--enforce-tier-guardrails", "--fast", "--no-fast", "--adversary", "--dry-run",
-    }
-    retired_flags = {"--thread", "--async", "--purpose", "--handoff", "--max-turns"}
-    list_flags = {"--write", "--protect", "--context"}
-    all_flags = set(val_flags) | bool_flags | retired_flags | list_flags | {"--"}
-
-    def _store_opt(flag_key: str, val: str) -> None:
-        if flag_key in val_flags:
-            opts[val_flags[flag_key]] = val
-        elif flag_key == "--write":
-            writes.extend(p.strip() for p in val.split(",") if p.strip())
-        elif flag_key == "--protect":
-            protects.extend(p.strip() for p in val.split(",") if p.strip())
-        else:
-            contexts.append(val)
-
-    i = 0
+    """Thin `--adversary` preprocessor delegating all dispatch parsing to `rds.compute.dispatch.cmd_ask`."""
+    if hasattr(cli, "ensure_hooks_registered"):
+        cli.ensure_hooks_registered()
+    disp = cli._load_domain("rds.compute.dispatch")
+    ask_fn = getattr(disp, "cmd_ask", None) or _state.DEFAULT_REGISTRAR.get_hook("dispatch_cmd_ask")
+    ws_fn = getattr(getattr(cli, "rds_workspace", _ws), "discover_workspace", _ws.discover_workspace)
+    if "--adversary" not in rest:
+        return int(ask_fn(rest, main_fn=disp.main, workspace_fn=ws_fn) or 0)
+    adv_vals = {"--measured-ms": "measured_ms", "--floor-ms": "floor_ms", "--floor-spec": "floor_spec", "--failure-log": "failure_log", "--diff-file": "diff_file"}
+    opts, fwd, dry_run, want_json, i = {}, [], False, False, 0
     while i < len(rest):
         tok = rest[i]
-        if tok == "--":
-            prompt_parts.extend(rest[i + 1 :])
-            break
-        if tok in val_flags or tok in list_flags:
-            if i + 1 >= len(rest) or rest[i + 1] in all_flags or rest[i + 1].startswith("--"):
-                print(f"rds ask: {tok} requires a value", file=sys.stderr)
-                return 2
-            _store_opt(tok, rest[i + 1])
-            i += 2
-        elif tok.startswith("--") and "=" in tok and tok.split("=", 1)[0] in (set(val_flags) | list_flags):
-            k, v = tok.split("=", 1)
-            if not v:
+        if tok == "--adversary":
+            i += 1
+        elif tok == "--dry-run":
+            dry_run, i = True, i + 1
+        elif tok in ("--write", "--context") or tok.startswith(("--write=", "--context=")):
+            msg = "strictly read-only and cannot be combined with --write" if tok.startswith("--write") else "zero-history and cannot be combined with --context"
+            print(f"rds ask: --adversary is {msg}", file=sys.stderr)
+            return 2
+        elif tok in adv_vals or (tok.startswith("--") and "=" in tok and tok.split("=", 1)[0] in adv_vals):
+            k, v = tok.split("=", 1) if "=" in tok else (tok, rest[i + 1] if i + 1 < len(rest) else "")
+            if not v or v.startswith("--"):
                 print(f"rds ask: {k} requires a value", file=sys.stderr)
                 return 2
-            _store_opt(k, v)
-            i += 1
-        elif tok in bool_flags:
-            bflags.add(tok)
-            i += 1
-        elif (fk := tok.split("=", 1)[0] if tok.startswith("--") else tok) in retired_flags:
-            print(f"rds ask: {fk} was retired; use `rds swarm` for multi-turn or one-shot `rds ask`.", file=sys.stderr)
-            return 2
-        elif tok.startswith("-") and len(tok) > 1:
-            print(f"rds ask: unknown option {tok!r} (pass `--` before prompt text starting with `-`)", file=sys.stderr)
-            return 2
+            opts[adv_vals[k]] = v
+            i += 1 if "=" in tok else 2
         else:
-            prompt_parts.append(tok)
+            if tok == "--json":
+                want_json = True
+            if tok == "--repo" and i + 1 < len(rest):
+                opts["repo"] = rest[i + 1]
+            elif tok.startswith("--repo="):
+                opts["repo"] = tok.split("=", 1)[1]
+            fwd.append(tok)
             i += 1
-
-    if "--fast" in bflags and "--no-fast" in bflags:
-        print("rds ask: --fast and --no-fast are mutually exclusive", file=sys.stderr)
-        return 2
-    pure_mode = bool(bflags & {"--pure", "--no-browse"})
-    if pure_mode and writes:
-        print("rds ask: --pure cannot be combined with --write", file=sys.stderr)
-        return 2
-    if "--adversary" in bflags:
-        if writes:
-            print("rds ask: --adversary is strictly read-only and cannot be combined with --write", file=sys.stderr)
-            return 2
-        if contexts:
-            print("rds ask: --adversary is zero-history and cannot be combined with --context", file=sys.stderr)
-            return 2
-        repo_root = Path(_ws.discover_workspace(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
-        disc = cli._load_domain("rds.solve.discipline")
-        try:
-            diff_txt = disc.collect_repo_diff(repo_root, diff_file=(Path(opts["diff_file"]) if "diff_file" in opts else None))
-            if ("measured_ms" in opts) != ("floor_ms" in opts):
-                raise ValueError("ADVERSARY_REQUIRES_BOTH_MEASURED_AND_FLOOR_MS")
-            ratio = (
-                disc._req_finite(float(opts["measured_ms"]), "measured_ms", positive=True)
-                / disc._req_finite(float(opts["floor_ms"]), "floor_ms", positive=True)
-                if "measured_ms" in opts
-                else None
-            )
-            flog = Path(opts["failure_log"]).expanduser().read_text(encoding="utf-8-sig", errors="replace") if "failure_log" in opts else ""
-            pkt = disc.build_adversary_packet(diff_text=diff_txt, measured_ratio=ratio, floor_spec=opts.get("floor_spec", ""), failure_log=flog)
-        except (ValueError, OSError) as exc:
-            print(f"rds ask --adversary: {exc}", file=sys.stderr)
-            return 2
-        if "--dry-run" in bflags:
-            print(json.dumps(pkt, ensure_ascii=False, indent=2) if "--json" in bflags else pkt["prompt"])
-            return 0
-        prompt_text, pure_mode = pkt["prompt"], True
-    else:
-        prompt_text = " ".join(prompt_parts).strip()
-        if not prompt_text:
-            print("rds ask: missing prompt text", file=sys.stderr)
-            return 2
-
-    repo_root = Path(_ws.discover_workspace(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
-    disp = cli._load_domain("rds.compute.dispatch")
-    if contexts:
-        contexts = disp.resolve_context_tokens(repo_root, contexts)
-    td = Path(tempfile.mkdtemp(prefix="rds_ask_"))
+    repo_root = Path(ws_fn(Path(opts["repo"]) if "repo" in opts else None)["project_root"])
+    disc = cli._load_domain("rds.solve.discipline")
     try:
-        (td / "prompt.md").write_text(prompt_text + "\n", encoding="utf-8")
-        argv = ["--repo", str(repo_root), "--task-id", f"ask-{td.name[-6:]}", "--prompt-file", str(td / "prompt.md"), "--sandbox", "workspace-write" if writes else "read-only"]
-        for w in writes:
-            argv.extend(["--allow", w])
-        for p in protects:
-            argv.extend(["--protect", p])
-        for c in contexts:
-            argv.extend(["--context", c])
-        for flag_on, flag_nm in (
-            (pure_mode, "--pure"), ("--strict-context" in bflags, "--strict-context"),
-            ("--enforce-tier-guardrails" in bflags, "--enforce-tier-guardrails"),
-            ("--allow-dirty" in bflags, "--allow-dirty"), ("--json" in bflags, "--json"),
-            ("--fast" in bflags, "--fast"), ("--no-fast" in bflags, "--no-fast"),
-        ):
-            if flag_on:
-                argv.append(flag_nm)
-        for key, flag in (
-            ("model", "--model"), ("effort", "--effort"), ("out", "--out"), ("verify", "--verify-cmd"),
-            ("timeout", "--timeout"), ("idle_timeout", "--idle-timeout"),
-            ("max_context_file_chars", "--max-context-file-chars"), ("max_context_chars", "--max-context-chars"),
-        ):
-            if opts.get(key) not in (None, ""):
-                argv.extend([flag, opts[key]])
-        return disp.main(argv)
+        diff_txt = disc.collect_repo_diff(repo_root, diff_file=(Path(opts["diff_file"]) if "diff_file" in opts else None))
+        if ("measured_ms" in opts) != ("floor_ms" in opts):
+            raise ValueError("ADVERSARY_REQUIRES_BOTH_MEASURED_AND_FLOOR_MS")
+        ratio = (
+            disc._req_finite(float(opts["measured_ms"]), "measured_ms", positive=True)
+            / disc._req_finite(float(opts["floor_ms"]), "floor_ms", positive=True)
+            if "measured_ms" in opts
+            else None
+        )
+        flog = Path(opts["failure_log"]).expanduser().read_text(encoding="utf-8-sig", errors="replace") if "failure_log" in opts else ""
+        pkt = disc.build_adversary_packet(diff_text=diff_txt, measured_ratio=ratio, floor_spec=opts.get("floor_spec", ""), failure_log=flog)
+    except (ValueError, OSError) as exc:
+        print(f"rds ask --adversary: {exc}", file=sys.stderr)
+        return 2
+    if dry_run:
+        print(json.dumps(pkt, ensure_ascii=False, indent=2) if want_json else pkt["prompt"])
+        return 0
+    td = Path(tempfile.mkdtemp(prefix="rds_adv_"))
+    try:
+        pf = td / "adversary_prompt.md"
+        pf.write_text(pkt["prompt"], encoding="utf-8")
+        return int(ask_fn(["--pure", "--prompt-file", str(pf), *fwd], main_fn=disp.main, workspace_fn=ws_fn) or 0)
     finally:
         shutil.rmtree(td, ignore_errors=True)
 

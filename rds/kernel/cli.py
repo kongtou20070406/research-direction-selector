@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
 
@@ -116,16 +120,159 @@ def _default_build_graph_wake(project_root: Path, *, max_tokens: int = 450, max_
     return ""
 
 
+def _find_local_graph_dir(repo_root: Path) -> Path | None:
+    base = Path(repo_root).expanduser()
+    for sub in ("context_graph", "graph"):
+        cand = base / ".rds" / sub
+        if (cand / "nodes.jsonl").is_file():
+            return cand
+    return None
+
+
+def _exec_env_sha(cwd: Path) -> str:
+    raw = f"{sys.version_info[:3]}|{sys.platform}|{Path(cwd).expanduser().resolve()}"
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
 def _default_ingest_code_diff(**code_diff: Any) -> Any:
-    gdir = Path(str(code_diff.get("repo_root") or "")).expanduser() / ".rds" / "graph"
-    if not (gdir / "nodes.jsonl").is_file():
+    gdir = _find_local_graph_dir(Path(str(code_diff.get("repo_root") or "")))
+    if gdir is None:
         return None
     tid, dsha = str(code_diff.get("task_id") or "worker"), str(code_diff.get("diff_sha256") or "")[:12]
     payload = {"kind": "code_diff", **code_diff}
     raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-    return _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False).add_node(
-        logical_id=(f"code_diff:{tid}:{dsha}" if dsha else f"code_diff:{tid}"), payload=payload, raw_bytes=raw, tags=("code_diff", "rds_ask"),
-    )
+    g = _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False)
+    try:
+        return g.add_node(
+            logical_id=(f"code_diff:{tid}:{dsha}" if dsha else f"code_diff:{tid}"),
+            payload=payload, raw_bytes=raw, tags=("code_diff", "rds_ask"),
+        )
+    finally:
+        g.close()
+
+
+def _default_record_exec_act(
+    repo_root: Path, *, op: str, cmd: str = "", code_sha: str = "", inputs: Sequence[str] = (),
+    outputs: Sequence[str] = (), exit_code: int = 0, wall_ms: float = 0.0, parent_ids: Sequence[str] = (),
+    model: str = "", harness: str = "", metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    gdir = _find_local_graph_dir(repo_root)
+    if gdir is None:
+        return {"ok": False, "skipped": "no_local_graph"}
+    g = _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False)
+    try:
+        proj = Path(repo_root).expanduser().resolve().name or "global"
+        op_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(op or "exec")).strip("_")[:32] or "exec"
+        valid_parents = [str(p) for p in dict.fromkeys(parent_ids) if p and g.get_node(str(p)) is not None]
+        payload: dict[str, Any] = {
+            "kind": "act", "schema": "rds.act.v1", "op": str(op or "exec")[:64], "cmd": str(cmd or "")[:240],
+            "code_sha": str(code_sha or "")[:40], "env_sha": _exec_env_sha(repo_root),
+            "inputs": [str(x)[:160] for x in inputs if str(x)][:16],
+            "outputs": [str(x)[:160] for x in outputs if str(x)][:16],
+            "exit": int(exit_code), "wall_ms": round(float(wall_ms or 0.0), 2), "parent_ids": valid_parents,
+            "model": str(model or "")[:80], "harness": str(harness or "")[:40],
+            "status": "pass" if int(exit_code) == 0 else "open", "project": proj,
+            "text": f"act({op_slug} rc={int(exit_code)}) {str(cmd or '')[:80]}".strip(),
+            **({"metrics": dict(metrics)} if isinstance(metrics, dict) and metrics else {}),
+        }
+        dig = hashlib.sha256(f"{code_sha}:{cmd}:{exit_code}:{time.time_ns()}".encode("utf-8")).hexdigest()[:12]
+        wired = 0
+        with g.batch():
+            nd = g.add_node(
+                logical_id=f"act:{proj}:{op_slug}:{dig}", payload=payload,
+                tags=("act", "exec_trace", f"op:{op_slug}", f"project:{proj}"),
+            )
+            for pid in valid_parents:
+                g.add_edge(nd.id, pid, "used", role="depends_on")
+                wired += 1
+        return {"ok": True, "act_id": nd.id, "graph_root": str(gdir), "edges_wired": wired}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"}
+    finally:
+        g.close()
+
+
+def _default_on_verify_outcome(
+    repo_root: Path, *, task_id: str, verify_cmd: str, verify_ok: bool, verify_tail: str = "",
+) -> dict[str, Any]:
+    if os.environ.get("RDS_DISABLE_AUTO_STRIKE", "").strip().lower() in ("1", "true", "yes"):
+        return {}
+    cmd_clean = str(verify_cmd or "").strip()
+    if not cmd_clean:
+        return {}
+    root = Path(repo_root).expanduser().resolve()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task_id or "task")).strip("_")[:32] or "task"
+    bid = f"{slug}:{hashlib.sha256(cmd_clean.encode('utf-8')).hexdigest()[:8]}"
+    try:
+        disc = _load_domain("rds.solve.discipline")
+        if not verify_ok:
+            strike = disc.record_attempt(
+                root, bottleneck_id=bid, attempt_kind="local_patch", resolved=False,
+                summary=f"verify_failed: {str(verify_tail or '')[:120]}",
+            )
+            diff_txt = disc.collect_repo_diff(root)
+            crutches = disc.scan_diff_crutches(diff_txt)
+            out: dict[str, Any] = {"bottleneck_id": bid, "strike": strike, "crutches": crutches}
+            if strike.get("locked_out"):
+                out["adversary_packet"] = disc.build_adversary_packet(diff_text=diff_txt, failure_log=verify_tail)
+            return out
+        lk = disc.check_lockout(root, bid)
+        if lk.get("locked_out"):
+            return {"bottleneck_id": bid, "strike": lk}
+        if int(lk.get("streak") or 0) > 0:
+            st = disc.record_attempt(root, bottleneck_id=bid, attempt_kind="local_patch", resolved=True, summary="verify_passed")
+            return {"bottleneck_id": bid, "strike": st}
+        return {}
+    except Exception as exc:
+        return {"bottleneck_id": bid, "error": f"{type(exc).__name__}:{exc}"}
+
+
+def _default_on_swarm_turn_complete(
+    *, project_root: Path, workdir: Path, worker: dict[str, Any], res: dict[str, Any],
+    ver: dict[str, Any], parsed: dict[str, Any], verify_cmd: str = "", write_enabled: bool = False,
+) -> dict[str, Any]:
+    out, wname, code_sha = {}, str(worker.get("worker_name") or "worker"), ""
+    win_kw = {"creationflags": _fs.WIN_NO_WINDOW} if os.name == "nt" else {}
+    try:
+        gp = subprocess.run(
+            ["git", "-C", str(workdir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=5, shell=False, check=False, **win_kw,
+        )
+        code_sha = gp.stdout.strip()[:40] if gp.returncode == 0 else ""
+    except OSError:
+        pass
+    diff_id, changed = "", list(parsed.get("artifact_paths") or [])
+    if write_enabled and res.get("ok") and ver.get("status") != "failed" and changed:
+        try:
+            nd = _default_ingest_code_diff(
+                repo_root=str(project_root), task_id=wname, changed_files=changed, commit_sha=code_sha,
+                diff_sha256=hashlib.sha256(",".join(sorted(changed)).encode("utf-8")).hexdigest(),
+                model=str(res.get("model") or ""), harness=str(res.get("harness") or ""),
+                verify_status=str(ver.get("status") or ""), verify_ok=(ver.get("status") == "passed"),
+            )
+            diff_id = str(getattr(nd, "id", "") or "")
+        except Exception as exc:
+            out["code_diff_error"] = f"{type(exc).__name__}:{exc}"
+    if diff_id:
+        out["code_diff_id"] = diff_id
+    if verify_cmd and ver.get("status") in ("passed", "failed"):
+        v_ok = ver.get("status") == "passed"
+        out["exec_act"] = _default_record_exec_act(
+            project_root, op="swarm.verify", cmd=verify_cmd, code_sha=code_sha, inputs=changed,
+            outputs=[str(worker.get("last_output_path") or "")], exit_code=(0 if v_ok else int(ver.get("returncode") or 1)),
+            wall_ms=float(res.get("elapsed_sec") or 0.0) * 1000.0, parent_ids=([diff_id] if diff_id else ()),
+            model=str(res.get("model") or ""), harness=str(res.get("harness") or ""),
+            metrics=(ver.get("metrics") if isinstance(ver.get("metrics"), dict) else None),
+        )
+        out["discipline"] = _default_on_verify_outcome(
+            workdir, task_id=wname, verify_cmd=verify_cmd, verify_ok=v_ok, verify_tail=str(ver.get("stderr_tail") or ""),
+        )
+    reply_txt = str(res.get("text") or "")
+    if extra_ctx := (parsed.get("ctx_lines") or []):
+        reply_txt = reply_txt + "\n```ctx\n" + "\n".join(str(x) for x in extra_ctx if str(x).strip()) + "\n```"
+    if reply_txt.strip():
+        out["ctx_capture"] = _default_capture_ctx_fences(project_root, reply_txt, apply=(bool(res.get("ok")) and write_enabled))
+    return out
 
 
 def _default_capture_ctx_fences(repo_root: Path, reply_text: str, *, apply: bool = False) -> dict[str, Any]:
@@ -133,32 +280,36 @@ def _default_capture_ctx_fences(repo_root: Path, reply_text: str, *, apply: bool
     blocks = cln.extract_ctx_fences(reply_text)
     if not blocks or not apply:
         return {"proposals": blocks, "captured": [], "errors": []}
-    for sub in ("context_graph", "graph"):
-        gdir = Path(repo_root).expanduser() / ".rds" / sub
-        if (gdir / "nodes.jsonl").is_file():
+    gdir = _find_local_graph_dir(repo_root)
+    if gdir is not None:
+        try:
+            parsed_blocks = [(b, cln.parse_ctx_lines(b)) for b in blocks]
+            safe_blocks = [
+                b for b, items in parsed_blocks
+                if items and all(not it["supports"] and not it["refutes"] and it["status"] not in ("pass", "refuted") for it in items)
+            ]
+            if not safe_blocks:
+                return {"proposals": blocks, "captured": [], "errors": []}
+            g = _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False)
             try:
-                parsed_blocks = [(b, cln.parse_ctx_lines(b)) for b in blocks]
-                safe_blocks = [b for b, items in parsed_blocks if items and all(not it["supports"] and not it["refutes"] and it["status"] not in ("pass", "refuted") for it in items)]
-                if not safe_blocks:
-                    return {"proposals": blocks, "captured": [], "errors": []}
-                g = _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False)
                 return {"proposals": blocks, "captured": [cln.apply_ctx_lines(g, "\n".join(safe_blocks), project=Path(repo_root).name)], "errors": []}
-            except Exception as exc:
-                return {"proposals": blocks, "captured": [], "errors": [f"{type(exc).__name__}:{exc}"]}
+            finally:
+                g.close()
+        except Exception as exc:
+            return {"proposals": blocks, "captured": [], "errors": [f"{type(exc).__name__}:{exc}"]}
     return {"proposals": blocks, "captured": [], "errors": []}
 
 
 def _default_build_worker_ctx_hint(repo_root: Path, task_query: str = "") -> str:
-    for sub in ("context_graph", "graph"):
-        gdir = Path(repo_root).expanduser() / ".rds" / sub
-        if (gdir / "nodes.jsonl").is_file():
-            g = _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False, read_only=True)
-            try:
-                pk = _load_domain("rds.memory.ctx_lenses").compile_working_context_pack(g, task=task_query[:120], budget=180)
-                if body := str(pk.get("rendered") or "").strip():
-                    return f"Context graph (`rds.ctx_line.v1`; optionally emit a ```ctx block referencing @<id8> handles):\n{body}"
-            finally:
-                g.close()
+    gdir = _find_local_graph_dir(repo_root)
+    if gdir is not None:
+        g = _load_domain("rds.memory.ctx_graph").ContextGraph(gdir, auto_init=False, read_only=True)
+        try:
+            pk = _load_domain("rds.memory.ctx_lenses").compile_working_context_pack(g, task=task_query[:120], budget=180)
+            if body := str(pk.get("rendered") or "").strip():
+                return f"Context graph (`rds.ctx_line.v1`; optionally emit a ```ctx block referencing @<id8> handles):\n{body}"
+        finally:
+            g.close()
     return ""
 
 
@@ -170,10 +321,14 @@ def ensure_hooks_registered() -> None:
         ("is_auditable_human_relpath", lambda *a, **kw: _load_domain("rds.doc.audit_prose").is_auditable_human_relpath(*a, **kw)),
         ("tracekb_worker_runner", _default_tracekb_worker_runner),
         ("dispatch_worker", lambda *a, **kw: _load_domain("rds.compute.dispatch").dispatch_worker(*a, **kw)),
+        ("dispatch_cmd_ask", lambda *a, **kw: importlib.import_module("rds.compute.dispatch").cmd_ask(*a, **kw)),
         ("issue_artifact_receipt", lambda *a, **kw: _load_domain("rds.doc.paper_basis").issue_artifact_receipt(*a, **kw)),
         ("call_reviewer_json", lambda *a, **kw: _load_domain("rds.doc.review_core").call_reviewer_json(*a, **kw)),
         ("scan_upstream_drift", lambda *a, **kw: _load_domain("rds.solve.audit").scan_upstream_drift(*a, **kw)),
         ("ingest_code_diff", _default_ingest_code_diff),
+        ("record_exec_act", _default_record_exec_act),
+        ("on_verify_outcome", _default_on_verify_outcome),
+        ("on_swarm_turn_complete", _default_on_swarm_turn_complete),
         ("capture_ctx_fences", _default_capture_ctx_fences),
         ("build_worker_ctx_hint", _default_build_worker_ctx_hint),
         ("build_graph_wake", _default_build_graph_wake),
@@ -301,8 +456,10 @@ def _cmd_kb(rest: list[str]) -> int:
 
 def _cmd_sync(rest: list[str] | None = None) -> int:
     if rest and _is_help(rest):
-        print("Usage: rds sync  (auto-upgrades local profile and syncs skills)")
+        print("Usage: rds sync [--install-hooks [--client all|agy|claude|codex|pi] [--dry-run] [--json]]")
         return 0
+    if rest and ("--install-hooks" in rest or rest[0] in ("install-hooks", "status", "link", "hook", "pre-sync", "auto-upgrade", "sync-copies")):
+        return _sync.main(list(rest))
     _sync.auto_upgrade_local_profile()
     if shutil.which("magpie"):
         subprocess.run(["magpie", "library", "sync"], check=False)

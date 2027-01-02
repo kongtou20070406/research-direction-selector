@@ -7,6 +7,8 @@
  */
 
 import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -389,6 +391,66 @@ function spawnRdsCli(args: string[], signal?: AbortSignal): Promise<string> {
 	});
 }
 
+function hasLocalContextGraph(cwd: string): boolean {
+	for (const sub of ["context_graph", "graph"]) {
+		try {
+			if (fs.existsSync(path.join(cwd, ".rds", sub, "nodes.jsonl"))) return true;
+		} catch {
+			// ignore unreadable paths
+		}
+	}
+	return false;
+}
+
+function spawnRdsPipe(args: string[], stdinText: string | null, timeoutMs: number): Promise<string> {
+	return new Promise((resolve) => {
+		const isWin = process.platform === "win32";
+		const exe = isWin ? process.env.ComSpec || "cmd.exe" : "rds";
+		const argv = isWin ? ["/d", "/s", "/c", "rds", ...args] : args;
+		const child = spawn(exe, argv, {
+			shell: false,
+			windowsHide: true,
+			stdio: [stdinText !== null ? "pipe" : "ignore", "pipe", "ignore"],
+		});
+		let stdout = "";
+		const timer = setTimeout(() => {
+			try {
+				child.kill();
+			} catch {
+				// ignore kill race
+			}
+			resolve("");
+		}, timeoutMs);
+		child.stdout?.on("data", (chunk) => {
+			stdout += chunk.toString("utf8");
+			if (stdout.length > 64_000) child.kill();
+		});
+		child.on("error", () => {
+			clearTimeout(timer);
+			resolve("");
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve(code === 0 ? stdout.trim() : "");
+		});
+		if (stdinText !== null && child.stdin) {
+			child.stdin.write(stdinText, "utf8");
+			child.stdin.end();
+		}
+	});
+}
+
+function extractCtxBlocks(text: string): string[] {
+	const out: string[] = [];
+	const re = /^[ \t]*(`{3,}|~{3,})[ \t]*ctx[ \t]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*$/gim;
+	let m: RegExpExecArray | null;
+	while ((m = re.exec(text)) !== null) {
+		const body = (m[2] || "").trim();
+		if (body) out.push(body);
+	}
+	return out;
+}
+
 export default function registerSwarm(pi: ExtensionAPI): void {
 	for (const def of TOOL_DEFS) {
 		pi.registerTool({
@@ -418,4 +480,48 @@ export default function registerSwarm(pi: ExtensionAPI): void {
 			ctx.ui.notify(result || "ok", "info");
 		},
 	});
+
+	// Zero-load-I/O context graph wake + ```ctx auto-capture hooks (guarded for mock ExtensionAPI).
+	const piAny = pi as unknown as { on?: (event: string, fn: (...a: unknown[]) => unknown) => void };
+	if (typeof piAny.on === "function") {
+		let woke = false;
+		piAny.on("before_agent_start", async (event: unknown, ctx: unknown) => {
+			if (woke) return;
+			woke = true;
+			const cwd = String((ctx as { cwd?: string } | undefined)?.cwd || process.cwd());
+			if (!hasLocalContextGraph(cwd)) return;
+			const wakeTxt = await spawnRdsPipe(["memory", "wake", "--client", "pi", "--format", "text", "--root", cwd], null, 3000);
+			if (!wakeTxt) return;
+			const curPrompt = String((event as { systemPrompt?: string } | undefined)?.systemPrompt || "");
+			return { systemPrompt: curPrompt ? `${curPrompt}\n\n${wakeTxt}` : wakeTxt };
+		});
+		piAny.on("agent_end", async (event: unknown, ctx: unknown) => {
+			const cwd = String((ctx as { cwd?: string } | undefined)?.cwd || process.cwd());
+			if (!hasLocalContextGraph(cwd)) return;
+			const msgs = ((event as { messages?: Array<{ role?: string; content?: unknown }> } | undefined)?.messages || []) as Array<{
+				role?: string;
+				content?: unknown;
+			}>;
+			let lastText = "";
+			for (let i = msgs.length - 1; i >= 0; i--) {
+				if (msgs[i]?.role !== "assistant") continue;
+				const content = msgs[i].content;
+				if (typeof content === "string") {
+					lastText = content;
+					break;
+				}
+				if (Array.isArray(content)) {
+					lastText = content
+						.filter((p): p is { type?: string; text?: string } => Boolean(p && typeof p === "object"))
+						.map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : ""))
+						.join("\n");
+					if (lastText.trim()) break;
+				}
+			}
+			const blocks = extractCtxBlocks(lastText);
+			if (blocks.length > 0) {
+				await spawnRdsPipe(["memory", "graph", "apply", "-"], `${blocks.join("\n")}\n`, 4000);
+			}
+		});
+	}
 }
