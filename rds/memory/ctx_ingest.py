@@ -663,3 +663,119 @@ def ingest_obelisk_sessions(graph: _cg.ContextGraph, sessions: Iterable[dict[str
         "sessions_ingested": ingested, "shared_assumptions_linked": shared_total,
         "nodes_created": n_after - n_before, "edges_created": e_after - e_before, "errors": errors,
     }
+
+
+def _add_edge_once(graph: _cg.ContextGraph, src: str, dst: str, kind: str, *, role: str) -> bool:
+    """Append edge only if `(src, dst, kind, role)` does not already exist in `graph`."""
+    if graph.find_edges(src=src, dst=dst, kind=kind, role=role):
+        return False
+    graph.add_edge(src, dst, kind, role=role)
+    return True
+
+
+def _is_programme_node(node: _cg.Node | None) -> bool:
+    if node is None:
+        return False
+    p = node.payload if isinstance(node.payload, dict) else {}
+    return str(p.get("kind") or "").strip().lower() == "programme" or ("programme" in node.tags)
+
+
+def record_structured_item(
+    graph: _cg.ContextGraph, *, kind: str, text: str, status: str, project: str,
+    assumptions: Sequence[str] = (), evidence_items: Sequence[tuple[str, str, Any]] = (),
+    source_url: str = "", programme_ref: str = "", exact_id_only: bool = False,
+) -> dict[str, Any]:
+    """Atomically record a structured research item with zero-trust external isolation and idempotent edges."""
+    is_ext = bool(source_url)
+    proj_slug = _slug(project)
+    rec_lid = f"rec:{proj_slug}:{kind}:{_sha16(text)}"
+    asm_clean = [str(a).strip() for a in assumptions if str(a).strip()]
+    asm_specs: list[tuple[str, str, str, tuple[str, ...]]] = []
+    if not is_ext:
+        for raw_a in asm_clean:
+            ckey, _ = _norm_assumption_key(raw_a)
+            if ckey:
+                asm_specs.append((f"asm_shared:{ckey}", raw_a, ckey, ("assumption", "shared_assumption")))
+            else:
+                asm_specs.append((f"asm:{_slug(raw_a)[:28]}:{_sha16(raw_a.casefold())[:8]}", raw_a, "", ("assumption",)))
+    ev_keys = [f"{ek}:{val}" if ek == "node" else f"file:{meta[1]}" for ek, val, meta in evidence_items]
+    fp_obj = {
+        "kind": kind, "text": text, "status": status, "project": project,
+        "assumptions": sorted(asm_clean) if is_ext else sorted(s[0] for s in asm_specs),
+        "evidence": sorted(ev_keys), "source_url": source_url, "untrusted": is_ext,
+    }
+    fp = hashlib.sha256(json.dumps(fp_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+    skipped_refs: list[str] = []
+    with graph.batch():
+        asm_ids: list[str] = []
+        for alid, atext, ckey, atags in asm_specs:
+            prev_a = graph.get_nodes_by_logical_id(alid)
+            if prev_a:
+                asm_ids.append(prev_a[-1].id)
+            else:
+                apay = {"kind": "assumption", "project": project, "text": atext, "statement": atext, "status": "unverified", "canonical_key": ckey}
+                asm_ids.append(graph.add_node(logical_id=alid, payload=apay, tags=atags).id)
+        ev_ids: list[str] = []
+        for ek, val, meta in evidence_items:
+            if ek == "node":
+                if graph.get_node(val) is not None:
+                    ev_ids.append(val)
+                elif not exact_id_only and meta and graph.get_nodes_by_logical_id(str(meta)):
+                    ev_ids.append(graph.get_nodes_by_logical_id(str(meta))[-1].id)
+                else:
+                    skipped_refs.append(f"evidence:{val}")
+            else:
+                raw_ev, ev_sha = meta
+                bref = graph.store_blob(raw_ev)
+                elid = f"ev_file:{ev_sha[:16]}"
+                prev_e = graph.get_nodes_by_logical_id(elid)
+                if prev_e and prev_e[-1].blob_ref == bref:
+                    ev_ids.append(prev_e[-1].id)
+                else:
+                    epay = {"kind": "evidence_file", "project": project, "file_name": val, "raw_sha256": ev_sha, "bytes": len(raw_ev)}
+                    ev_ids.append(graph.add_node(logical_id=elid, media_type="application/octet-stream", blob_ref=bref, payload=epay, tags=("evidence", "evidence_file")).id)
+        existing = graph.get_nodes_by_logical_id(rec_lid)
+        latest = existing[-1] if existing else None
+        if latest is not None and latest.attrs.get("record_fp") == fp and bool((latest.payload or {}).get("untrusted_data", False)) == is_ext:
+            rec_node, reused = latest, True
+            version = int(latest.attrs.get("record_version") or 1)
+        else:
+            version = (int(latest.attrs.get("record_version") or 1) + 1) if latest is not None else 1
+            payload: dict[str, Any] = {"kind": kind, "project": project, "text": text, "statement": text, "status": status}
+            tags: list[str] = [kind, "recorded", f"project:{project}"]
+            if is_ext:
+                payload.update(uri=source_url, untrusted_data=True, external_status="EXTERNAL_CLAIM", external_assumptions=list(asm_clean))
+                tags.append("external_link")
+            else:
+                payload["assumptions"] = list(asm_clean)
+            raw_b = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+            attrs: dict[str, Any] = {"record_fp": fp, "record_version": version}
+            if latest is not None:
+                attrs["previous_node_id"] = latest.id
+            rec_node = graph.add_node(logical_id=rec_lid, payload=payload, raw_bytes=raw_b, tags=tuple(dict.fromkeys(tags)), attrs=attrs)
+            reused = False
+            if latest is not None:
+                _add_edge_once(graph, rec_node.id, latest.id, "derived_from", role="revision")
+        edges_wired = 0
+        for aid in dict.fromkeys(asm_ids):
+            if _add_edge_once(graph, rec_node.id, aid, "used", role="assumption"):
+                edges_wired += 1
+        for eid in dict.fromkeys(ev_ids):
+            if _add_edge_once(graph, rec_node.id, eid, "derived_from", role="evidence"):
+                edges_wired += 1
+        prog_wired = ""
+        if programme_ref and not is_ext:
+            pnd = graph.get_node(programme_ref)
+            if pnd is not None and _is_programme_node(pnd):
+                prole = "hard_core" if kind == "hard_core" else "member"
+                if _add_edge_once(graph, pnd.id, rec_node.id, "used", role=prole):
+                    edges_wired += 1
+                prog_wired = f"{pnd.id}:{prole}"
+            else:
+                skipped_refs.append(f"programme:{programme_ref}")
+    return {
+        "node": rec_node, "node_id": rec_node.id, "logical_id": rec_lid, "version": version,
+        "reused": reused, "assumption_ids": list(dict.fromkeys(asm_ids)),
+        "evidence_ids": list(dict.fromkeys(ev_ids)), "programme_edge": prog_wired,
+        "edges_wired": edges_wired, "skipped_refs": skipped_refs,
+    }
