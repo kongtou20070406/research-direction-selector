@@ -18,6 +18,7 @@ from rds.kernel import fs as _fs
 from rds.kernel import state as _state
 from rds.kernel import workspace as _ws
 from rds.solve import audit as _audit
+from rds.solve import discipline as _disc
 from rds.solve import zero_to_one as _z2o
 
 sys.dont_write_bytecode = True
@@ -147,6 +148,14 @@ def evaluate_runtime_breakers(
         trips.append("TRIP_CHATTER_BUDGET")
     if zombie_tripped:
         trips.append("TRIP_WORKER_BUDGET")
+    locked_bns: list[str] = []
+    try:
+        lk = _disc.check_lockout(root)
+        locked_bns = list(lk.get("locked_bottlenecks") or [])
+    except ValueError:
+        locked_bns = ["corrupt_strike_lock"]
+    if locked_bns:
+        trips.append("TRIP_STRIKE_LOCKOUT")
 
     partial_ir_path = ""
     if any(t in ("TRIP_HALT_ESCALATE", "TRIP_WORKER_BUDGET", "TRIP_CHATTER_BUDGET") for t in trips):
@@ -171,6 +180,7 @@ def evaluate_runtime_breakers(
         "llm_wall_s": round(llm_wall_s, 2),
         "llm_tokens": llm_tokens,
         "partial_ir_path": partial_ir_path,
+        "locked_bottlenecks": locked_bns,
         **({"stall_pivot": stall_trigger} if stall_trigger else {}),
     }
 

@@ -4,18 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime
-import hashlib
-import json
-import math
-import os
+import hashlib, json, math, os, random, re, runpy, shutil, sys, tempfile, time
 from pathlib import Path
-import random
-import re
-import runpy
-import shutil
-import sys
-import tempfile
-import time
 
 sys.dont_write_bytecode = True
 
@@ -27,26 +17,13 @@ if str(REPO_ROOT) not in sys.path:
 from rds.compute import proofline as _pl  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
 
-STRATEGIES = ("primary-first", "balanced")
-RETAIN_TIERS = {"H100", "A100", "G4"}
-CPU_TIERS = {"CPU", "CPU_HIGHMEM"}
+STRATEGIES, RETAIN_TIERS, CPU_TIERS = ("primary-first", "balanced"), {"H100", "A100", "G4"}, {"CPU", "CPU_HIGHMEM"}
 GPU_RANK = {"H100": 5, "A100": 4, "G4": 3, "L4": 2, "T4": 1}
-PRELAUNCH_RETRY_CODE = 74
-MAX_PRELAUNCH_RETRIES = 3
-COOLDOWN_TRANSPORT_SEC = 60
-LOCAL_MAX_TEMP_C = 80
-LOCAL_IDLE_MAX_UTIL = 15.0
-LOCAL_IDLE_MAX_MEM_MIB = 4096.0
-LOCAL_VRAM_RESERVE_MIB = 6144.0
-DEFAULT_IDLE_LEASE_SEC = 7200
-COOLDOWN_SEVERE_BASE_SEC = 300
-COOLDOWN_NOGPU_BASE_SEC = 120
-COOLDOWN_ENTITLEMENT_SEC = 21600
-DEFAULT_MAX_ALLOC_PER_HOUR = 24
-DEFAULT_MAX_PACK_MB = 50.0
-
-GPU_LIMITS = _pl.COLAB_GPU_LIMITS
-PROOFLINE_FIELDS = _pl.PROOFLINE_FIELDS
+PRELAUNCH_RETRY_CODE, MAX_PRELAUNCH_RETRIES, COOLDOWN_TRANSPORT_SEC = 74, 3, 60
+LOCAL_MAX_TEMP_C, LOCAL_IDLE_MAX_UTIL, LOCAL_IDLE_MAX_MEM_MIB, LOCAL_VRAM_RESERVE_MIB = 80, 15.0, 4096.0, 6144.0
+DEFAULT_IDLE_LEASE_SEC, COOLDOWN_SEVERE_BASE_SEC, COOLDOWN_NOGPU_BASE_SEC, COOLDOWN_ENTITLEMENT_SEC = 7200, 300, 120, 21600
+DEFAULT_MAX_ALLOC_PER_HOUR, DEFAULT_MAX_PACK_MB = 24, 50.0
+GPU_LIMITS, PROOFLINE_FIELDS = _pl.COLAB_GPU_LIMITS, _pl.PROOFLINE_FIELDS
 CU_RATES = {"H100": 15.0, "A100": 8.5, "G4": 5.5, "L4": 3.5, "T4": 1.5, "CPU_HIGHMEM": 0.5, "CPU": 0.1, "LOCAL": 0.0}
 
 _PACK_IGNORE_DIRS = {"__pycache__", ".git", ".pytest_cache", ".mypy_cache"}
@@ -73,38 +50,22 @@ _INFRA_NOTE_RE = re.compile(
 )
 _DETACH_NOTE_TOKENS = ("awaiting reattach", "awaiting remote probe", "awaiting artifact recovery", "local watcher lost")
 
-
-def _csv_items(raw: str | None) -> list[str]:
-    return [tok for piece in str(raw or "").split(",") if (tok := piece.strip())]
-
+def _csv_items(raw: str | None) -> list[str]: return [tok for piece in str(raw or "").split(",") if (tok := piece.strip())]
 
 def build_colab_alloc_args(session: str, account: str, tier: str, *, high_mem: bool = False) -> list[str]:
     """Build `colab-pool new` arguments for GPU or CPU tiers (never passes `--gpu` for CPU tiers)."""
     t = str(tier or "").strip().upper()
     args = ["new", session, "--if-missing", "--cached", "--account", account, "--allow-other-account"]
-    extra: list[str] = []
-    if t == "CPU_HIGHMEM":
-        extra.append("--high-mem")
-    elif t == "CPU":
-        if high_mem:
-            extra.append("--high-mem")
-    else:
-        extra.extend(["--gpu", t])
-        if high_mem:
-            extra.append("--high-mem")
+    extra = (["--high-mem"] if (t == "CPU_HIGHMEM" or (t == "CPU" and high_mem)) else ([] if t == "CPU" else ["--gpu", t, *(["--high-mem"] if high_mem else [])]))
     return [*args, "--", *extra] if extra else args
 
-
-def _vm_count(account, running):
-    return max(int(account.get("assignments") or 0), int(account.get("pool_sessions") or 0), running.get(account["name"], 0))
-
+def _vm_count(account, running): return max(int(account.get("assignments") or 0), int(account.get("pool_sessions") or 0), running.get(account["name"], 0))
 
 def _total_vms(pool, running):
     accounts = {a["name"]: a for a in pool.get("accounts") or []}
     known = sum(_vm_count(a, running) for a in accounts.values())
     other = sum(count for account, count in running.items() if account not in accounts)
     return max(int((pool.get("total") or {}).get("assignments") or 0), known + other)
-
 
 def _unmanaged_vms(pool, jobs, leases):
     managed = {j["session"] for j in jobs if j["status"] == "running" and j.get("session")} | {r["session"] for r in leases if r.get("session")}
@@ -121,7 +82,6 @@ def _unmanaged_vms(pool, jobs, leases):
             "created_at": str(s.get("created_at") or "").strip(), "endpoint": str(s.get("endpoint") or "").strip(),
         })
     return out
-
 
 def rank_accounts(
     pool_data: dict, *, hub_running_counts: dict[str, int] | None = None,
@@ -143,20 +103,16 @@ def rank_accounts(
         keys.append((role, *load, account["name"]) if strategy == "primary-first" else (*load, role, account["name"]))
     return [key[-1] for key in sorted(keys)]
 
-
 def _load_proofline(repo_root: Path | None = None):
     return _pl.load_proofline(repo_root=repo_root, require_torch=True, warn_prefix="Using Colab workload estimates")
 
-
 def _proofline_gpu_for_tier(proofline, gpu_tier: str, *, local_preset: str = ""):
     return _pl.proofline_gpu_for_tier(proofline, gpu_tier, local_preset=local_preset)
-
 
 def _primary_target_tier(args) -> str:
     raw = str(getattr(args, "gpus", "") or "").strip()
     first = raw.split(",", 1)[0].strip().upper() if raw else ""
     return first if (first in GPU_LIMITS or first == "LOCAL") else "A100"
-
 
 def build_workload_profile(args):
     workload = {k: getattr(args, k) for k in ("vram_gb", "compute_pct", "bw_pct", "max_slowdown", "pack_high_gpu")}
@@ -226,10 +182,8 @@ def build_workload_profile(args):
         )
     return workload
 
-
 def _workload_vram(workload):
     return max(workload.get("vram_gb", 6.0), workload.get("peak_vram_bytes", 0) / 1024**3)
-
 
 def evaluate_lease_packing(gpu_tier, existing_workloads, candidate_workload, *, live_metrics=None):
     if gpu_tier in CPU_TIERS:
@@ -286,7 +240,6 @@ def evaluate_lease_packing(gpu_tier, existing_workloads, candidate_workload, *, 
             return False, "estimated compute or bandwidth slowdown"
     return _live_packing_headroom(candidate_workload, live_metrics)
 
-
 def lease_tier_admits(lease_gpu: str, requested_tiers: list[str], *, pack_high_gpu: bool = True) -> bool:
     """Allow exact tier match, CPU_HIGHMEM->CPU reuse, or upward GPU packing onto RETAIN_TIERS (strict CPU/GPU isolation)."""
     if lease_gpu in requested_tiers:
@@ -297,7 +250,6 @@ def lease_tier_admits(lease_gpu: str, requested_tiers: list[str], *, pack_high_g
         return False
     req_ranks = [GPU_RANK[t] for t in requested_tiers if t in GPU_RANK]
     return bool(req_ranks) and GPU_RANK.get(lease_gpu, 0) >= min(req_ranks)
-
 
 def parse_depends_on(raw: str) -> list[tuple[str, str]]:
     """Parse comma-separated depends_on entries into [(mode, job_id), ...]; mode is 'ok' or 'any'."""
@@ -310,12 +262,10 @@ def parse_depends_on(raw: str) -> list[tuple[str, str]]:
             out.append(("ok", tok))
     return out
 
-
 def effective_local_idle_mem_mib(live_metrics: dict | None, base_max_mib: float = LOCAL_IDLE_MAX_MEM_MIB) -> float:
     """Scale idle desktop VRAM tolerance proportionally on high-VRAM GPUs (25% cap up to 8 GiB)."""
     total = float((live_metrics or {}).get("mem_total_mib", 0.0) or 0.0)
     return max(float(base_max_mib), min(0.25 * total, 8192.0)) if total > 0 else float(base_max_mib)
-
 
 def _live_packing_headroom(workload, metrics, *, require_live: bool = False):
     if metrics is None:
@@ -325,7 +275,6 @@ def _live_packing_headroom(workload, metrics, *, require_live: bool = False):
     if max(metrics["gpu_util"], metrics["mem_util"]) > 75.0:
         return False, "live GPU or memory utilization exceeds 75%"
     return True, "co-packed on active lease"
-
 
 def evaluate_local_admission(
     existing_workloads, candidate_workload, live_metrics, *,
@@ -355,14 +304,12 @@ def evaluate_local_admission(
         return False, "insufficient local GPU headroom for co-packing"
     return True, "co-packed on local GPU (--share-local)"
 
-
 def is_gpu_cooled_down(db, account, gpu, *, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
     row = db.execute("SELECT cooldown_until, last_error FROM gpu_cooldowns WHERE account=? AND gpu=?", (account, gpu)).fetchone()
     if row and row["cooldown_until"] > now_ts:
         return True, row["cooldown_until"] - now_ts, row["last_error"]
     return False, 0.0, ""
-
 
 def record_gpu_failure(
     db, account, gpu, reason, *, severe=False, entitlement=False, transport=False, now_ts=None,
@@ -388,7 +335,6 @@ def record_gpu_failure(
         )
     return duration
 
-
 def _max_alloc_per_hour():
     raw = os.environ.get("COLAB_HUB_MAX_ALLOC_PER_HOUR", "").strip()
     if raw:
@@ -397,7 +343,6 @@ def _max_alloc_per_hour():
         except ValueError:
             return DEFAULT_MAX_ALLOC_PER_HOUR
     return 0 if "PYTEST_CURRENT_TEST" in os.environ else DEFAULT_MAX_ALLOC_PER_HOUR
-
 
 def _alloc_rate_limited(db, account, now_ts):
     limit = _max_alloc_per_hour()
@@ -409,17 +354,14 @@ def _alloc_rate_limited(db, account, now_ts):
     used = int(db.execute("SELECT count(*) FROM alloc_attempts WHERE account=? AND ts >= ?", (account, cutoff)).fetchone()[0])
     return used >= limit, used, limit
 
-
 def _record_alloc_attempt(db, account, gpu, now_ts):
     if db is not None:
         with db:
             db.execute("INSERT INTO alloc_attempts (account, gpu, ts) VALUES (?, ?, ?)", (account, gpu, now_ts))
 
-
 def clear_gpu_cooldown(db, account, gpu):
     with db:
         db.execute("DELETE FROM gpu_cooldowns WHERE account=? AND gpu=?", (account, gpu))
-
 
 def active_cooldowns(db, *, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
@@ -433,15 +375,12 @@ def active_cooldowns(db, *, now_ts=None):
         for r in rows
     ]
 
-
 def _to_wsl_path(path: Path) -> str:
     value = path.as_posix()
     return f"/mnt/{value[0].lower()}/{value[3:]}" if re.match(r"^[A-Za-z]:/", value) else value
 
-
 def _shell_path(path):
     return _to_wsl_path(path) if os.name == "nt" and not os.environ.get("COLAB_HUB_BASH") else path.as_posix()
-
 
 def _serialize_extra_pack(raw, repo):
     out = []
@@ -462,14 +401,12 @@ def _serialize_extra_pack(raw, repo):
         out.append(f"{src_p}::{dest_rel.as_posix()}")
     return ",".join(out)
 
-
 def _shell_extra_pack(serialized):
     parts = []
     for item in _csv_items(serialized):
         src_s, dest_s = item.split("::", 1) if "::" in item else (item, Path(item).name)
         parts.append(f"{_shell_path(Path(src_s))}::{dest_s}")
     return ",".join(parts)
-
 
 def _estimate(args, hub_dir):
     gpu = args.gpu.strip().upper()
@@ -501,14 +438,11 @@ def _estimate(args, hub_dir):
         print(f"ESTIMATE {args.jobs}x {gpu} @ {args.hours:g}h (~{rate:g} CU/h) = {total_est:.2f} CU{bal_str}")
     return 0
 
-
 def _strip_ansi(text: str | None) -> str:
     return _ANSI_ESCAPE_RE.sub("", text or "")
 
-
 def _clean_cli_text(text: str | None) -> str:
     return " ".join(_RICH_BOX_RE.sub(" ", _strip_ansi(text)).split())
-
 
 def _timestamp_age_sec(raw_ts: str | None, *, now_ts: float | None = None) -> float | None:
     s = str(raw_ts or "").strip()
@@ -520,13 +454,11 @@ def _timestamp_age_sec(raw_ts: str | None, *, now_ts: float | None = None) -> fl
         return None
     return max(0.0, (time.time() if now_ts is None else float(now_ts)) - ts_epoch)
 
-
 def _job_age_sec(job, *, now_ts: float | None = None) -> float:
     keys = set(job.keys())
     raw = (job["started_at"] if "started_at" in keys and job["started_at"] else None) or (job["created_at"] if "created_at" in keys else None)
     age = _timestamp_age_sec(raw, now_ts=now_ts)
     return 0.0 if age is None else age
-
 
 def _extract_pool_sessions(entries) -> set[str]:
     names: set[str] = set()
@@ -543,7 +475,6 @@ def _extract_pool_sessions(entries) -> set[str]:
                 names.add(val)
     return names
 
-
 def _pool_inspection_complete(pool: dict | None, account: str | None = None) -> bool:
     if not isinstance(pool, dict) or not isinstance((si := pool.get("server_inspection")), dict) or si.get("complete") is not True:
         return False
@@ -551,7 +482,6 @@ def _pool_inspection_complete(pool: dict | None, account: str | None = None) -> 
         return False
     inspected = si.get("accounts")
     return not (isinstance(inspected, list) and inspected and account and account not in inspected)
-
 
 def _session_absent_from_complete_pool(pool: dict | None, session: str | None, account: str | None = None) -> bool:
     sess = str(session or "").strip()
@@ -561,7 +491,6 @@ def _session_absent_from_complete_pool(pool: dict | None, session: str | None, a
         return True
     return sess not in (_extract_pool_sessions(pool.get("sessions")) | _extract_pool_sessions(pool.get("server")))
 
-
 def _session_missing(result) -> bool:
     flat = _clean_cli_text(f"{result.stderr or ''}\n{result.stdout or ''}")
     return bool(result.returncode and re.search(
@@ -569,7 +498,6 @@ def _session_missing(result) -> bool:
         r"|no longer exists|vanished|unknown|expired|unallocated)\b"
         r"|(?:unknown|no such|no active|missing) (?:colab )?(?:session|runtime|assignment)", flat, re.I,
     ))
-
 
 def _salvaged(job) -> int:
     salvage_dir = Path(job["out_dir"]) / "_salvaged"
@@ -579,7 +507,6 @@ def _salvaged(job) -> int:
         1 for p in salvage_dir.rglob("*")
         if p.is_file() and p.stat().st_size > 0 and p.name.lower() != "run.log" and p.suffix.lower() != ".log"
     )
-
 
 def _extract_error_from_log(log_path: Path, rc: int, *, prefix: str = "runner") -> str:
     if rc == 0:
@@ -607,13 +534,11 @@ def _extract_error_from_log(log_path: Path, rc: int, *, prefix: str = "runner") 
     chosen = chosen or (runner_msgs[-1] if runner_msgs else (cleaned[-1] if cleaned else ""))
     return f"exit {rc}: {' '.join(chosen.split())[:220]}" if chosen else f"{prefix} exited {rc}"
 
-
 def _root_error_signature(note: str) -> str:
     text = re.sub(r"^(?:exit\s+\d+|(?:runner|local)\s+exited\s+\d+)\s*:\s*", "", " ".join(str(note or "").split()).strip(), flags=re.I).strip()
     if not text or _INFRA_NOTE_RE.search(text):
         return ""
     return re.sub(r"\bjob_\d{8}_\d{6}_[0-9a-fA-F]{6}\b", "job_ID", re.sub(r"0x[0-9a-fA-F]+", "0xADDR", text))
-
 
 def _walk_size_bytes(path: Path, label_prefix: str, items: list[tuple[int, str]], seen: set[Path]):
     try:
@@ -650,7 +575,6 @@ def _walk_size_bytes(path: Path, label_prefix: str, items: list[tuple[int, str]]
             items.append((sz, f"{label_prefix}/{fp.relative_to(path).as_posix()}"))
     return total
 
-
 def _estimate_pack_bytes(repo: Path, pack: str, extra_pack_serialized: str, data_files: str) -> tuple[int, list[tuple[int, str]]]:
     total, items, seen = 0, [], set()
     for part in _csv_items(pack):
@@ -669,7 +593,6 @@ def _estimate_pack_bytes(repo: Path, pack: str, extra_pack_serialized: str, data
     items.sort(key=lambda pair: pair[0], reverse=True)
     return total, items[:3]
 
-
 def _stage_extra_pack(stage: Path, extra_pack_serialized: str):
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".pytest_cache", ".mypy_cache")
     for item in _csv_items(extra_pack_serialized):
@@ -680,7 +603,6 @@ def _stage_extra_pack(stage: Path, extra_pack_serialized: str):
             shutil.copytree(src_p, dst, dirs_exist_ok=True, ignore=ignore)
         else:
             shutil.copy2(src_p, dst)
-
 
 def _stage_data_files(repo: Path, stage: Path, data_files: str):
     items = _csv_items(data_files)
@@ -697,7 +619,6 @@ def _stage_data_files(repo: Path, stage: Path, data_files: str):
             raise ValueError(f"duplicate packed data basename: {rel.name}")
         shutil.copy2(src, dst)
 
-
 def _load_torch_guard_ns() -> dict:
     try:
         from rds.solve import formal as _fm  # noqa: PLC0415
@@ -706,7 +627,6 @@ def _load_torch_guard_ns() -> dict:
     except Exception:
         pass
     return runpy.run_path(str(GATE_SCRIPTS / "torch_guard.py"))
-
 
 def _run_preflight_smoke(
     script: str, repo: Path, pack: str, extra_pack_serialized: str, data_files: str,
@@ -732,7 +652,6 @@ def _run_preflight_smoke(
             expect_ckpt=expect_ckpt, expect_json=expect_json, python_exe=sys.executable, timeout=300,
         )
 
-
 def _append_train_out_extra_pack(extra_pack_serialized: str, dep_out_dir: Path, job_out_dir: Path) -> str:
     if not dep_out_dir.is_dir():
         return extra_pack_serialized
@@ -749,7 +668,6 @@ def _append_train_out_extra_pack(extra_pack_serialized: str, dep_out_dir: Path, 
             continue
         added.append(f"{child_res}::train_out/{child.name}")
     return ",".join([*existing_items, *added])
-
 
 def _compute_inputs_sha256(
     repo: Path, script: str, pack: str, extra_pack_serialized: str = "", data_files: str = ""
@@ -795,7 +713,6 @@ def _compute_inputs_sha256(
                 h.update(b"<UNREADABLE>")
         h.update(b"\0")
     return h.hexdigest()
-
 
 def _check_launch_input_drift(job) -> str:
     """Verify current workspace script/packed inputs match submit-time smoke-verified SHA-256."""

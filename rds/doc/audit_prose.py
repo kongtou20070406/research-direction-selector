@@ -7,44 +7,20 @@ Loads declarative regex patterns and lexicons from `rds/doc/data/prose_rules.jso
 
 from __future__ import annotations
 
-import collections
-import importlib
-import json
-import os
-import re
-import subprocess
-import sys
-import tempfile
+import collections, importlib, json, os, re, subprocess, sys, tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
 
-import rds.doc.audit_narrative as audit_narrative
-import rds.doc.audit_prefix as audit_prefix
-import rds.doc.tex_parse as tex_parse
-import rds.kernel.fs as kfs
-import rds.kernel.state as kstate
+from rds.doc import audit_narrative, audit_prefix, tex_parse
+from rds.kernel import fs as kfs, state as kstate
 from rds.doc.audit_plain import (
-    STAGES,
-    _BRACKET_MATH_PD_RE as _BRACKET_MATH_RE,
-    _MATH_ENV_PD_RE as _MATH_ENV_RE,
-    _TAB_ENV_CAP_RE,
-    _blank_keep_newlines,
-    _collect_file_map,
-    _detect_deleted_sentences,
-    _line_of,
-    _split_top_level_rows,
-    build_text_views,
-    check_chat,
-    check_prose,
-    classify_changed_files,
-    find_codename_leaks,
-    find_latex_process_leaks,
-    find_process_leaks,
-    load_text_with_inputs,
-    number_explained_by_old,
+    STAGES, _BRACKET_MATH_PD_RE as _BRACKET_MATH_RE, _MATH_ENV_PD_RE as _MATH_ENV_RE, _TAB_ENV_CAP_RE,
+    _blank_keep_newlines, _collect_file_map, _detect_deleted_sentences, _line_of, _split_top_level_rows,
+    build_text_views, check_chat, check_prose, classify_changed_files, find_codename_leaks,
+    find_latex_process_leaks, find_process_leaks, load_text_with_inputs, number_explained_by_old,
 )
 
 _PR = tex_parse.load_doc_data("prose_rules")
@@ -162,7 +138,6 @@ def unwrap_outer_markdown_fence(text: str) -> str:
         return text or ""
     return "\n".join(inner).strip() + "\n"
 
-
 def infer_genre(text: str = "", *, name: str = "doc.md", explicit: str = "auto") -> str:
     g = (explicit or "auto").strip().lower()
     if g == "paper":
@@ -184,7 +159,6 @@ def infer_genre(text: str = "", *, name: str = "doc.md", explicit: str = "auto")
         return "essay"
     return "general"
 
-
 def is_auditable_human_relpath(rel_path: str, *, include_tex: bool = True) -> bool:
     """Return True iff `rel_path` is a persisted human-facing `.md`/`.tex` document."""
     norm = str(rel_path or "").replace("\\", "/").strip("/")
@@ -198,7 +172,6 @@ def is_auditable_human_relpath(rel_path: str, *, include_tex: bool = True) -> bo
     skip_dirs = _SKIP_SCAN_DIRS | {"tests", "fixtures"}
     return not any(pt.startswith(".") or pt in skip_dirs for pt in parts[:-1])
 
-
 def _mask_protected_spans(text: str) -> str:
     """Mask code blocks, inline code, math, link URLs, and anti-pattern quote lines preserving line numbers."""
     s = _HTML_COMMENT_RE.sub(_blank_keep_newlines, text or "")
@@ -209,7 +182,6 @@ def _mask_protected_spans(text: str) -> str:
     s = _INLINE_CODE_RE.sub(_blank_keep_newlines, s)
     s = _MD_LINK_URL_RE.sub(r"\1\3", s)
     return "\n".join("" if _ANTI_EXAMPLE_LINE_RE.match(ln) else ln for ln in s.splitlines())
-
 
 def _split_prose_units(masked: str) -> list[tuple[int, str, bool]]:
     units: list[tuple[int, str, bool]] = []
@@ -233,7 +205,6 @@ def _split_prose_units(masked: str) -> list[tuple[int, str, bool]]:
         units.append((cur_ln, " ".join(buf), cur_is_struct))
     return units
 
-
 _CLOZE_HOST_PATH_RE = re.compile(
     r"(?<=[\"'])[A-Za-z]:[/\\][^\r\n\"'`<>|*?]+(?=[\"'])"
     r"|(?<![A-Za-z0-9])[A-Za-z]:[/\\][^\r\n\"'`<>|*?()\s]+"
@@ -249,12 +220,10 @@ _CLOZE_KV_SECRET_RE = re.compile(
     re.I,
 )
 
-
 def _scrub_for_outbound_model(text: str) -> str:
     s = _CLOZE_KV_SECRET_RE.sub(r"\1<REDACTED_SECRET>\2", text or "")
     s = _CLOZE_SECRET_RE.sub("<REDACTED_SECRET>", s)
     return _CLOZE_HOST_PATH_RE.sub("<HOST_PATH>", s)
-
 
 def find_entity_projection_leaks(text: str, state: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Reject raw promoted `machine_id`/`run_id`/`aliases` or anonymous probe `run_id` leaked into human-facing views."""
@@ -288,7 +257,6 @@ def find_entity_projection_leaks(text: str, state: dict[str, Any] | None) -> lis
                     "detail": f"leaked raw anonymous probe run_id `{rid}`; project to delta phrase",
                 })
     return leaks
-
 
 # ── Part 1: Human AI-Smell Scanner ───────────────────────────────────────────
 
@@ -337,13 +305,11 @@ def scan_human_ai_smell(text: str, *, genre: str = "auto", name: str = "doc.md")
             )
     return {"ok": not findings, "genre": eff_genre, "finding_count": len(findings), "findings": findings}
 
-
 # ── Part 2: Archive Readability Auditor ──────────────────────────────────────
 
 def _mk_arch(code: str, line: int, count: int, samples: list[dict[str, Any]]) -> dict[str, Any]:
     prefer, rewrite = _ARCH_RULE_META[code]
     return {"code": code, "severity": "warn", "count": count, "line": line, "prefer": prefer, "rewrite": rewrite, "samples": samples[:5]}
-
 
 def _strip_frontmatter_and_comments(text: str) -> list[tuple[int, str]]:
     raw_lines, idx = (text or "").splitlines(), 0
@@ -357,7 +323,6 @@ def _strip_frontmatter_and_comments(text: str) -> list[tuple[int, str]]:
                 break
     cleaned = _HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), "\n".join(raw_lines[idx:]))
     return [(idx + i + 1, ln) for i, ln in enumerate(cleaned.splitlines())]
-
 
 def _split_fenced_blocks(numbered: list[tuple[int, str]]) -> tuple[list[tuple[int, str]], list[dict[str, Any]]]:
     outside, blocks, cur, fchar, flen = [], [], None, "", 0
@@ -376,7 +341,6 @@ def _split_fenced_blocks(numbered: list[tuple[int, str]]) -> tuple[list[tuple[in
     if cur is not None:
         blocks.append(cur)
     return outside, blocks
-
 
 def audit_archive_markdown(text: str, *, name: str = "note.md") -> dict[str, Any]:
     """Audit one Markdown archive string for 5 computable 'Not-For-Humans' defects (0 LLM tokens)."""
@@ -514,7 +478,6 @@ def audit_archive_markdown(text: str, *, name: str = "note.md") -> dict[str, Any
         "rewrite_prescriptions": [_ARCH_RULE_META[f["code"]][1] for f in findings if f["code"] in _ARCH_RULE_META],
     }
 
-
 def audit_archive_path(path: Path) -> dict[str, Any]:
     """Audit a Markdown archive file or directory of `.md` files (0 LLM tokens)."""
     p = Path(path)
@@ -540,7 +503,6 @@ def audit_archive_path(path: Path) -> dict[str, Any]:
         "rewrite_prescriptions": [_ARCH_RULE_META[c][1] for c in seen_codes if c in _ARCH_RULE_META],
     }
 
-
 def format_archive_report(res: dict[str, Any]) -> str:
     lines = [f"PLAIN_CHECK [archive] status={res['status']} target={res['name']} findings={res['finding_count']}"]
     for f in res.get("findings") or []:
@@ -551,11 +513,8 @@ def format_archive_report(res: dict[str, Any]) -> str:
         lines.extend(f"  {idx}. {step}" for idx, step in enumerate(presc, 1))
     return "\n".join(lines)
 
-
-
 def check_archive(text: str, *, name: str = "note.md") -> dict[str, Any]:
     return audit_archive_markdown(text, name=name)
-
 
 # ── Part 6: Unified Human Document Audit & Upstream Repair Plan ──────────────
 
@@ -613,7 +572,6 @@ def build_upstream_repair_plan(
         "instruction": f"Restore missing prerequisite or concrete motivation at `{sec_title}` (unit #{k_star}) and regenerate forward in natural reading order.",
     }
 
-
 def audit_human_document(
     target_or_text: Path | str, *, name: str = "doc.md", genre: str = "auto",
     state: dict[str, Any] | None = None, blind_cloze: bool = False,
@@ -660,7 +618,6 @@ def audit_human_document(
         "blind_cloze": cloze_res, "upstream_repair": repair,
     }
 
-
 def audit_human_doc_path(
     target: Path, *, genre: str = "auto", include_state_docs: bool = False,
     state: dict[str, Any] | None = None, blind_cloze: bool = False, model: str = "",
@@ -705,7 +662,6 @@ def audit_human_doc_path(
         "skipped_internal_state_docs": skipped_state, "failed_count": len(failed_files), "failed_files": failed_files, "files": rows,
     }
 
-
 def format_audit_report(res: dict[str, Any]) -> str:
     if res.get("schema") == "rds.human_doc_dir_audit.v1":
         lines = [f"HUMAN_DOC_AUDIT [{'PASS' if res['ok'] else 'FAIL'}] checked={res['files_checked']} failed={res['failed_count']} path={res['path']}"]
@@ -723,21 +679,6 @@ def format_audit_report(res: dict[str, Any]) -> str:
     if rep := res.get("upstream_repair"):
         lines.append(f"  UPSTREAM REPAIR: {rep['instruction']}")
     return "\n".join(lines)
-
-
-def check_handoff_human_readability(current: Any, *, state: dict[str, Any] | None = None) -> tuple[bool, str, str]:
-    """Audit Markdown handoff payloads for sequential readability and zero AI smell."""
-    if not (isinstance(current, Path) or (isinstance(current, str) and not current.lstrip().startswith("{"))):
-        return True, "", ""
-    raw_md = current.read_text(encoding="utf-8-sig", errors="replace") if isinstance(current, Path) else current
-    h_name = current.name if isinstance(current, Path) else "handoff.md"
-    doc_aud = audit_human_document(raw_md, name=h_name, genre="handoff", state=state)
-    if doc_aud["ok"]:
-        return True, h_name, ""
-    codes = [*(f["code"] for f in doc_aud["sequential_dag"]["faults"]), *(f["code"] for f in doc_aud["ai_smell"]["findings"]),
-             *(f["code"] for f in doc_aud["archive_readability"]["findings"]), *(f["code"] for f in doc_aud["entity_leaks"])]
-    return False, h_name, f"handoff failed sequential/zero-AI-smell audit ({', '.join(codes[:4])}); rewrite cleanly via `rds doc rewrite`"
-
 
 def _discover_dirty_human_docs(scan_dir: Path) -> list[Path]:
     win_kw = {"creationflags": kfs.WIN_NO_WINDOW} if os.name == "nt" else {}
@@ -777,7 +718,6 @@ def _discover_dirty_human_docs(scan_dir: Path) -> list[Path]:
         i += 1
     return sorted(found)
 
-
 def integrate_verify_human_doc(
     target: Path | None, checks_run: list[str], check_statuses: dict[str, str],
     errors: list[str], warnings: list[str], *, root: Path | None = None, state: dict[str, Any] | None = None,
@@ -806,7 +746,6 @@ def integrate_verify_human_doc(
         errors.extend(f"{pfx}[{f['code']}] L{f['line']}: {f['detail']}" for f in res["entity_leaks"])
     check_statuses["human_doc"] = "PASS" if all_ok else "FAIL"
 
-
 # ── Stage-Separated Polish Fact-Lock & Silent-Delete Diff Guard ─────────────
 
 _FILE_BOUNDARY = "\n% --- RDS_FILE_BOUNDARY ---\n"
@@ -824,7 +763,6 @@ _NUM_RANGE_SEP_RE = re.compile(r"(?<=\d)\s*(?:--+|[\u2013\u2014])\s*(?=\d)")
 _HEDGE_EN_RE = re.compile(r"\b(?:caveat|to\s+some\s+extent|to\s+a\s+limited\s+extent|within\s+the\s+scope\s+of\s+(?:this|our)|in\s+our\s+(?:tested|experimental)\s+setting|we\s+(?:acknowledge|caution|do\s+not\s+claim)\b|it\s+should\s+be\s+noted\s+that|may\s+not\s+(?:generali[sz]e|hold|transfer)|this\s+does\s+not\s+(?:imply|establish)|for\s+all\s+uniformly\s+Lipschitz|or\s+more\s+generally|under\s+the\s+regularity\s+condition)\b", re.I)
 _HEDGE_ZH_RE = re.compile(r"尽管如此|虽然如此|仅在本文(?:设置|实验)下|并不声称|我们不声称|需要指出的是|可能无法泛化|在一定程度上|仅作为初步探索")
 _LIMITATIONS_SEC_RE = re.compile(r"\\(?:sub)?section\*?\{[^}]*(?:Limitations?|局限性?)[^}]*\}(.*?)(?=\\(?:section|appendix|bibliography|end\{document\})\b|\Z)", re.S | re.I)
-
 
 def extract_facts(raw_text: str) -> dict[str, Any]:
     _body = lambda c: (t.split("\\begin{document}", 1)[1].split("\\end{document}", 1)[0] if "\\begin{document}" in (t := tex_parse.strip_tex_comments(c)) else t)
@@ -851,7 +789,6 @@ def extract_facts(raw_text: str) -> dict[str, Any]:
         "page1_math": p1_math, "page1_parens": p1_parens,
         "abstract_words": int(abs_g.get("words") or 0), "abstract_chars": int(abs_g.get("arxiv_chars") or 0), "abstract_max_sent": int(abs_g.get("max_sent_words") or 0),
     }
-
 
 def compare_texts(
     old_text: str, new_text: str, *, stage: str = "language", scope_allowance: int = 0,
@@ -912,7 +849,6 @@ def compare_texts(
             "changed_files": {k: v for k, v in file_cls.items() if v},
         },
     }
-
 
 def compare_git_ref(
     target: Path, since_ref: str, *, head_ref: str | None = None, stage: str = "language", scope_allowance: int = 0,

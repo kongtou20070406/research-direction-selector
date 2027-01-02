@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 CACHE_NAMES = {"__pycache__", ".pytest_cache", ".hypothesis"}
 
-BASELINE_PRODUCTION_LOC = 56_000
+BASELINE_PRODUCTION_LOC = 55_800
 MODULE_HARD_CAP = 1_000
 RESEARCH_GATE_LOC_CAP = 6_800
 

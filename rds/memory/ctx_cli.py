@@ -206,6 +206,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_rec.add_argument("--depends-on", dest="depends_on", action="append", default=[], help="Repeatable target/assumption node ID/logical_id this record depends on")
     sp_rec.add_argument("--programme", default=None, help="Programme node ID/logical_id (wires hard_core for --kind hard_core)")
     sp_rec.add_argument("--source-url", default=None, help="External URL (enforces zero-trust EXTERNAL_CLAIM & forbids verified)")
+    sp_rec.add_argument("--strict-edges", action="store_true", help="Reject ungrounded diary claims/dead_ends lacking causal edges")
+    sp_rec.add_argument("--root-observation", action="store_true", help="Exempt a root observation from --strict-edges causal-edge gate")
     sp_rec.add_argument("--mirror-global", action="store_true", help="Also mirror into configured cross-project TraceKB graph")
 
     sp_node = sub.add_parser("add-node", help="Append an immutable content-addressed node.")
@@ -556,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
                 assumptions=assumptions, evidence_items=ev_items, source_url=src_url,
                 programme_ref=prog_ref, exact_id_only=False,
                 refutes_items=refutes_items, depends_on_items=depends_items,
+                strict_edges=bool(args.strict_edges), root_observation=bool(args.root_observation),
             )
             out_rec: dict[str, Any] = {"ok": True, "graph_root": str(gdir), **rec}
             want_mirror = bool(args.mirror_global) or (os.environ.get("RDS_GRAPH_MIRROR_GLOBAL", "").strip().lower() in ("1", "true", "yes"))
@@ -572,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
                             status=eff_status, project=proj_name, assumptions=assumptions, evidence_items=ev_items,
                             source_url=src_url, programme_ref=prog_ref, exact_id_only=True,
                             refutes_items=refutes_items, depends_on_items=depends_items,
+                            strict_edges=bool(args.strict_edges), root_observation=bool(args.root_observation),
                         )
                         out_rec["mirror"] = {
                             "ok": True, "graph_root": str(g_cands[0]), "node_id": m_res["node_id"],

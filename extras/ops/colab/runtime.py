@@ -7,18 +7,9 @@ tokens or HTTP 401/403 so OAuth refresh and session lifecycle stay single-source
 
 from __future__ import annotations
 
-import argparse
-import base64
+import argparse, base64, json, os, re, socket, ssl, subprocess, sys, time
 from datetime import datetime, timezone
-import json
-import os
 from pathlib import Path
-import re
-import socket
-import ssl
-import subprocess
-import sys
-import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -35,29 +26,21 @@ from rds.kernel import profile as rds_profile  # noqa: E402
 
 _WIN_KW = _hw.WIN_NO_WINDOW
 
-DEFAULT_TOKEN_MARGIN_SEC = 120.0
-DEFAULT_CONNECT_TIMEOUT_SEC = 10.0
-DEFAULT_TRANSFER_TIMEOUT_SEC = 45.0
-DEFAULT_PING_TIMEOUT_SEC = 8.0
-DEFAULT_PROXY_CHECK_URL = "https://colab.research.google.com/favicon.ico"
-DEFAULT_PROXY_CACHE_TTL_SEC = 30.0
+DEFAULT_TOKEN_MARGIN_SEC, DEFAULT_CONNECT_TIMEOUT_SEC, DEFAULT_TRANSFER_TIMEOUT_SEC, DEFAULT_PING_TIMEOUT_SEC = 120.0, 10.0, 45.0, 8.0
+DEFAULT_PROXY_CHECK_URL, DEFAULT_PROXY_CACHE_TTL_SEC = "https://colab.research.google.com/favicon.ico", 30.0
 RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
 _WSL_HOME_CACHE: str | None = None
 _PROXY_HEALTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
-
 class RuntimeAuthError(RuntimeError):
     """Raised when the cached runtime proxy token is expired or rejected (401/403)."""
-
 
 class RuntimeNotFoundError(FileNotFoundError):
     """Raised when the remote runtime file or kernel endpoint returns HTTP 404/410."""
 
-
 class RuntimeTransportError(RuntimeError):
     """Raised on timeout, socket reset, proxy failure, or retryable HTTP 5xx."""
-
 
 def resolve_colab_proxy_url() -> str:
     """Resolve dedicated Colab proxy URL (COLAB_PROXY > profile.colab_proxy > HTTPS_PROXY > profile.http_proxy)."""
@@ -69,7 +52,6 @@ def resolve_colab_proxy_url() -> str:
         if val := str(raw or "").strip():
             return val
     return ""
-
 
 def _wsl_home_unc() -> Path | None:
     """Discover the default WSL Ubuntu user's home UNC path on Windows (cached once)."""
@@ -98,7 +80,6 @@ def _wsl_home_unc() -> Path | None:
     _WSL_HOME_CACHE = ""
     return None
 
-
 def resolve_pool_config_dir(pool_dir: str | Path | None = None) -> Path | None:
     """Locate colab-account-changer config directory without acquiring any file lock."""
     if explicit := str(pool_dir or os.environ.get("COLAB_POOL_CONFIG_DIR", "")).strip():
@@ -112,7 +93,6 @@ def resolve_pool_config_dir(pool_dir: str | Path | None = None) -> Path | None:
         return cand if cand.is_dir() else None
     return None
 
-
 def _parse_iso_timestamp(raw: Any) -> float | None:
     text = str(raw or "").strip()
     if not text:
@@ -125,7 +105,6 @@ def _parse_iso_timestamp(raw: Any) -> float | None:
     except (ValueError, OSError, OverflowError):
         return None
 
-
 def token_is_fresh(
     expires_at: Any, *, now_ts: float | None = None, min_margin_sec: float = DEFAULT_TOKEN_MARGIN_SEC
 ) -> bool:
@@ -135,7 +114,6 @@ def token_is_fresh(
         return False
     return (exp - (time.time() if now_ts is None else float(now_ts))) >= float(min_margin_sec)
 
-
 def _read_json_unlocked(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
@@ -144,7 +122,6 @@ def _read_json_unlocked(path: Path) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
-
 
 def resolve_session_endpoint(
     session: str, *, account: str = "", pool_dir: str | Path | None = None,
@@ -186,11 +163,9 @@ def resolve_session_endpoint(
         }
     return None
 
-
 def _build_url_opener(proxy_url: str = ""):
     eff = str(proxy_url or "").strip()
     return build_opener(ProxyHandler({"http": eff, "https": eff})) if eff else build_opener()
-
 
 def _http_json_request(
     method: str, url: str, *, params: dict[str, str] | None = None, json_body: dict[str, Any] | None = None,
@@ -247,17 +222,14 @@ def _http_json_request(
             time.sleep(sleep_s)
     raise last_err or RuntimeTransportError("runtime request failed")
 
-
 def _contents_url(base_url: str, remote_path: str) -> str:
     return f"{base_url.rstrip('/')}/api/contents/{quote(str(remote_path).strip('/'), safe='/')}"
-
 
 def _auth_params(token: str, extra: dict[str, str] | None = None) -> dict[str, str]:
     params = {"authuser": "0", "colab-runtime-proxy-token": token}
     if extra:
         params.update(extra)
     return params
-
 
 def ensure_remote_dir(endpoint: dict[str, Any], remote_dir: str, *, proxy_url: str = "", timeout: float = 15.0) -> None:
     """Ensure a remote directory chain exists via Jupyter Contents API (idempotent)."""
@@ -283,7 +255,6 @@ def ensure_remote_dir(endpoint: dict[str, Any], remote_dir: str, *, proxy_url: s
             if not isinstance(recheck, dict) or recheck.get("type") != "directory":
                 raise
 
-
 def ping_session(
     session: str, *, account: str = "", pool_dir: str | Path | None = None,
     proxy_url: str | None = None, timeout: float = DEFAULT_PING_TIMEOUT_SEC,
@@ -300,7 +271,6 @@ def ping_session(
         return False
     except (RuntimeAuthError, RuntimeTransportError, ValueError):
         return None
-
 
 def remote_file_exists(endpoint: dict[str, Any], remote_path: str, *, proxy_url: str = "", timeout: float = 10.0) -> bool:
     """Return True if remote_path exists as a non-empty file on the runtime."""
@@ -320,7 +290,6 @@ def remote_file_exists(endpoint: dict[str, Any], remote_path: str, *, proxy_url:
             return False
     except RuntimeNotFoundError:
         return False
-
 
 def upload_file(
     session: str, local_path: str | Path, remote_path: str, *, account: str = "", cache_sha: str = "",
@@ -360,7 +329,6 @@ def upload_file(
         return {"ok": True, "cached": False, "remote_path": target_remote, "bytes": len(raw_bytes)}
     except (RuntimeAuthError, RuntimeTransportError, RuntimeNotFoundError, OSError) as exc:
         return {"ok": False, "fallback": True, "reason": str(exc)}
-
 
 def download_file(
     session: str, remote_path: str, local_path: str | Path, *, account: str = "",
@@ -402,7 +370,6 @@ def download_file(
     except (RuntimeAuthError, RuntimeTransportError, OSError, ValueError) as exc:
         return {"ok": False, "fallback": True, "reason": str(exc)}
 
-
 def check_colab_proxy_health(
     *, proxy_url: str | None = None, url: str = DEFAULT_PROXY_CHECK_URL,
     timeout: float = 4.0, cache_ttl: float = DEFAULT_PROXY_CACHE_TTL_SEC, force: bool = False,
@@ -431,7 +398,6 @@ def check_colab_proxy_health(
         _PROXY_HEALTH_CACHE.clear()
     _PROXY_HEALTH_CACHE[cache_key] = (now, result)
     return dict(result)
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lock-free direct Colab Runtime HTTPS data plane")
@@ -474,7 +440,6 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
     return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

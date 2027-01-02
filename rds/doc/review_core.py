@@ -6,14 +6,7 @@ Delegates LLM JSON execution to `rds.compute.exec.call_isolated_llm_json` (with 
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
+import hashlib, importlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,34 +17,15 @@ from rds.kernel import profile as _profile
 sys.dont_write_bytecode = True
 
 _FORMAT_PROFILES = tex_parse.load_doc_data("format_profiles")
-import importlib
-
 UNSET_IDLE_TIMEOUT = object()
 DEFAULT_EXEC_TIMEOUT = 0
 
-def _exec_mod() -> Any:
-    return importlib.import_module("rds.compute.exec")
-
-def _taste_mod() -> Any:
-    return importlib.import_module("rds.memory.taste")
-
-def _exec_attr(name: str, default: Any = None) -> Any:
-    try:
-        return getattr(_exec_mod(), name, default)
-    except Exception:
-        return default
-
-def make_isolated_dir(prefix: str = 'rds_iso_') -> Path:
-    return _exec_mod().make_isolated_dir(prefix)
-
-def isolated_temp_dir(prefix: str = 'rds_iso_'):
-    return _exec_mod().isolated_temp_dir(prefix)
-
-def detect_provider_backend() -> str:
-    return _exec_mod().detect_provider_backend()
-
-def real_subprocess_run():
-    return _exec_mod().REAL_SUBPROCESS_RUN
+def _exec_mod() -> Any: return importlib.import_module("rds.compute.exec")
+def _taste_mod() -> Any: return importlib.import_module("rds.memory.taste")
+def make_isolated_dir(prefix: str = 'rds_iso_') -> Path: return _exec_mod().make_isolated_dir(prefix)
+def isolated_temp_dir(prefix: str = 'rds_iso_'): return _exec_mod().isolated_temp_dir(prefix)
+def detect_provider_backend() -> str: return _exec_mod().detect_provider_backend()
+def real_subprocess_run(): return _exec_mod().REAL_SUBPROCESS_RUN
 
 def build_taste_block(*, compact: bool = True, anchor_limit: int = 2) -> str:
     try:
@@ -60,34 +34,15 @@ def build_taste_block(*, compact: bool = True, anchor_limit: int = 2) -> str:
         return ''
 
 from rds.doc import review_rubrics as _rubrics
-
-THREE_TIER_EVIDENCE_ROUTING = _rubrics.THREE_TIER_EVIDENCE_ROUTING
-DETERMINISTIC_PRECEDENCE_CONTRACT = _rubrics.DETERMINISTIC_PRECEDENCE_CONTRACT
-EVIDENCE_PLACEMENT_CONSTITUTION = _rubrics.EVIDENCE_PLACEMENT_CONSTITUTION
-COMPARE_EVIDENCE_PRESERVATION = _rubrics.COMPARE_EVIDENCE_PRESERVATION
-REVIEW_RUBRIC = _rubrics.REVIEW_RUBRIC
-REVIEW_ROUTING = _rubrics.REVIEW_ROUTING
-EXPOSITION_ISSUES = _rubrics.EXPOSITION_ISSUES
-DESTINATION_ENUM = _rubrics.DESTINATION_ENUM
-_DEST_ALIASES = _rubrics._DEST_ALIASES
-CHEAPEST_FIX_ORDER = _rubrics.CHEAPEST_FIX_ORDER
-CHEAPEST_FIX_ENUM = _rubrics.CHEAPEST_FIX_ENUM
-CLOSEREAD_DEFECT_CLASSES = _rubrics.CLOSEREAD_DEFECT_CLASSES
-CLOSEREAD_BLOCK_CLASSES = _rubrics.CLOSEREAD_BLOCK_CLASSES
-PITCH_KEYS = _rubrics.PITCH_KEYS
-REVIEWER_ENV_BOUNDARY = _rubrics.REVIEWER_ENV_BOUNDARY
-find_duplicate_singleton_flag = _rubrics.find_duplicate_singleton_flag
-venue_tradition_clause = _rubrics.venue_tradition_clause
-pitch_advisor_clause = _rubrics.pitch_advisor_clause
-format_audit_summary_block = _rubrics.format_audit_summary_block
-format_audit_summary = _rubrics.format_audit_summary
-archetype_rubric_clause = _rubrics.archetype_rubric_clause
-tier_rubric_clause = _rubrics.tier_rubric_clause
-build_tier_prompt_tail = _rubrics.build_tier_prompt_tail
-build_code_audit_prompt = _rubrics.build_code_audit_prompt
-build_closeread_prompt = _rubrics.build_closeread_prompt
-validate_code_audit_payload = _rubrics.validate_code_audit_payload
-validate_pitch_payload = _rubrics.validate_pitch_payload
+from rds.doc.review_rubrics import (
+    THREE_TIER_EVIDENCE_ROUTING, DETERMINISTIC_PRECEDENCE_CONTRACT, EVIDENCE_PLACEMENT_CONSTITUTION,
+    COMPARE_EVIDENCE_PRESERVATION, REVIEW_RUBRIC, REVIEW_ROUTING, EXPOSITION_ISSUES, DESTINATION_ENUM,
+    _DEST_ALIASES, CHEAPEST_FIX_ORDER, CHEAPEST_FIX_ENUM, CLOSEREAD_DEFECT_CLASSES, CLOSEREAD_BLOCK_CLASSES,
+    PITCH_KEYS, REVIEWER_ENV_BOUNDARY, find_duplicate_singleton_flag, venue_tradition_clause,
+    pitch_advisor_clause, format_audit_summary_block, format_audit_summary, archetype_rubric_clause,
+    tier_rubric_clause, build_tier_prompt_tail, build_code_audit_prompt, build_closeread_prompt,
+    validate_code_audit_payload, validate_pitch_payload,
+)
 
 _BUNDLE_SECRET_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
@@ -106,20 +61,10 @@ _REVIEW_SINGLETON_FLAGS = frozenset({
     "--mode", "--out-dir", "--prior-summary", "--audit-summary", "--model", "--cross-model",
     "--timeout", "--idle-timeout", "--tier", "--venue", "--effort", "--pdf",
 })
-_RW_BOUNDARY_RE = re.compile(
-    r"\\section\*?(?:\[[^\]]*\])?\{([^}]*)\}|\\appendix\b|\\begin\{appendices\}|\\end\{document\}"
-)
-_RW_SECTION_RE = re.compile(
-    r"\b(?:intro(?:duction)?|related\s+work|prior\s+work|background|literature)\b|引言|相关工作|背景", re.I
-)
-_TEX_CTRL_ESC_RE = re.compile(
-    r"(?:[bf][A-Za-z]+|r[A-Za-z]+|t(?:heta|au|imes|ilde|ext[a-z]*|op(?:rule)?|"
-    r"riangle\w*|ab\w*|iny|itle|frac|anh|ag|o(?![A-Za-z])))(?![A-Za-z])"
-)
-_CODE_SKIP_DIRS = frozenset({
-    ".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules",
-    ".gate_cache", ".worktrees", "checkpoints", "wandb",
-})
+_RW_BOUNDARY_RE = re.compile(r"\\section\*?(?:\[[^\]]*\])?\{([^}]*)\}|\\appendix\b|\\begin\{appendices\}|\\end\{document\}")
+_RW_SECTION_RE = re.compile(r"\b(?:intro(?:duction)?|related\s+work|prior\s+work|background|literature)\b|引言|相关工作|背景", re.I)
+_TEX_CTRL_ESC_RE = re.compile(r"(?:[bf][A-Za-z]+|r[A-Za-z]+|t(?:heta|au|imes|ilde|ext[a-z]*|op(?:rule)?|riangle\w*|ab\w*|iny|itle|frac|anh|ag|o(?![A-Za-z])))(?![A-Za-z])")
+_CODE_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules", ".gate_cache", ".worktrees", "checkpoints", "wandb"})
 _CODE_EXTS = frozenset({".py", ".sh", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".tsv", ".csv", ".md"})
 _CODE_MAX_BYTES = 512 * 1024
 _META_MD_NAMES = frozenset({
@@ -138,41 +83,24 @@ _DISCOVERY_ARCH_RE = re.compile(
 )
 _INLINE_PAYLOAD_SCHEMAS: dict[str, dict[str, Any]] = {
     "pitch_exact": {
-        "exact_keys": sorted(PITCH_KEYS),
-        "str_keys": ["open_problem", "why_prior_fail", "one_change"],
-        "list_str_keys": ["lab_bookkeeping"],
-        "bool_keys": ["ready_to_draft"],
+        "exact_keys": sorted(PITCH_KEYS), "str_keys": ["open_problem", "why_prior_fail", "one_change"],
+        "list_str_keys": ["lab_bookkeeping"], "bool_keys": ["ready_to_draft"],
     },
     "front_read": {
         "required_keys": ["front_verdict", "undefined_forward_refs", "page1_evictions"],
-        "dict_keys": ["front_verdict"],
-        "list_keys": ["undefined_forward_refs", "page1_evictions"],
+        "dict_keys": ["front_verdict"], "list_keys": ["undefined_forward_refs", "page1_evictions"],
     },
     "challenge": {"required_keys": ["decisions"], "list_keys": ["decisions"]},
     "outline": {
         "required_keys": ["outline_verdict", "reverse_outline", "claim_evidence_matrix"],
-        "dict_keys": ["outline_verdict"],
-        "list_keys": ["reverse_outline", "claim_evidence_matrix"],
+        "dict_keys": ["outline_verdict"], "list_keys": ["reverse_outline", "claim_evidence_matrix"],
     },
-    "reader_front": {
-        "required_keys": ["front_door_verdict", "stalls"],
-        "dict_keys": ["front_door_verdict"],
-        "list_keys": ["stalls"],
-    },
-    "reader_body": {
-        "required_keys": ["body_verdict", "stalls"],
-        "dict_keys": ["body_verdict"],
-        "list_keys": ["stalls"],
-    },
-    "section_reader": {
-        "required_keys": ["verdict", "findings"],
-        "dict_keys": ["verdict"],
-        "list_keys": ["findings"],
-    },
+    "reader_front": {"required_keys": ["front_door_verdict", "stalls"], "dict_keys": ["front_door_verdict"], "list_keys": ["stalls"]},
+    "reader_body": {"required_keys": ["body_verdict", "stalls"], "dict_keys": ["body_verdict"], "list_keys": ["stalls"]},
+    "section_reader": {"required_keys": ["verdict", "findings"], "dict_keys": ["verdict"], "list_keys": ["findings"]},
     "global_editor": {
         "required_keys": ["global_verdict", "global_findings", "defect_families", "rewrite_plan"],
-        "dict_keys": ["global_verdict"],
-        "list_keys": ["global_findings", "defect_families", "rewrite_plan"],
+        "dict_keys": ["global_verdict"], "list_keys": ["global_findings", "defect_families", "rewrite_plan"],
     },
     "code_audit": {"required_keys": ["soundness_5", "issues"], "list_keys": ["issues"]},
 }
@@ -182,7 +110,6 @@ split_tex_sections = tex_parse.split_tex_sections
 build_cross_section_manifest = tex_parse.build_cross_section_manifest
 strip_tex_comments = tex_parse.strip_tex_comments
 
-
 def norm_destination(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
@@ -190,23 +117,19 @@ def norm_destination(raw: Any) -> str:
     val = _DEST_ALIASES.get(key, key)
     return val if val in DESTINATION_ENUM else ""
 
-
 def as_list(val: Any) -> list[Any]:
     if isinstance(val, list):
         return list(val)
     return [] if val in (None, "") else [val]
-
 
 def as_str_list(val: Any) -> list[str]:
     if isinstance(val, list):
         return [str(x).strip() for x in val if str(x).strip()]
     return [str(val).strip()] if isinstance(val, str) and val.strip() else []
 
-
 def one_line(val: Any, limit: int | None = None) -> str:
     s = " ".join(str("" if val is None else val).splitlines()).strip()
     return s if limit is None else s[:limit]
-
 
 def _repair_json_text(s: str) -> str:
     """Single-pass string-aware JSON repair: escape invalid/TeX-colliding backslashes & drop trailing commas."""
@@ -252,7 +175,6 @@ def _repair_json_text(s: str) -> str:
             i += 1
     return "".join(out)
 
-
 def extract_json_payload(raw: str) -> dict[str, Any] | None:
     """Single JSON-repair parser: fence-strip, balanced-brace extraction, trailing-comma & TeX-escape repair."""
     text = (raw or "").strip()
@@ -294,7 +216,6 @@ def extract_json_payload(raw: str) -> dict[str, Any] | None:
                 pass
     return None
 
-
 def validate_payload(schema_name: str, parsed: Any) -> tuple[bool, str]:
     """Declarative JSON payload validator backed by `format_profiles.json['payload_schemas']` + inline specs."""
     if not isinstance(parsed, dict):
@@ -331,11 +252,9 @@ def validate_payload(schema_name: str, parsed: Any) -> tuple[bool, str]:
             return False, f"{schema_name}.{lsk} must be a list of strings"
     return True, ""
 
-
 def scrub_bundle_bytes(raw: bytes) -> tuple[bytes, int]:
     """Redact API keys, secrets, and local user-home paths before staging text into an isolated bundle."""
     try:
-        import importlib
         cm = importlib.import_module("rds.doc.cleanroom")
         if hasattr(cm, "scrub_sensitive_bytes"):
             res = cm.scrub_sensitive_bytes(raw)
@@ -351,26 +270,21 @@ def scrub_bundle_bytes(raw: bytes) -> tuple[bytes, int]:
     txt, n2 = _BUNDLE_HOME_RE.subn("<REDACTED_HOME>/", txt)
     return (txt.encode("utf-8"), n1 + n2) if (n1 + n2) else (raw, 0)
 
-
 def same_file(a: Path, b: Path) -> bool:
     try:
         return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
     except OSError:
         return False
 
-
 def _rank_tex(p: Path) -> tuple[int, str]:
     r = tex_parse.rank_tex(p.name)
     return (r[0], r[1])
 
-
 def cfg_main_tex(d: Path) -> Path | None:
     return tex_parse.resolve_cfg_main_tex(d)
 
-
 def pick_dir_main_tex(d: Path) -> Path | None:
     return tex_parse.resolve_main_tex(d)
-
 
 def resolve_paper_root_target(target: Path, *, single_file: bool = False) -> Path:
     p = target.expanduser().resolve()
@@ -393,7 +307,6 @@ def resolve_paper_root_target(target: Path, *, single_file: bool = False) -> Pat
             return min(roots, key=_rank_tex).resolve()
     return p
 
-
 def _extract_pdf_text(pdf_path: Path) -> str:
     try:
         import fitz  # type: ignore[import-not-found]
@@ -404,7 +317,6 @@ def _extract_pdf_text(pdf_path: Path) -> str:
             return subprocess.check_output(["pdftotext", str(pdf_path), "-"], text=True, encoding="utf-8", errors="replace").strip()
         raise RuntimeError("Install PyMuPDF (fitz) or pdftotext to review PDFs directly.")
 
-
 def related_work_sha(text: str) -> str:
     parts = re.findall(r"\\begin\{abstract\}.*?\\end\{abstract\}", text, re.S)
     marks = list(_RW_BOUNDARY_RE.finditer(text))
@@ -414,7 +326,6 @@ def related_work_sha(text: str) -> str:
             parts.append(text[m.start() : end])
     payload = ("\n".join(parts) if parts else text[:6000]) + "\n" + ",".join(sorted(set(tex_parse.cite_keys(text))))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-
 
 def _hash_figure_assets(target: Path, pages_dir: Path) -> tuple[str, list[str]]:
     h = hashlib.sha256()
@@ -427,7 +338,6 @@ def _hash_figure_assets(target: Path, pages_dir: Path) -> tuple[str, list[str]]:
     for fp in fig_files:
         h.update(fp.relative_to(base).as_posix().encode("utf-8") + b"\0" + fp.read_bytes())
     return (h.hexdigest()[:16] if (page_files or fig_files) else ""), [f"{pages_dir.name}/{p.name}" for p in page_files]
-
 
 def _copy_bibs(target: Path, bundle_dir: Path) -> list[str]:
     base = (target.parent if target.is_file() else target).resolve()
@@ -446,7 +356,6 @@ def _copy_bibs(target: Path, bundle_dir: Path) -> list[str]:
             (bundle_dir / bf.name).write_bytes(raw)
             copied.append(bf.name)
     return copied
-
 
 def stage_code_files(
     code_paths: list[Path], code_root: Path, *,
@@ -511,7 +420,6 @@ def stage_code_files(
         "skipped_too_big": skipped_too_big, "skipped_outside": skipped_outside, "redacted_files": redacted_files,
     }
 
-
 def _load_bundle_manuscript(target: Path, bundle_dir: Path, *, allow_blueprint: bool) -> tuple[Path, str, list[str], Path | None]:
     exp_kw = dict(
         strip_comments=True, mask_macros=True, strip_comment_envs=True, preserve_verbatim=True,
@@ -550,7 +458,6 @@ def _load_bundle_manuscript(target: Path, bundle_dir: Path, *, allow_blueprint: 
         raise ValueError(f"multiple candidate .md files under {target}; pass an explicit file")
     raise ValueError(f"no {'.tex, .pdf, or Stage 0 blueprint .md' if allow_blueprint else '.tex or .pdf'} manuscript found under {target}")
 
-
 def _resolve_bundle_pdf(target: Path, manuscript_path: Path, dir_main: Path | None, pdf_path: Path | None) -> Path | None:
     if manuscript_path.suffix == ".md":
         return None
@@ -579,7 +486,6 @@ def _resolve_bundle_pdf(target: Path, manuscript_path: Path, dir_main: Path | No
     pc = sorted(target.glob("*.pdf")) + (sorted((target / "latex").glob("*.pdf")) if (target / "latex").is_dir() else [])
     return next((p for p in pc if not p.name.lower().endswith("_zh.pdf")), pc[0] if pc else None)
 
-
 def _render_pdf_pages(eff_pdf: Path | None, pages_dir: Path, dpi: int) -> int:
     if not (eff_pdf and eff_pdf.is_file()):
         return 0
@@ -594,7 +500,6 @@ def _render_pdf_pages(eff_pdf: Path | None, pages_dir: Path, dpi: int) -> int:
             subprocess.run(["pdftoppm", "-png", "-r", str(dpi), str(eff_pdf), str(pages_dir / "page")], check=False, capture_output=True)
             return len(list(pages_dir.glob("page-*.png")))
     return 0
-
 
 def prepare_blank_bundle(
     target: Path, *, out_dir: Path | None = None, pdf_path: Path | None = None,
@@ -627,7 +532,6 @@ def prepare_blank_bundle(
     _fs.atomic_write_json(bundle_dir / "bundle_manifest.json", manifest)
     return manifest
 
-
 def prepare_code_bundle(
     code_paths: list[Path], *, paper_target: Path | None = None, out_dir: Path | None = None
 ) -> dict[str, Any]:
@@ -645,13 +549,11 @@ def prepare_code_bundle(
     _fs.atomic_write_json(bundle_dir / "code_audit_manifest.json", manifest)
     return manifest
 
-
 def collect_manuscript(target: Path, *, max_chars: int = 120_000) -> tuple[str, str, list[str]]:
     with tempfile.TemporaryDirectory(prefix="rds_col_") as td:
         m = prepare_blank_bundle(target, out_dir=Path(td), dpi=72)
         text = Path(m["manuscript_file"]).read_text(encoding="utf-8", errors="replace")
         return (text[:max_chars] + "\n\n[TRUNCATED]" if len(text) > max_chars else text), str(m["manuscript_sha256"]), list(m["source_files"])
-
 
 def can_reuse_related_work(target: Path, prev_summary_path: Path) -> dict[str, Any]:
     text, sha, _ = collect_manuscript(target)
@@ -664,17 +566,14 @@ def can_reuse_related_work(target: Path, prev_summary_path: Path) -> dict[str, A
     prev_rw = str(prev.get("rw_sha256") or "")
     return {"reusable": bool(prev_rw and prev_rw == cur_rw), "current_rw_sha": cur_rw, "prev_rw_sha": prev_rw, "current_sha": sha}
 
-
 def extract_pitch_excerpt(text: str, *, max_chars: int = 9000) -> str:
     m = re.search(r"\\section\*?\{(?:Related|Background|Preliminar|Method|Setup|Approach)", text, re.I)
     return (text[: m.start()] if (m and m.start() > 600) else text[:max_chars])[:max_chars].strip()
-
 
 def infer_archetype(text: str) -> str:
     head = (text or "")[:10000]
     m_hits, d_hits = len(_METHOD_ARCH_RE.findall(head)), len(_DISCOVERY_ARCH_RE.findall(head))
     return "method" if m_hits > d_hits else ("discovery" if d_hits > m_hits else "hybrid")
-
 
 def check_cross_family_lineage(primary_model: str, cross_model: str) -> tuple[str, str, bool, str | None]:
     l1 = _profile.model_lineage(primary_model, skill="paper-write")
@@ -682,7 +581,6 @@ def check_cross_family_lineage(primary_model: str, cross_model: str) -> tuple[st
     indep = bool(l1 and l2 and l1 != l2)
     warn = None if indep else f"WARNING: cross-family lineage ({primary_model}:{l1 or 'unknown'} vs {cross_model}:{l2 or 'unknown'}) not confirmed distinct."
     return l1, l2, indep, warn
-
 
 def call_reviewer_text(
     prompt: str, *, cwd: Path, model: str, effort: str = "high", out_file: Path,
@@ -717,7 +615,6 @@ def call_reviewer_text(
     txt = out_file.read_text(encoding="utf-8-sig", errors="replace") if out_file.is_file() else (proc.stdout or "")
     return True, txt, actual_mdl
 
-
 def call_reviewer_json(
     prompt: str, *, cwd: Path, model: str, effort: str = "high", out_file: Path,
     timeout: int = DEFAULT_EXEC_TIMEOUT, idle_timeout: Any = UNSET_IDLE_TIMEOUT,
@@ -749,7 +646,6 @@ def call_reviewer_json(
     if ok and isinstance(diag, str) and diag.startswith("recovered_on_retry("):
         diag = "recovered_on_retry"
     return ok, parsed, raw, actual_mdl, diag
-
 
 def format_outline_compact(payload: dict[str, Any], *, out_dir: Path | None = None) -> str:
     ok_lbl = "PASS" if payload.get("ok", True) else "FAIL"
@@ -792,7 +688,6 @@ def format_outline_compact(payload: dict[str, Any], *, out_dir: Path | None = No
     if footer:
         phys.append(footer)
     return "\n".join(phys[:20]) + "\n"
-
 
 def format_review_compact(payload: dict[str, Any], *, out_dir: Path | None = None) -> str:
     mode = one_line(payload.get("mode") or ("compare" if payload.get("verdict") else "review"), 32)
