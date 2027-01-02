@@ -17,6 +17,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
    - **Bounded Contexts & Dual-IR Separation:** Keep clean computational interfaces between **(1) Discovery & Formal Spec (`program.json`, Lean cones, natural-distribution probes)**, **(2) Physical-Constraint Simulation & Execution (`Proofline` Roofline with explicit time-vs-VRAM objective toggles, never synthetic `FakeTensor` zero-fill distortion)**, and **(3) Front-End Paper Semantic IR (`PaperBasis` / `rds paper pack`) vs. Back-End Reader Simulation & Layout**.
    - **Value-Stream Swarms (Anti-Conway's Law):** Agent swarms reorganize at zero cost—organize workers along vertical value streams owning a shared Canonical IR and disjoint single-writer file scopes so workers never invent local shadow IRs or collide on shared files.
    - **Telemetry as Data Science, Historical Replay & Error Budgets:** Replace guesswork and micro-batch human code-review bottlenecks with Obelisk telemetry, executable historical replay simulation (`rds ops sim`), automated parity/integration verification, and recurrence-gated **Error Budgets** (tolerate `<3`-session one-off noise to preserve iteration speed; enforce systemic fixes at `>=3` sessions and cap prose self-review at `<=2` rounds per unchanged scientific evidence digest).
+7. **Root-Cause Engineering & Physical Hardware Limits:** Refuse workarounds, caches, timeouts, limits, and caps as crutches until the code fixes the root cause and is fast enough. On hot paths and at scale, compute hardware limits in bandwidth, cycles, cores, or frame time, iterate aggressively toward them, and keep only measured wins; keep rare edge-case bug fixes simple.
 
 ## Epigraphs
 
@@ -24,6 +25,8 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 > “The first principle is that you must not fool yourself—and you are the easiest person to fool.” / “What I cannot create, I do not understand.” — **Richard P. Feynman** (1974, 1988)
 > “Strong inference: (1) devise alternative hypotheses; (2) devise a crucial experiment excluding one or more; (3) carry it out cleanly; (1′) recycle.” — **John R. Platt** (1964) · **T. C. Chamberlin** (1890)
 > “The purpose of computing is insight, not numbers.” — **Richard W. Hamming** (1962)
+> “Do the hard, right thing. Refuse workarounds, face the pain, fix the root cause. Caches, timeouts, limits, and caps are crutches until the code is fast enough.” / “做艰难却正确的事：拒绝权宜之计，直面痛苦修根因；缓存、超时与上限在代码足够快之前只是拐杖。” — **Engineering Maxim**
+> “Push performance to physical limits. On hot paths and at scale, never accept the first working result. Compute hardware limits in bandwidth, cycles, cores, or frame time, iterate aggressively toward them, and keep only measured wins. Keep rare edge-case bug fixes simple.” / “把性能推向物理极限：热点与规模上先算带宽/周期/核心/帧时间硬件下界，迭代逼近且只留实测净收益；冷门边界 bug 修复保持简单克制。” — **Performance Maxim**
 
 ## 1. Five Enforceable Development Rules
 
