@@ -25,3 +25,9 @@
 ## 3. Thin `Comparator` Specification Separation
 
 Separate concise (`<=220`-line) `Spec` / `Challenge` Lean files (zero custom `axiom`, `sorry`, `sorryAx`, `unsafe`, `opaque`, `partial`, or `native_decide`) from `Proof` implementation modules, verified mechanically via `rds zero-to-one --check-specs <dir>`.
+
+## 4. Orthogonal Frontier, Compounding Priority & Anti-Defensive Discipline
+
+1. **Collective-failure minimal witness:** Construct a `<=10`-line minimal witness where all incumbent methods simultaneously fail (`0` or collapse), isolate the shared structural obstruction, and ban `A+B` method patchwork.
+2. **Field-wide assumption inversion:** List 3 unexamined field-wide default assumptions, invert each explicitly, and derive the minimal viable mathematical or physical object under the inverted premise via structural obstruction lookup (`rds memory graph analogy`), never buzzword recombination.
+3. **Anti-defensive claims & compounding priority:** State bold falsifiable claims without hedging qualifiers paired with a hard kill line; prioritize highest `Blast Radius` / `frequency x failure-cost` compounding bottlenecks (Rule of Two -> promote to tested primitive); admit orthogonal directions by strict separation on minimal witnesses before large-benchmark scaling.
