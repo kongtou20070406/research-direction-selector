@@ -32,6 +32,8 @@ from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
 
+from rds.memory import ctx_index as _cidx  # noqa: E402
+
 SCHEMA_VERSION = "rds.ctx_graph.v1"
 VALID_EDGE_KINDS = frozenset({"used", "generated", "associated", "derived_from"})
 BLOBS_DIR, NODES_FILE, EDGES_FILE = "blobs", "nodes.jsonl", "edges.jsonl"
@@ -259,6 +261,7 @@ class ContextGraph:
         self.edges_path, self.snapshots_path = self.root / EDGES_FILE, self.root / SNAPSHOTS_FILE
         self.sqlite_path, self._lock, self._has_fts5 = self.root / SQLITE_FILE, threading.RLock(), False
         self._read_only = bool(read_only)
+        self._ro_conn: sqlite3.Connection | None = None
         self._ro_mem_conn: sqlite3.Connection | None = None
         self._batch_depth = 0
         self._batch_conn: sqlite3.Connection | None = None
@@ -268,10 +271,12 @@ class ContextGraph:
             self.init()
 
     def close(self) -> None:
-        if self._ro_mem_conn is not None:
-            with contextlib.suppress(sqlite3.Error):
-                self._ro_mem_conn.close()
-            self._ro_mem_conn = None
+        for attr in ("_ro_conn", "_ro_mem_conn"):
+            conn = getattr(self, attr, None)
+            if conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+                setattr(self, attr, None)
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
@@ -288,6 +293,8 @@ class ContextGraph:
                 if is_outer:
                     conn = self._connect()
                     self._ensure_schema(conn)
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN")
                     self._batch_conn, self._batch_node_buf, self._batch_edge_buf = conn, [], []
                 else:
                     assert conn is not None
@@ -340,6 +347,7 @@ class ContextGraph:
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         conn.executescript(_SCHEMA_SQL)
+        conn.executescript(_cidx.INDEX_SCHEMA_SQL)
         try:
             conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(id UNINDEXED, text, tokenize='unicode61')")
             self._has_fts5 = True
@@ -348,14 +356,19 @@ class ContextGraph:
 
     def _insert_node(self, conn: sqlite3.Connection, node: Node, *, ignore: bool = False) -> None:
         verb = "INSERT OR IGNORE" if ignore else "INSERT"
+        nd_dict = node.to_dict()
         vals = (
             node.id, node.logical_id, node.valid_time, node.recorded_at, node.media_type, node.blob_ref,
             json.dumps(list(node.tags), ensure_ascii=False),
-            json.dumps(list(node.span) if node.span is not None else None), _dump(node.to_dict()),
+            json.dumps(list(node.span) if node.span is not None else None), _dump(nd_dict),
         )
-        conn.execute(f"{verb} INTO nodes(id,logical_id,valid_time,recorded_at,media_type,blob_ref,tags_json,span_json,raw_json) VALUES (?,?,?,?,?,?,?,?,?)", vals)
+        cur = conn.execute(f"{verb} INTO nodes(id,logical_id,valid_time,recorded_at,media_type,blob_ref,tags_json,span_json,raw_json) VALUES (?,?,?,?,?,?,?,?,?)", vals)
+        if ignore and cur.rowcount == 0:
+            return
+        seq = int(cur.lastrowid)
         if self._has_fts5:
             conn.execute("INSERT INTO nodes_fts(id, text) VALUES (?, ?)", (node.id, _search_text(node)))
+        _cidx.insert_derived_node(conn, seq, nd_dict)
 
     def _insert_edge(self, conn: sqlite3.Connection, edge: Edge, *, ignore: bool = False) -> None:
         verb = "INSERT OR IGNORE" if ignore else "INSERT"
@@ -543,12 +556,24 @@ class ContextGraph:
     def _snapshot_cut(self, snapshot: str | dict[str, Any] | None) -> tuple[int | None, int | None]:
         if not snapshot:
             return None, None
-        obj = snapshot if isinstance(snapshot, dict) else self.load_snapshot(str(snapshot))
-        if obj is None:
-            raise KeyError(f"SNAPSHOT_NOT_FOUND:{snapshot!r}")
-        core = {k: obj[k] for k in ("label", "node_seq", "edge_seq", "node_count", "edge_count", "nodes_digest", "edges_digest", "recorded_at") if k in obj}
-        if obj.get("snapshot_id") != f"snap_{_sha256(_dump(core, compact=True).encode('utf-8'))[:16]}":
-            raise ValueError(f"SNAPSHOT_HASH_MISMATCH:{obj.get('snapshot_id')}")
+        _snap_fields = ("label", "node_seq", "edge_seq", "node_count", "edge_count", "nodes_digest", "edges_digest", "recorded_at")
+        if isinstance(snapshot, dict):
+            obj = snapshot
+            core = {k: obj[k] for k in _snap_fields if k in obj}
+            if obj.get("snapshot_id") != f"snap_{_sha256(_dump(core, compact=True).encode('utf-8'))[:16]}":
+                raise ValueError(f"SNAPSHOT_HASH_MISMATCH:{obj.get('snapshot_id')}")
+            recorded = self.load_snapshot(str(obj.get("snapshot_id") or ""))
+            if recorded is None:
+                raise ValueError(f"SNAPSHOT_UNKNOWN_IN_GRAPH:{obj.get('snapshot_id')}")
+            if any(recorded.get(k) != obj.get(k) for k in _snap_fields):
+                raise ValueError(f"SNAPSHOT_HASH_MISMATCH:{obj.get('snapshot_id')}")
+        else:
+            obj = self.load_snapshot(str(snapshot))
+            if obj is None:
+                raise KeyError(f"SNAPSHOT_NOT_FOUND:{snapshot!r}")
+            core = {k: obj[k] for k in _snap_fields if k in obj}
+            if obj.get("snapshot_id") != f"snap_{_sha256(_dump(core, compact=True).encode('utf-8'))[:16]}":
+                raise ValueError(f"SNAPSHOT_HASH_MISMATCH:{obj.get('snapshot_id')}")
         n_seq, e_seq = int(obj["node_seq"]), int(obj["edge_seq"])
         with self._conn_ctx() as conn:
             n_rows = conn.execute(f"SELECT {_idx_sql('nodes')} FROM nodes WHERE seq <= ? ORDER BY seq", (n_seq,)).fetchall()
@@ -561,36 +586,73 @@ class ContextGraph:
         return n_seq, e_seq
 
     def rebuild_sqlite(self) -> dict[str, int]:
-        with self._lock, self._conn_ctx() as conn:
-            for tbl in ("nodes", "edges", "snapshots", *(["nodes_fts"] if self._has_fts5 else [])):
-                conn.execute(f"DELETE FROM {tbl}")
-            conn.execute("DELETE FROM sqlite_sequence")
-            nodes, edges, snaps = _read_jsonl(self.nodes_path), _read_jsonl(self.edges_path), _read_jsonl(self.snapshots_path)
-            for obj in nodes:
-                self._insert_node(conn, Node.from_dict(obj), ignore=True)
-            for obj in edges:
-                self._insert_edge(conn, Edge.from_dict(obj), ignore=True)
-            for sn in snaps:
-                vals = (sn["snapshot_id"], str(sn.get("label") or ""), int(sn["node_seq"]), int(sn["edge_seq"]), str(sn.get("recorded_at") or ""), _dump(sn))
-                conn.execute("INSERT OR IGNORE INTO snapshots(snapshot_id,label,node_seq,edge_seq,recorded_at,raw_json) VALUES (?,?,?,?,?,?)", vals)
-            conn.commit()
-            return {"nodes": len(nodes), "edges": len(edges), "snapshots": len(snaps)}
+        with self._lock:
+            if self._batch_depth > 0 or self._batch_conn is not None:
+                raise RuntimeError("CANNOT_REBUILD_INSIDE_BATCH")
+            with self._conn_ctx() as conn:
+                for tbl in ("nodes", "edges", "snapshots", "node_meta", "node_families", *(["nodes_fts"] if self._has_fts5 else [])):
+                    conn.execute(f"DELETE FROM {tbl}")
+                conn.execute("DELETE FROM sqlite_sequence")
+                nodes, edges, snaps = _read_jsonl(self.nodes_path), _read_jsonl(self.edges_path), _read_jsonl(self.snapshots_path)
+                for obj in nodes:
+                    self._insert_node(conn, Node.from_dict(obj), ignore=True)
+                for obj in edges:
+                    self._insert_edge(conn, Edge.from_dict(obj), ignore=True)
+                for sn in snaps:
+                    vals = (sn["snapshot_id"], str(sn.get("label") or ""), int(sn["node_seq"]), int(sn["edge_seq"]), str(sn.get("recorded_at") or ""), _dump(sn))
+                    conn.execute("INSERT OR IGNORE INTO snapshots(snapshot_id,label,node_seq,edge_seq,recorded_at,raw_json) VALUES (?,?,?,?,?,?)", vals)
+                conn.execute("PRAGMA optimize")
+                conn.commit()
+                fams_cnt = int(conn.execute("SELECT COUNT(*) FROM node_families").fetchone()[0])
+                return {"nodes": len(nodes), "edges": len(edges), "snapshots": len(snaps), "node_families": fams_cnt}
+
+    def rebuild_index(self) -> dict[str, int]:
+        """Atomically rebuild `graph.sqlite` (including `node_meta`, `node_families`, and composite edge indexes) from JSONL."""
+        return self.rebuild_sqlite()
+
+    def snapshot_cut(self, snapshot: str | dict[str, Any] | None = None) -> tuple[int | None, int | None]:
+        """Public verified snapshot cut `(max_node_seq, max_edge_seq)` for indexed lenses."""
+        return self._snapshot_cut(snapshot)
+
+    def has_indexed_projection(self) -> bool:
+        """Return True iff `node_meta` and `node_families` exist and match `nodes` count & max(seq)."""
+        with self._conn_ctx() as conn:
+            return _cidx.has_current_index(conn)
+
+    def get_nodes_by_ids(self, node_ids: Sequence[str], *, snapshot: str | dict[str, Any] | None = None) -> dict[str, Node]:
+        """Batch-fetch & hash-verify specific nodes by ID in chunked SQL `IN (...)` queries."""
+        uniq = list(dict.fromkeys(str(i).strip() for i in node_ids if str(i).strip()))
+        if not uniq:
+            return {}
+        n_cut, _ = self._snapshot_cut(snapshot)
+        cut_sql, tail = (" AND seq <= ?", (n_cut,)) if n_cut is not None else ("", ())
+        out: dict[str, Node] = {}
+        with self._conn_ctx() as conn:
+            for start in range(0, len(uniq), 500):
+                chunk = uniq[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                sql = f"SELECT {_idx_sql('nodes')} FROM nodes WHERE id IN ({ph}){cut_sql}"
+                for r in conn.execute(sql, (*chunk, *tail)):
+                    out[str(r[0])] = Node.from_dict(_verify_row_hash("nodes", r[0], r[-1], r[1:-1]))
+        return out
 
     def _connect_readonly(self) -> tuple[sqlite3.Connection, bool]:
         if self.sqlite_path.is_file():
+            if self._ro_conn is not None:
+                return self._ro_conn, False
             uri = self.sqlite_path.as_uri()
             try:
                 conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=5.0)
                 conn.row_factory = sqlite3.Row
-                has_fts = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").fetchone() is not None
-                self._has_fts5 = has_fts
-                return conn, True
+                self._has_fts5 = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").fetchone() is not None
+                self._ro_conn = conn
+                return conn, False
             except sqlite3.OperationalError:
                 conn = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True, timeout=5.0)
                 conn.row_factory = sqlite3.Row
-                has_fts = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").fetchone() is not None
-                self._has_fts5 = has_fts
-                return conn, True
+                self._has_fts5 = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").fetchone() is not None
+                self._ro_conn = conn
+                return conn, False
         if self._ro_mem_conn is None:
             mem = sqlite3.connect(":memory:")
             mem.row_factory = sqlite3.Row
@@ -829,8 +891,16 @@ class ContextGraph:
                     if not isinstance(parsed, dict) or _dump(parsed) != canon[rid]:
                         errors.append(f"SQLITE_{tag}_CONTENT_MISMATCH:{rid}")
                 errors.extend(f"SQLITE_MISSING_{tag}:{mid}" for mid in canon.keys() - seen)
+            _cidx.verify_derived_index(conn, nodes, errors)
 
     def stats(self, *, snapshot: str | dict[str, Any] | None = None) -> dict[str, Any]:
+        n_cut, e_cut = self._snapshot_cut(snapshot)
+        with self._conn_ctx() as conn:
+            if _cidx.has_current_index(conn):
+                return _cidx.indexed_stats(
+                    conn, root=str(self.root), schema=SCHEMA_VERSION,
+                    has_fts5=self._has_fts5, n_cut=n_cut, e_cut=e_cut,
+                )
         nodes, edges = self.list_nodes(snapshot=snapshot), self.find_edges(snapshot=snapshot)
         by_kind: dict[str, int] = {}
         by_role: dict[str, int] = {}
