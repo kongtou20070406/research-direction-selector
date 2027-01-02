@@ -243,9 +243,7 @@ def test_pdf_hygiene_and_squeeze_gates_positive_and_negative(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 # 4. Isolated blank-context review bundle (review_panel.py --blank-bundle)
 # ---------------------------------------------------------------------------
-def test_review_panel_blank_bundle_strips_comments_and_renders_pages(tmp_path: Path) -> None:
-    rp = _load("review_panel", REVIEW_PANEL)
-
+def test_review_panel_blank_bundle_strips_comments(tmp_path: Path) -> None:
     (tmp_path / "sec1.tex").write_text(
         "% gate-sorry: secret internal note\n"
         "Accuracy reaches 95\\% on holdout. % inline author memo\n"
@@ -257,27 +255,24 @@ def test_review_panel_blank_bundle_strips_comments_and_renders_pages(tmp_path: P
         "% top secret draft comment\n\\input{sec1}\n",
         encoding="utf-8",
     )
-    _write_simple_pdf(tmp_path / "main.pdf", "Rendered review page 1")
 
     bundle_out = tmp_path / "isolated_bundle"
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     proc = subprocess.run(
         [
             sys.executable, "-E", "-s", "-X", "utf8", "-B",
-            str(ROOT / "scripts" / "rds_cli.py"), "review", str(main_tex), "--blank-bundle", "--out-dir", str(bundle_out), "--dpi", "120",
+            str(ROOT / "scripts" / "rds_cli.py"), "review", str(main_tex), "--blank-bundle", "--out-dir", str(bundle_out),
         ],
         capture_output=True, text=True, encoding="utf-8", env=env, check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     info = json.loads(proc.stdout)
-    paper_txt = Path(info["manuscript_file"]).read_text(encoding="utf-8")
+    paper_txt = (Path(info["bundle_dir"]) / "manuscript.tex").read_text(encoding="utf-8")
     assert "95\\%" in paper_txt
     assert "Line break \\\\" in paper_txt
     assert "gate-sorry" not in paper_txt
     assert "inline author memo" not in paper_txt
     assert "top secret" not in paper_txt
-    assert info["rendered_pages"] == 1
-    assert (Path(info["pages_dir"]) / "page-01.png").is_file()
 
     # Negative: missing target returns exit code 1
     bad = subprocess.run(

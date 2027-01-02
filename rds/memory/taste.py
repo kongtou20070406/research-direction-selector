@@ -1,146 +1,31 @@
-"""Scientific taste, query-aware empirical anchors, project brief, and `<500`-token `rds memory wake`.
-
-Absorbs `scripts/rds_taste.py` + `scripts/experience_brief.py` + SessionStart wake (`I1`, `I2`, `I5`).
-Strictly non-blocking (`--local-only --no-refresh`), hard-capped `<500` tokens (`<=1,800` chars UTF-8)
-to preserve ~99% KV-cache prefix alignment across turns.
-"""
+"""Scientific taste Clinical Core, Graph-First `<500`-token `rds memory wake`, and transition-deduped delta brief."""
 
 from __future__ import annotations
 
 import argparse
-import datetime as _dt
-import functools
 import hashlib
 import json
-import os
 import re
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
-import unicodedata
 
 sys.dont_write_bytecode = True
 
 from rds.kernel import fs as _fs  # noqa: E402
 from rds.kernel import profile as _profile  # noqa: E402
 from rds.kernel import workspace as _ws  # noqa: E402
-from rds.memory import tracekb as _tkb  # noqa: E402
 
-_now_ts = time.time
 MAX_CHARS = 1800
-DELTA_MAX_CHARS = 900
 WAKE_DEFAULT_MAX_TOKENS = 499
 WAKE_CHAR_PER_TOKEN = 3.5
-SEEN_ANCHORS_CAP = 128
-_KB_STATEMENT_LIMIT = 340
 _CACHE_VERSION = 2
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TASTE_PATH = _REPO_ROOT / "skills" / "research-gate" / "references" / "scientific-taste.md"
-_CONFIRM_RE = _ws.CONFIRM_RE
-_COMPACT_RE = _ws.COMPACT_RE
-
-_ANTI_RE = re.compile(r"反默认认知|默认直觉|counter[- ]?intuition|anti[- ]?default", re.I)
 _QUOTE_RE = re.compile(r"^-\s+\*\*([^*]+)\*\*([^:：]*)[:：]\s*(.+)$")
-_ASCII_RE = re.compile(r"[a-z0-9]+")
-_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]{2,}")
-_SCALE_RE = re.compile(r"^(?:\d+(?:\.\d+)?[mbkt]|\d+[ld]|\d+x\d+)$")
-_STRIP_RE = re.compile(
-    r"(?:^\s*/[\w-]+(?:\s+[^\n]*)?$|[A-Za-z]:[\\/][^\s\"'`]+|(?:[\w.-]+[\\/])+[\w.-]+|"
-    r"\b[\w.-]+\.(?:py|md|json|jsonl|tex|bib|sh|ps1|yml|yaml|toml|txt|csv|npz|pt|pth|ckpt)\b|--[a-zA-Z0-9][\w-]*)",
-    re.I,
-)
-_WRITING_RE = re.compile(
-    r"(?:论文|摘要|引言|审稿|rebuttal|abstract).{0,24}(?:写作|重写|改写|润色|去\s*ai\s*味|rewrite|polish)|"
-    r"(?:重写|改写|润色|rewrite|polish).{0,24}(?:论文|摘要|引言|abstract)",
-    re.I | re.S,
-)
-_HDR_RE = re.compile(r"^\s*[\[【][^\]】\n]{0,100}[\]】]\s*")
-_DEF_RE = re.compile(r"(?:——|—|--)?\s*默认直觉\s*[:：]")
-_LAT_RE = re.compile(r"最新认知\s*[:：]")
-_FT_RE = re.compile(r"(?:[。；;]\s*|\n)前提\s*[:：]")
-_CL_SPLIT_RE = re.compile(r"(?<![A-Za-z0-9_\u0370-\u03ff'’])(?=[（(][1-9]\d?[）)])")
-_CL1_RE = re.compile(r"(?<![A-Za-z0-9_\u0370-\u03ff'’])[（(]1[）)]")
-_CL2_RE = re.compile(r"(?<![A-Za-z0-9_\u0370-\u03ff'’])[（(]2[）)]")
-_SENT_RE = re.compile(r"(?<=[。！？；;\n])")
-_FILLER_RE = re.compile(r"[\s的了把和与在对中里上下吗呢啊吧呀哦就也都还再又被让给向从到着过]+")
-_CROSS_STEMS = frozenset({"跨项目", "cross-project"})
-_SEARCH_SHORT = frozenset({"ai", "kv", "gn", "rl", "lm", "lr"})
-
-_STOP_ASCII = frozenset((
-    "ai pr ci id in ok okay no yes go do to of on or by is at as be it my we us py md sh an if up so the and for with that this from have are was were can not but all "
-    "one two use run fix add get set new old now see try let how why what when where which who done help please just check update merge commit push pull test tests code "
-    "file files script scripts hook hooks cli json jsonl yaml toml git pip npm pytest rds brief status compact preserve context slash command windows linux macos path env "
-    "port docker http https url dir disk log logs colab hub daemon process ssh wsl branch main tag tags error warn info true false null none str int dict list bool scratch "
-    "tmp temp cache config build debug readme rename folder bug diff patch copy sync lint router skill skills workflow workspace lock upgrade"
-).split())
-_STRONG_ASCII = frozenset((
-    "jepa tta ttt lora rope muon scion kv sft rlvr triton lean4 cudagraph alibi rmsnorm mamba ssm ode pde gn mpc cem lqr vla vit moe bpe fp32 bf16 fp16 tf32 ddp gqa swa "
-    "swa64 ffn mhsa kl nce fpo loca tacit polarreg deltanet smelt strm lyapunov clt tbptt oof ood erm flashattention flexattention cuda z3 sympy roofline rebuttal"
-).split())
-_WEAK_ASCII = frozenset((
-    "scaling loss losses grad gradient gradients norm probe probes rollout residual residuals latent ablation ablations baseline baselines train training eval evaluation "
-    "inference pretrain finetune finetuning pretraining distillation quantization pruning sparse sparsity attention transformer recurrent recurrence embedding embeddings "
-    "logit logits softmax dropout activation activations manifold geometry drift convergence generalization overfit overfitting underfit collapse variance covariance "
-    "spectral eigen eigenvalue singular tensor kernel kernels benchmark benchmarks dataset datasets synthetic counterfactual causal causality invariance invariant theorem "
-    "lemma proof bound bounds stability reward rewards perplexity accuracy rmse mse mae nll optimizer warmup epoch epochs lr backprop autograd jacobian hessian mlp cnn "
-    "rnn gnn vae gan diffusion autoregressive cosine regularization regularizer hyperparameter hyperparameters unsupervised supervised reinforcement representation "
-    "representations whitening orthogonal orthogonality damping attractor extrapolation interpolation calibration uncertainty entropy hallucination alignment memorization "
-    "forgetting grokking curriculum"
-).split())
-_STRONG_CJK = frozenset((
-    "世界模型tta 世界模型 快权重 快偏置 潜推理 去对消 因果移植 梯度截断 测试时适应 测试期适应 测试期计算 论文写作 论文摘要 消融实验 状态追踪 零残差 流形几何 "
-    "形式化验证 形式化边界 前向学习 无反传学习 键空间白化 有效感受野 观察者效应 不动点 信用分配 外推 反事实 防坍缩 在策略蒸馏 自博弈 扩散语言模型 缩放律 "
-    "谱优化器 抽象推理 非侵入物理探针 乐观规划 跨局持续演化 参数化内化 冻结kv 零反传 吸引子 停机律 停机机制 线性探针 写作铁律 去ai味"
-).split())
-_WEAK_CJK = frozenset((
-    "梯度 残差 门控 探针 收敛 泛化 掉点 训练 推理 摘要 流形 阻尼 正交 白化 微调 蒸馏 过拟合 坍缩 塌缩 漂移 缩放 算力 延迟 显存 审稿 引言 基线 对照 证伪 停机 循环 "
-    "稀疏 量化 噪声 偏置 表征 规划 探索 奖励 边界 稳定性 压缩 遗忘 归因 接触 记忆 权重 对齐 采样 优化器 注意力 层数 深度 架构 损失 精度 预测 解码 插值 验证器 超网络 "
-    "物理 几何 动力学 方程 写作"
-).split())
-_STOP_CJK = frozenset((
-    "参数 优化 问题 方法 继续 测试 代码 看看 一下 帮我 顺便 觉得 知识 常识 反常识 反默认 认知 默认直觉 最新认知 钩子 需要 还有 修改 改下 改一下 修复 重构 提交 合并 配置 "
-    "单测 路由 缓存 文件 脚本 函数 模块 工具 项目 仓库 工作 进展 状态 如何 怎么 什么 为什么 可以 没有 一个 这个 那个 我们 现在 应该 是不是 感觉 这里 那里 以及 或者 但是 "
-    "如果 因为 所以 已经 还是 不要 不能 直接 完全 进行 使用 通过 关于 分析 检查 排查 处理 实现 增加 删除 调整 设置 更新 同步 展示 显示 输出 返回 支持 确保 保持 避免 防止 "
-    "提供 目前 之前 之后 当前 再看 看下 看一下 帮看 请问 今天 明天 准备 运行 执行 开始 完成 好的 可以吗 行不行 没问题 就这样 下一步 知识库 经验 摘录 锚点 检索 注入 触发 "
-    "去重 预算 上限 阈值 重写 改写 润色 论文 目录 临时 重命名 环境变量 守护进程 重启 端口 磁盘 报错 日志"
-).split())
-_CJK_LEX = {**{t: 2 for t in _WEAK_CJK}, **{t: 4 for t in _STRONG_CJK}}
-_MIXED_CJK = tuple((t, w) for t, w in _CJK_LEX.items() if not _CJK_RE.fullmatch(t))
-_PURE_CJK_RE = re.compile("|".join(map(re.escape, sorted((t for t in _CJK_LEX if _CJK_RE.fullmatch(t)), key=len, reverse=True))))
-_STOP_CJK_RE = re.compile("|".join(map(re.escape, sorted(_STOP_CJK, key=len, reverse=True))))
-_SYN = {"测试期适应": "测试时适应", "塌缩": "坍缩", "无反传学习": "前向学习", "论文摘要": "论文写作"}
-_ALIASES = {
-    "论文写作": ("论文写作", "写作铁律", "去 ai 味", "去ai味", "摘要"),
-    "测试时适应": ("测试时适应", "测试期适应", "tta"),
-    "前向学习": ("前向学习", "前向无反传学习", "无反传学习"),
-    "快权重": ("快权重", "快偏置", "快增量", "快适应"),
-}
-_KB_CACHE: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
-
 _FOCUS_RE = re.compile(r"^\s*-\s*(?:当前主攻|Current Focus)[:：]\s*(.+)$", re.M)
-_RDS_META_HOOK_RE = re.compile(r"(?:知识库|反常识|反默认(?:认知)?|经验锚点|anti[-_ ]?default).{0,16}(?:钩子|hook|检索|注入|触发|去重|召回)", re.I)
-_RDS_TARGET_RE = re.compile(r"\brds[-_]v?\d+\b|\brds_[\w]+\.py\b|\bskill_router(?:\.py)?\b|\bcheck_routes(?:\.py)?\b|\btriggers\.json\b|\brds\s+hook\b", re.I)
-_ENGINEERING_RE = re.compile(r"\.(?:py|json|toml|md|sh|yml|yaml)\b|--[a-z][\w-]*|(?<![a-z0-9])(?:pytest|cli|pr|ci|git|pip|npm|ruff|mypy|pyproject|workflow|colab_hub|path|windows)(?![a-z0-9])|守护进程|环境变量", re.I)
-_MAINTENANCE_RE = re.compile(r"修改|改下|改一下|修一下|修复|重构|提交|提\s*pr|合并|安装|升级|报错|配置|重启|检查一下|单测|路由|缓存|清理|排查|同步|(?<![a-z0-9])(?:fix|refactor|merge|install|upgrade|lint|commit|push|debug)(?![a-z0-9])", re.I)
-
-
-def _fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", text or "").casefold()
-
-
-def _asc(norm: str) -> frozenset[str]:
-    return frozenset(_ASCII_RE.findall(norm))
-
-
-def _valid_date(date_s: str, today: _dt.date) -> str:
-    try:
-        raw = (date_s or "").strip()[:10]
-        return raw if len(raw) == 10 and _dt.date.fromisoformat(raw) <= today else ""
-    except ValueError:
-        return ""
 
 
 def _load_profile_dict() -> dict[str, Any]:
@@ -196,213 +81,11 @@ def extract_clinical_core(text: str, *, max_chars: int = 0) -> str:
     return (out[: max_chars - 1].rstrip() + "…") if max_chars > 0 and len(out) > max_chars else out
 
 
-def discover_kb_files(project_root: Path | None = None, profile: dict[str, Any] | None = None, *, vault: Path | str | None = None) -> list[Path]:
-    prof, found, seen = (profile if isinstance(profile, dict) else _load_profile_dict()), [], set()
-
-    def _add(p: Path) -> None:
-        if p.is_file() and (rp := p.resolve()) not in seen:
-            seen.add(rp)
-            found.append(rp)
-
-    if project_root:
-        pr = Path(project_root)
-        for rel in ("knowledge.jsonl", "ledger/knowledge.jsonl", ".rds/knowledge.jsonl", "kb.jsonl"):
-            _add(pr / rel)
-    v_raw = str(vault).strip() if vault is not None else str(prof.get("vault") or "").strip()
-    if v_raw:
-        for d in (Path(v_raw) / "知识库" / "_数据", Path(v_raw) / "knowledge" / "_data"):
-            if d.is_dir():
-                if project_root and Path(project_root).name:
-                    _add(d / f"{Path(project_root).name}.jsonl")
-                for cross in ("跨项目.jsonl", "cross-project.jsonl"):
-                    _add(d / cross)
-    return found
-
-
-def _load_kb_cached(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    try:
-        st = path.stat()
-        key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
-        if key in _KB_CACHE:
-            return _KB_CACHE[key]
-        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    except OSError:
-        return []
-    today, is_local, entries = _dt.date.today(), path.stem.strip().casefold() not in _CROSS_STEMS, []
-    for raw in lines:
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict) or str(obj.get("status", "active")).lower() != "active" or str(obj.get("superseded_by") or "").strip():
-            continue
-        stmt = str(obj.get("statement") or "").strip()
-        if not stmt or "待结卡" in stmt:
-            continue
-        m_hdr, m_lat, m_def = _HDR_RE.match(stmt), _LAT_RE.search(stmt), _DEF_RE.search(stmt)
-        he = m_hdr.end() if m_hdr else 0
-        title = stmt[he : (m_def.start() if (m_def and he <= m_def.start() < m_lat.start()) else m_lat.start())].strip(" —-–:：") if m_lat else ""
-        body = stmt[m_lat.end() :].strip() if m_lat else stmt[he:].strip()
-        if m_lat and (m_ft := _FT_RE.search(body)) and m_ft.start() >= 20:
-            body = body[: m_ft.start() + 1].strip()
-        clauses = tuple(p.strip() for p in _CL_SPLIT_RE.split(body) if p.strip()) if (_CL1_RE.search(body) and _CL2_RE.search(body)) else (body,)
-        if len(clauses) >= 2 and not title and not clauses[0].startswith(("(", "（")):
-            title, clauses = clauses[0].rstrip("：:—-– "), clauses[1:]
-        tags = obj.get("tags") if isinstance(obj.get("tags"), list) else ([obj["tags"]] if isinstance(obj.get("tags"), str) else [])
-        ht, stxt, cts = _fold(" ".join([title, *(str(t) for t in tags)])), _fold(str(obj.get("scope") or "").strip()), tuple(_fold(c) for c in clauses)
-        ha, sa, cas, ds = _asc(ht), _asc(stxt), tuple(_asc(ct) for ct in cts), str(obj.get("date") or obj.get("updated_at") or "").strip()[:10]
-        entries.append({
-            "rid": str(obj.get("id") or "").strip(), "source": str(obj.get("source") or path.stem).strip(), "date": ds, "vdate": _valid_date(ds, today),
-            "kind": str(obj.get("kind") or "").strip(), "scope": str(obj.get("scope") or "").strip(), "stmt": stmt, "is_local": is_local,
-            "digest": hashlib.sha256(stmt.encode("utf-8")).hexdigest()[:16], "is_anti": bool(_ANTI_RE.search(stmt)), "title": title, "clauses": clauses,
-            "ht": ht, "ha": ha, "st": stxt, "sa": sa, "cts": cts, "cas": cas, "all_t": "\n".join([ht, stxt, *cts]), "all_a": ha.union(sa, *cas),
-        })
-    if len(_KB_CACHE) >= 64:
-        _KB_CACHE.clear()
-    _KB_CACHE[key] = entries
-    return entries
-
-
-def _extract_terms(query: str, *, mode: str = "hook", seeded_only: bool = False) -> list[tuple[str, int, bool]]:
-    if not (raw_q := (query or "").strip()):
-        return []
-    cleaned = _STRIP_RE.sub(" ", raw_q) if mode == "hook" else raw_q
-    norm, found = _fold(cleaned), {}
-
-    def _add(term: str, w: int, is_asc: bool) -> str:
-        t = _SYN.get(term, term)
-        if t and t not in _STOP_CJK and not (is_asc and t in _STOP_ASCII and not (mode != "hook" and t in _SEARCH_SHORT)) and (t not in found or w > found[t][1]):
-            found[t] = (t, w, is_asc)
-        return " "
-
-    if _WRITING_RE.search(cleaned):
-        _add("论文写作", 4, False)
-    for tok in _ASCII_RE.findall(norm):
-        if len(tok) < 2 or tok.isdigit():
-            continue
-        w = ((2 if (mode != "hook" and tok in _SEARCH_SHORT) else 0) if tok in _STOP_ASCII else (4 if (tok in _STRONG_ASCII or _SCALE_RE.match(tok)) else (2 if (tok in _WEAK_ASCII or (not seeded_only and len(tok) >= 3)) else 0)))
-        if w:
-            _add(tok, w, True)
-    for t, w in _MIXED_CJK:
-        if t in norm:
-            _add(t, w, False)
-    for run in _CJK_RE.findall(norm):
-        rem = _PURE_CJK_RE.sub(lambda m: _add(m.group(0), _CJK_LEX[m.group(0)], False), run)
-        if not seeded_only:
-            for pc in _FILLER_RE.split(_STOP_CJK_RE.sub(" ", rem)):
-                if len(pc) >= 2 and pc not in _STOP_CJK and (len(pc) <= 8 or mode != "hook"):
-                    _add(pc[:8], 2, False)
-    kept: list[tuple[str, int, bool]] = []
-    for item in sorted(found.values(), key=lambda x: (-x[1], -len(x[0]), x[0])):
-        if not any(item[0] != k[0] and item[0] in k[0] and (item[2] == k[2] or not item[2]) for k in kept):
-            kept.append(item)
-        if len(kept) >= 16:
-            break
-    return kept
-
-
-def has_research_intent(prompt: str) -> bool:
-    terms = _extract_terms(prompt, mode="hook", seeded_only=True)
-    return any(w >= 4 for _, w, _ in terms) or sum(1 for _, w, _ in terms if w == 2) >= 2
-
-
-def _in_zone(term: str, is_asc: bool, text: str, asc: frozenset[str]) -> bool:
-    return (term in asc) if is_asc else ((term in text) or any((a in asc) if a.isascii() else (a in text) for a in _ALIASES.get(term, ())))
-
-
-def _excerpt(ent: dict[str, Any], terms: Sequence[tuple[str, int, bool]], max_chars: int, hook_mode: bool) -> str:
-    stmt, clauses = ent["stmt"], ent["clauses"]
-    if max_chars <= 0 or len(stmt) <= max_chars:
-        return stmt
-    if max_chars == 1:
-        return "" if hook_mode else "…"
-    ptr = f"（全文见 {ent['source']}:{ent['rid']}）" if (ent["source"] and ent["rid"] and len(ent["source"]) + len(ent["rid"]) + 22 <= max_chars) else ""
-    t_raw = ent["title"].strip()
-    pfx = (t_raw[: max(2, min(32, max_chars // 6) - 1)].rstrip("，,、:：—- ") + "…——") if (t_raw and len(t_raw) > min(32, max_chars // 6) and min(32, max_chars // 6) >= 4 and len(ptr) + 60 <= max_chars) else (f"{t_raw}——" if (t_raw and len(t_raw) + len(ptr) + 26 <= max_chars) else "")
-    budget = max_chars - len(pfx) - len(ptr)
-    if budget < 12:
-        pfx, ptr, budget = "", "", max_chars
-    scored = [(sum(w for w, _, _ in sorted(((w, t, a) for t, w, a in terms if _in_zone(t, a, cn, ca)), key=lambda x: (-x[0], x[1]))[:3]), idx) for idx, (cn, ca) in enumerate(zip(ent["cts"], ent["cas"]))]
-    best_sc, best_i = max(scored, key=lambda x: (x[0], -x[1]))
-    txt = clauses[best_i if best_sc > 0 else 0].strip()
-    if len(txt) <= budget:
-        return f"{pfx}{txt}{ptr}"
-    segs = [s for s in _SENT_RE.split(txt) if s.strip()]
-    if len(segs) <= 1 and len(txt) > budget:
-        segs = [s for s in re.split(r"(?<=[，,])", txt) if s.strip()]
-    if len(segs) > 1:
-        lo = hi = max(range(len(segs)), key=lambda i: (sum(w for t, w, a in terms if _in_zone(t, a, _fold(segs[i]), _asc(_fold(segs[i])))), -i))
-        while hi + 1 < len(segs) and len("".join(segs[lo : hi + 2]).strip()) + 2 <= budget:
-            hi += 1
-        while lo > 0 and len("".join(segs[lo - 1 : hi + 1]).strip()) + 2 <= budget:
-            lo -= 1
-        pc = "".join(segs[lo : hi + 1]).strip()
-        if 6 <= len(pc) <= budget:
-            return f"{pfx}{'…' if lo > 0 else ''}{pc}{'…' if hi + 1 < len(segs) else ''}{ptr}"
-    return "" if hook_mode else (stmt[: max_chars - 1].rstrip() + "…")
-
-
-def select_empirical_anchors_detailed(
-    query: str = "", *, project_root: Path | None = None, profile: dict[str, Any] | None = None,
-    kb_files: list[Path] | None = None, limit: int = 3, max_chars: int = 0, mode: str = "auto", max_items: int | None = None,
-) -> list[dict[str, Any]]:
-    eff_limit = max_items if max_items is not None else limit
-    raw_q = (query or "").strip()
-    eff_mode = ("browse" if not raw_q else "search") if (mode or "auto").strip().lower() == "auto" else mode.strip().lower()
-    if eff_mode not in ("hook", "search", "browse"):
-        raise ValueError(f"Invalid anchor selection mode: {mode!r}")
-    if eff_limit <= 0 or (eff_mode != "browse" and not raw_q):
-        return []
-    kb_list = kb_files if kb_files is not None else discover_kb_files(project_root=project_root, profile=profile)
-    entries = [e for p in kb_list for e in _load_kb_cached(p)]
-    if not entries:
-        return []
-    today, terms, ranked = _dt.date.today(), (), []
-    if eff_mode == "browse":
-        for e in entries:
-            if (base := (6 if e["is_anti"] else 0) + (2 if e["kind"] in ("dead_end", "primitive") else 0)) > 0:
-                age = (today - _dt.date.fromisoformat(e["vdate"])).days if e["vdate"] else 999
-                sc = float(base + (3 if age <= 3 else (1 if age <= 7 else 0)))
-                ranked.append(((-sc, -int(e["vdate"].replace("-", "") or "0"), e["source"].casefold(), e["rid"]), e, sc))
-    elif (terms := _extract_terms(raw_q, mode=eff_mode)):
-        for e in entries:
-            if not (active := [(t, w, a) for t, w, a in terms if _in_zone(t, a, e["all_t"], e["all_a"])]):
-                continue
-            sh = [1.5 if _in_zone(t, a, e["ht"], e["ha"]) else (1.15 if _in_zone(t, a, e["st"], e["sa"]) else 0.0) for t, _, a in active]
-            best = (-1.0, 0, 0)
-            for ct, ca in zip(e["cts"], e["cas"]):
-                cs = sorted(((w * m, w) for (t, w, a), sm in zip(active, sh) if (m := (1.0 if (sm < 1.0 and _in_zone(t, a, ct, ca)) else sm)) > 0.0), reverse=True)
-                if cs and (cand := (sum(v for v, _ in cs[:3]), sum(1 for _, w in cs if w >= 4), len(cs))) > best:
-                    best = cand
-            r_sc, shits, dhits = best
-            if (eff_mode == "hook" and not (r_sc >= 4.0 and (shits >= 1 or dhits >= 2))) or (eff_mode == "search" and not (r_sc >= 2.0 and dhits >= 1)):
-                continue
-            tier = 3 if r_sc >= 8.0 else (2 if r_sc >= 6.0 else 1)
-            ranked.append(((-tier, -int(e["is_local"]), -round(r_sc, 4), -shits, -dhits, -int(e["vdate"].replace("-", "") or "0"), e["source"].casefold(), e["rid"]), e, float(r_sc)))
-    ranked.sort(key=lambda x: x[0])
-    has_local, out, seen, cross_n = any(e["is_local"] for _, e, _ in ranked), [], set(), 0
-    for _, e, sc in ranked:
-        tie = (e["source"].casefold(), e["rid"])
-        if (e["rid"] and tie in seen) or (eff_mode == "hook" and has_local and not e["is_local"] and cross_n >= 1):
-            continue
-        if e["rid"]:
-            seen.add(tie)
-        if not (ex := _excerpt(e, terms, max_chars, eff_mode == "hook")):
-            continue
-        cross_n += int(not e["is_local"])
-        out.append({"id": e["rid"], "source": e["source"], "date": e["date"], "kind": e["kind"], "scope": e["scope"], "statement": ex, "_full_digest": e["digest"], "_is_local": e["is_local"], "_score": sc})
-        if len(out) >= eff_limit:
-            break
-    return out
-
-
-def select_empirical_anchors(query: str = "", **kw: Any) -> list[dict[str, str]]:
-    return [{k: d[k] for k in ("id", "source", "date", "kind", "scope", "statement")} for d in select_empirical_anchors_detailed(query, **kw)]
-
-
-def build_taste_block(*, query: str = "", project_root: Path | None = None, profile: dict[str, Any] | None = None, compact: bool = False, anchor_limit: int = 3, max_chars: int = 0) -> str:
+def build_taste_block(
+    *, query: str = "", project_root: Path | None = None, profile: dict[str, Any] | None = None,
+    compact: bool = False, anchor_limit: int = 3, max_chars: int = 0,
+) -> str:
+    del query, anchor_limit
     raw, parts = load_taste_text(project_root=project_root, profile=profile), []
     if compact:
         if (core := extract_clinical_core(raw)):
@@ -411,29 +94,27 @@ def build_taste_block(*, query: str = "", project_root: Path | None = None, prof
             parts.extend(["Epistemic Priors:", *(f"- {q['author']}: {q['quote'].split(' / ')[0].strip()}" for q in quotes)])
     elif raw:
         parts.append(raw)
-    if (anchors := select_empirical_anchors(query=query, project_root=project_root, profile=profile, limit=anchor_limit, mode="auto")):
-        parts.append("\nEmpirical Counter-Intuition Anchors:")
-        parts.extend(
-            f"- {((a['source'] + ':') if a.get('source') else '') + a['id'] + ' ' if a['id'] else ''}"
-            f"[{a['kind']}{' · ' + a['date'] if a.get('date') else ''}] {a['statement']}"
-            for a in anchors
-        )
     out = "\n".join(parts).strip()
     return (out[: max_chars - 1].rstrip() + "…") if max_chars > 0 and len(out) > max_chars else out
 
 
 def _estimate_tokens(text: str) -> int:
     cjk = len(re.findall(r"[\u3400-\u9fff]", text))
-    other = max(0, len(text) - cjk)
-    return int(cjk * 0.9 + other / 3.8) + (1 if text else 0)
+    return int(cjk * 0.9 + max(0, len(text) - cjk) / 3.8) + (1 if text else 0)
 
 
-def _read_state_snapshot(root: Path) -> dict[str, Any]:
-    return _fs.read_json_safe(root / ".rds" / "state.json") or {}
+def _find_local_graph_dir(root: Path) -> Path | None:
+    for s in ("context_graph", "graph"):
+        try:
+            if (root / ".rds" / s / "nodes.jsonl").is_file():
+                return root / ".rds" / s
+        except OSError:
+            continue
+    return None
 
 
 def _extract_focus(root: Path) -> str:
-    for fn in ("BELIEFS.md", "STATUS.md", "NOTEBOOK.md", "GOAL.md"):
+    for fn in ("STATUS.md", "NOTEBOOK.md", "GOAL.md"):
         p = root / fn
         if not p.is_file():
             continue
@@ -451,22 +132,15 @@ def _extract_focus(root: Path) -> str:
 
 
 def build_wake_context(
-    project_root: Path | None = None,
-    *,
-    state: dict[str, Any] | None = None,
-    profile: dict[str, Any] | None = None,
-    env: dict[str, str] | None = None,
-    tracekb_root: Path | None = None,
-    handoff_verify_fn: Callable[[Path], dict[str, Any]] | None = None,
-    obelisk_hints: Sequence[str] = (),
-    max_tokens: int = WAKE_DEFAULT_MAX_TOKENS,
-    local_only: bool = True,
-    no_refresh: bool = True,
+    project_root: Path | None = None, *, state: dict[str, Any] | None = None, profile: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None, tracekb_root: Path | None = None,
+    handoff_verify_fn: Callable[[Path], dict[str, Any]] | None = None, obelisk_hints: Sequence[str] = (),
+    max_tokens: int = WAKE_DEFAULT_MAX_TOKENS, local_only: bool = True, no_refresh: bool = True,
 ) -> dict[str, Any]:
-    """Build `<500`-token SessionStart wake pack (active track + <=4 slots + tombstones + TraceKB hints)."""
+    """Build `<500`-token Graph-First SessionStart wake pack via `compile_working_context_pack`."""
+    del profile, env, tracekb_root
     root = Path(project_root).expanduser().resolve() if project_root is not None else Path.cwd().resolve()
-    prof = profile if isinstance(profile, dict) else _load_profile_dict()
-    st = state if isinstance(state, dict) else _read_state_snapshot(root)
+    st = state if isinstance(state, dict) else (_fs.read_json_safe(root / ".rds" / "state.json") or {})
     dom = str(st.get("domain_slug") or st.get("project_id") or root.name)
     mode = str(st.get("mode") or st.get("profile") or "research")
     rev = int(st.get("state_rev") if st.get("state_rev") is not None else (st.get("revision") or 0))
@@ -482,9 +156,8 @@ def build_wake_context(
                 if int(g.stats().get("node_count") or 0) > 0:
                     hdr = f"[RDS Wake · domain={dom} · mode={mode} · rev={rev}] Main: {trk_title} (goal: {goal_ref})"
                     ftr = "Graph CLI: rds memory graph <pack|apply|run|challenge|analogy|audit|search>"
-                    eff_t, max_c = min(499, max(16, int(max_tokens))), max(120, min(1800, int(max_tokens * WAKE_CHAR_PER_TOKEN)))
-                    p_bud = max(1, eff_t - _estimate_tokens(hdr + "\n" + ftr) - 4)
-                    pk = _cl.compile_working_context_pack(g, task=(trk_title if trk_title != "(unset)" else ""), budget=p_bud)
+                    eff_t, max_c = min(499, max(16, int(max_tokens))), max(120, min(MAX_CHARS, int(max_tokens * WAKE_CHAR_PER_TOKEN)))
+                    pk = _cl.compile_working_context_pack(g, task=(trk_title if trk_title != "(unset)" else ""), budget=max(1, eff_t - _estimate_tokens(f"{hdr}\n{ftr}") - 4))
                     body = [hdr] if (_estimate_tokens(f"{hdr}\n{ftr}") <= eff_t and len(hdr) + len(ftr) + 1 <= max_c) else []
                     for ln in (ln for ln in str(pk.get("rendered") or "").splitlines() if ln.strip()):
                         trial = "\n".join([*body, ln, ftr])
@@ -503,81 +176,27 @@ def build_wake_context(
             pass
 
     lines = [f"[RDS Wake · domain={dom} · mode={mode} · rev={rev}] Main: {trk_title} (goal: {goal_ref})"]
-    slots = st.get("slots") if isinstance(st.get("slots"), dict) else (st.get("promoted_slots") if isinstance(st.get("promoted_slots"), dict) else {})
-    for key, sym in (("champion", "★"), ("baseline", "☆")):
-        ent = slots.get(key)
-        if isinstance(ent, dict) and (nm := str(ent.get("human_name") or ent.get("public_name") or "")):
-            mid = str(ent.get("machine_id") or ent.get("variant_id") or "")
-            lines.append(f"{sym} {nm}" + (f" (= {mid})" if mid else ""))
-    for ch in (slots.get("challengers") or [])[:2]:
-        if isinstance(ch, dict) and (nm := str(ch.get("human_name") or ch.get("public_name") or "")):
-            mid = str(ch.get("machine_id") or ch.get("variant_id") or "")
-            lines.append(f"△ {nm}" + (f" (= {mid})" if mid else ""))
-
-    probes = st.get("anonymous_probes") or []
-    if probes:
-        last = probes[-1] if isinstance(probes[-1], dict) else {}
-        diff_s = str(last.get("human_delta_phrase") or last.get("config_diff") or "")[:60]
-        met_s = str(last.get("metric_delta") or "")[:50]
-        lines.append(f"Round {trk.get('round_id', '?')} probes: {len(probes)} (latest: ★ + {diff_s}{' -> ' + met_s if met_s else ''})")
-
-    quests = [q for q in (st.get("side_quests") or []) if isinstance(q, dict) and str(q.get("status") or "parked") == "parked"]
-    if quests:
-        lines.append(f"Parked ({len(quests)}): " + "; ".join(str(q.get("title") or q.get("objective") or "")[:40] for q in quests[:3]))
-
-    for tb in (st.get("tombstones") or [])[:2]:
-        if isinstance(tb, dict):
-            cls_s = str(tb.get("mechanism_class") or "dead-end")[:45]
-            sum_s = str(tb.get("human_summary") or "")[:90]
-            lines.append(f"✗ {cls_s}: {sum_s}")
-
-    eff_tk_root = tracekb_root if tracekb_root is not None else _tkb.discover_tracekb(prof, env)
-    hints_used: list[dict[str, Any]] = []
-    if eff_tk_root is not None:
-        tk_hints = _tkb.retrieve_hints(f"{dom} {trk_title}", root=eff_tk_root, limit=2, deadline_ms=50)
-        for h in tk_hints:
-            lines.append(f"Hint [{h.source_id} · {h.epistemic_status}]: {h.action[:110]}")
-            hints_used.append({"source_id": h.source_id, "kind": h.kind, "epistemic_status": h.epistemic_status})
     for oh in list(obelisk_hints)[:2]:
         lines.append(f"Mem: {str(oh)[:110]}")
-
-    ho_path = root / ".rds" / "handoff" / "latest.json"
-    if ho_path.is_file():
-        if handoff_verify_fn is not None:
-            try:
-                hv = handoff_verify_fn(ho_path)
-                lines.append(f"Handoff: {hv.get('status', 'UNKNOWN')} ({hv.get('summary', '')[:70]})")
-            except Exception:
-                lines.append("Handoff: PRESENT (verify skipped)")
-        else:
-            ho = _fs.read_json_safe(ho_path) or {}
-            lines.append(f"Handoff {ho.get('handoff_id', 'latest')}: PRESENT (run rds handoff verify)")
-
-    max_chars = max(200, min(1800, int(max_tokens * WAKE_CHAR_PER_TOKEN)))
+    if (ho_path := root / ".rds" / "handoff" / "latest.json").is_file() and handoff_verify_fn is not None:
+        try:
+            hv = handoff_verify_fn(ho_path)
+            lines.append(f"Handoff: {hv.get('status', 'UNKNOWN')} ({str(hv.get('summary', ''))[:70]})")
+        except Exception:
+            lines.append("Handoff: PRESENT (verify skipped)")
+    max_chars = max(200, min(MAX_CHARS, int(max_tokens * WAKE_CHAR_PER_TOKEN)))
     text = "\n".join(lines).strip()
     if len(text) > max_chars:
         text = text[: max_chars - 1].rstrip() + "…"
     est_tok = _estimate_tokens(text)
-    while est_tok > max_tokens and len(text) > 120:
-        text = text[: max(80, int(len(text) * 0.88))].rstrip() + "…"
-        est_tok = _estimate_tokens(text)
     return {
-        "schema": "rds.wake.v1",
-        "domain_slug": dom,
-        "mode": mode,
-        "state_rev": rev,
-        "local_only": bool(local_only),
-        "no_refresh": bool(no_refresh),
-        "estimated_tokens": est_tok,
-        "char_count": len(text),
-        "tracekb_hints": hints_used,
-        "text": text,
+        "schema": "rds.wake.v1", "domain_slug": dom, "mode": mode, "state_rev": rev,
+        "local_only": bool(local_only), "no_refresh": bool(no_refresh),
+        "estimated_tokens": est_tok, "char_count": len(text), "tracekb_hints": [], "text": text,
     }
 
 
-def build_memory_wake(project_root: Path | None = None, **kwargs: Any) -> dict[str, Any]:
-    """Canonical contract alias for `<500`-token `SessionStart` context wake."""
-    return build_wake_context(project_root, **kwargs)
+build_memory_wake = build_wake_context
 
 
 def format_wake_hook_payload(wake: dict[str, Any], *, client: str = "agy") -> dict[str, Any]:
@@ -585,27 +204,6 @@ def format_wake_hook_payload(wake: dict[str, Any], *, client: str = "agy") -> di
     if client == "claude":
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": txt}}
     return {"injectSteps": [{"systemMessage": {"systemMessage": txt}}]}
-
-
-@functools.lru_cache(maxsize=64)
-def _is_rds_tool_repo_cached(root_str: str) -> bool:
-    r = Path(root_str)
-    return (r / "CHARTER.md").is_file() and ((r / "scripts" / "check_routes.py").is_file() or (r / "rds" / "kernel" / "routes_check.py").is_file())
-
-
-def _read_text_clean(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig", errors="replace").strip()
-    except OSError:
-        return ""
-
-
-def _first_lines(path: Path, max_lines: int = 8, max_chars: int = 420) -> str:
-    txt = _read_text_clean(path)
-    if not txt:
-        return ""
-    out = "\n".join([ln.rstrip() for ln in txt.splitlines() if ln.strip()][:max_lines])
-    return (out[: max_chars - 1].rstrip() + "…") if len(out) > max_chars else out
 
 
 def _brief_cache_path(root: Path, session_id: str) -> Path:
@@ -624,72 +222,36 @@ def _clip_delta_line(prefix: str, text: str, max_len: int) -> str:
     return "" if avail < 6 else (prefix + clean[:avail].rstrip() + "…")
 
 
-def _find_local_graph_dir(root: Path) -> Path | None:
-    for s in ("context_graph", "graph"):
-        try:
-            if (root / ".rds" / s / "nodes.jsonl").is_file():
-                return root / ".rds" / s
-        except OSError:
-            continue
-    return None
-
-
 def build_brief(
-    cwd: Path,
-    *,
-    prompt: str = "",
-    profile_path: Path | None = None,
-    session_id: str = "",
-    delta_only: bool = False,
-    same_prompt: bool = False,
+    cwd: Path, *, prompt: str = "", profile_path: Path | None = None,
+    session_id: str = "", delta_only: bool = False, same_prompt: bool = False,
 ) -> str:
-    """Graph-First delta brief (emits `[图谱增量]` when local graph exists; lean BELIEFS/NOTEBOOK fallback)."""
+    """Graph-First transition-deduped delta brief."""
     del prompt, same_prompt
     prof = _profile.load_profile(profile_path) if profile_path else _load_profile_dict()
     root = _ws.find_project_root(cwd)
-    title = str(prof.get("title") or "[Project Context Brief]")
     delta_hdr = str(prof.get("delta_header") or "[State Delta]")
     cfile = _brief_cache_path(root, session_id) if session_id else None
     prev = (_fs.read_json_safe(cfile) or {}) if cfile is not None else {}
-    has_prev = isinstance(prev, dict) and bool(prev)
-    is_delta = bool(session_id and delta_only and has_prev)
-    local_gdir = _find_local_graph_dir(root)
-
-    if local_gdir is not None:
-        from rds.memory import ctx_labels as _clb
-
-        cur_alerts: dict[str, str] = {}
-        if is_delta:
-            prev_seq = int(prev.get("last_graph_seq") or 0)
-            prev_alerts = prev.get("seen_alerts") if isinstance(prev.get("seen_alerts"), dict) else {}
-            cur_seq, g_lines = _clb.build_graph_delta_lines(
-                local_gdir, prev_seq, limit=3, seen_alerts=prev_alerts, alerts_out=cur_alerts,
-            )
-            delta_parts = [c for gl in g_lines if (c := _clip_delta_line("", gl, 200))]
-            if cfile is not None:
-                trimmed = dict(list(cur_alerts.items())[-64:])
-                _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "last_graph_seq": max(prev_seq, cur_seq), "seen_alerts": trimmed})
-            return "" if not delta_parts else (delta_hdr + "\n" + "\n".join(delta_parts))
-        init_seq, _ = _clb.build_graph_delta_lines(local_gdir, 10**12, limit=1, alerts_out=cur_alerts)
-        if cfile is not None:
-            trimmed = dict(list(cur_alerts.items())[-64:])
-            _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "last_graph_seq": init_seq, "seen_alerts": trimmed})
+    is_delta = bool(session_id and delta_only and isinstance(prev, dict) and prev)
+    if (local_gdir := _find_local_graph_dir(root)) is None:
         return ""
-
-    nb_src = (root / "BELIEFS.md") if (root / "BELIEFS.md").is_file() else (root / "NOTEBOOK.md")
-    nb = _first_lines(nb_src, max_lines=6, max_chars=360) if nb_src.is_file() else ""
-    nb_sig = hashlib.sha256(nb.encode("utf-8")).hexdigest()[:12] if nb else ""
+    from rds.memory import ctx_labels as _clb
+    cur_alerts: dict[str, str] = {}
     if is_delta:
-        prev_nb = str(prev.get("nb_sig") or "")
+        prev_seq = int(prev.get("last_graph_seq") or 0)
+        prev_alerts = prev.get("seen_alerts") if isinstance(prev.get("seen_alerts"), dict) else {}
+        cur_seq, g_lines = _clb.build_graph_delta_lines(
+            local_gdir, prev_seq, limit=3, seen_alerts=prev_alerts, alerts_out=cur_alerts,
+        )
+        delta_parts = [c for gl in g_lines if (c := _clip_delta_line("", gl, 200))]
         if cfile is not None:
-            _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "nb_sig": nb_sig})
-        if nb and nb_sig != prev_nb:
-            line = _clip_delta_line("- [BELIEFS/NOTEBOOK 更新] ", nb, 280)
-            return f"{delta_hdr}\n{line}" if line else ""
-        return ""
+            _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "last_graph_seq": max(prev_seq, cur_seq), "seen_alerts": dict(list(cur_alerts.items())[-64:])})
+        return "" if not delta_parts else (delta_hdr + "\n" + "\n".join(delta_parts))
+    init_seq, _ = _clb.build_graph_delta_lines(local_gdir, 10**12, limit=1, alerts_out=cur_alerts)
     if cfile is not None:
-        _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "nb_sig": nb_sig})
-    return f"{title}\n\n{nb}" if nb else ""
+        _fs.atomic_write_json(cfile, {"cache_version": _CACHE_VERSION, "last_graph_seq": init_seq, "seen_alerts": dict(list(cur_alerts.items())[-64:])})
+    return ""
 
 
 def build(cwd: Path, prompt: str = "", **kw: Any) -> str:
@@ -698,11 +260,9 @@ def build(cwd: Path, prompt: str = "", **kw: Any) -> str:
 
 def check_config(project_dir: Path) -> tuple[bool, list[str]]:
     root = Path(project_dir).resolve()
-    if (bp := root / ".agents" / "brief.json").is_file():
-        return (True, []) if isinstance(_fs.read_json_safe(bp), dict) else (False, [".agents/brief.json invalid JSON"])
-    if any((root / m).exists() for m in (".rds/state.json", "GOAL.md", "BELIEFS.md", "NOTEBOOK.md", "program.json")):
+    if any((root / m).exists() for m in (".rds/context_graph/nodes.jsonl", ".rds/state.json", "GOAL.md", "NOTEBOOK.md")):
         return True, []
-    return False, [f"No .rds/state.json, GOAL.md, BELIEFS.md, or NOTEBOOK.md under {root}"]
+    return False, [f"No .rds/context_graph, .rds/state.json, GOAL.md, or NOTEBOOK.md under {root}"]
 
 
 def main_wake(argv: list[str] | None = None) -> int:
@@ -716,10 +276,7 @@ def main_wake(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     wake = build_wake_context(args.root or Path.cwd(), max_tokens=min(499, max(64, args.max_tokens)), local_only=args.local_only, no_refresh=args.no_refresh)
     if args.fmt == "hook":
-        if args.client in ("codex", "pi"):
-            print(wake["text"])
-        else:
-            print(json.dumps(format_wake_hook_payload(wake, client=args.client), ensure_ascii=False))
+        print(wake["text"] if args.client in ("codex", "pi") else json.dumps(format_wake_hook_payload(wake, client=args.client), ensure_ascii=False))
     elif args.fmt == "json":
         print(json.dumps(wake, ensure_ascii=False, indent=2))
     else:
@@ -731,11 +288,11 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] == "wake":
         return main_wake(raw[1:])
-    ap = argparse.ArgumentParser(prog="rds taste", description="Show primary-source scientific taste and empirical anchors.")
+    ap = argparse.ArgumentParser(prog="rds taste", description="Show primary-source scientific taste Clinical Core.")
     ap.add_argument("--query", "-q", default="")
     ap.add_argument("--project", type=Path, default=None)
     ap.add_argument("--compact", action="store_true")
-    ap.add_argument("--anchors", type=int, default=3)
+    ap.add_argument("--anchors", type=int, default=0)
     ap.add_argument("--check", nargs="?", const=Path("."), default=None, type=Path)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(raw)
@@ -744,7 +301,12 @@ def main(argv: list[str] | None = None) -> int:
         print("BRIEF_CHECK OK" if ok else "BRIEF_CHECK FAIL: " + "; ".join(issues))
         return 0 if ok else 1
     if args.json:
-        print(json.dumps({"taste_path": str(resolve_taste_path(project_root=args.project)), "aphorisms": parse_aphorisms(load_taste_text(project_root=args.project)), "empirical_anchors": select_empirical_anchors(query=args.query, project_root=args.project, limit=args.anchors, mode="auto")}, ensure_ascii=False, indent=2))
+        payload = {
+            "taste_path": str(resolve_taste_path(project_root=args.project)),
+            "aphorisms": parse_aphorisms(load_taste_text(project_root=args.project)),
+            "empirical_anchors": [],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(build_taste_block(query=args.query, project_root=args.project, compact=args.compact, anchor_limit=args.anchors))
     return 0

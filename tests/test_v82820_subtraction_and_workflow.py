@@ -27,85 +27,19 @@ from rds.doc import fig_audit as aft  # noqa: E402
 from rds.memory import taste as experience_brief  # noqa: E402
 from rds.doc import audit_claims as mf  # noqa: E402
 from rds.doc import gate as pg  # noqa: E402
-from rds.doc import audit_plain as pc  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.kernel import status as rds_freshness  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402
 from rds.kernel import workspace as rds_hook_signals  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
-from rds.doc import review_panel as rp  # noqa: E402
-from rds.doc import review_rubrics as rrl  # noqa: E402
-from rds.doc import review_triage as rtl  # noqa: E402
-from rds.doc import review_readers as sb  # noqa: E402
 import skill_router  # noqa: E402
 import test_doc_hygiene  # noqa: E402
 
 
-# ── Fix 1: Stage 0 0-.tex Blueprint Pitch & Non-Blocking Gate-1 Advisory ─────
+# ── Fix 2: Clean Deletions & Verify Compact ──────────────────────────────────
 
 
-def test_fix1_stage0_zero_tex_blueprint_pitch_and_advisory_review(tmp_path: Path, capsys) -> None:
-    bp_dir = tmp_path / "stage0_proj"
-    bp_dir.mkdir()
-    (bp_dir / "blueprint.md").write_text(
-        "# Title: Zero-Residual State Projection\n\n"
-        "## Abstract\nUnconstrained recurrent steps drift off-manifold over long horizons. "
-        "We enforce exact zero-residual cancellation so the identity fixed point holds without extra parameters.\n\n"
-        "## Figure 1 Storyboard\nHero: 3D manifold trajectory comparing drift vs cancellation.\n",
-        encoding="utf-8",
-    )
-
-    # 1. prepare_blank_bundle accepts 0-.tex Stage 0 dir ONLY with allow_blueprint=True (blocked in review/freeze!)
-    with pytest.raises(ValueError):
-        rp.prepare_blank_bundle(bp_dir, out_dir=tmp_path / "bundle_blocked")
-    bundle = rp.prepare_blank_bundle(bp_dir, out_dir=tmp_path / "bundle_out", allow_blueprint=True)
-    assert bundle["source_files"] == ["blueprint.md"]
-    assert Path(bundle["manuscript_file"]).name == "paper.md"
-
-    # 1b. In allow_blueprint=True, blueprint.md beats stray fig1.pdf (and does NOT auto-render stray fig1.pdf as manuscript pages!); repo meta docs & ambiguous .md rejected
-    (bp_dir / "fig1.pdf").write_bytes(b"%PDF-1.4\n")
-    bundle_vs_pdf = rp.prepare_blank_bundle(bp_dir, out_dir=tmp_path / "bundle_bp_pdf", allow_blueprint=True)
-    assert bundle_vs_pdf["source_files"] == ["blueprint.md"] and bundle_vs_pdf["rendered_pages"] == 0
-
-    meta_only = tmp_path / "meta_only"
-    meta_only.mkdir()
-    (meta_only / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
-    (meta_only / "README.md").write_text("# Readme\n", encoding="utf-8")
-    (meta_only / "NOTEBOOK.md").write_text("# Notebook\n", encoding="utf-8")
-    with pytest.raises(ValueError):
-        rp.prepare_blank_bundle(meta_only, out_dir=tmp_path / "meta_out", allow_blueprint=True)
-
-    ambig_md = tmp_path / "ambig_md"
-    ambig_md.mkdir()
-    (ambig_md / "draft_a.md").write_text("# Draft A\n", encoding="utf-8")
-    (ambig_md / "draft_b.md").write_text("# Draft B\n", encoding="utf-8")
-    with pytest.raises(ValueError):
-        rp.prepare_blank_bundle(ambig_md, out_dir=tmp_path / "ambig_out", allow_blueprint=True)
-
-    # (`rds pitch` & `build_pitch_prompt` retired in PR #551)
-
-    # 4. Negative: empty directory with 0 .tex/.pdf/.md still fails cleanly with ValueError
-    empty_dir = tmp_path / "empty_paper"
-    empty_dir.mkdir()
-    with pytest.raises(ValueError):
-        rp.prepare_blank_bundle(empty_dir, out_dir=tmp_path / "empty_bundle")
-
-    # 5. Late Gate-1 check in `rds review` is a non-blocking advisory (no exit 2 on missing pitch)
-    pdir = tmp_path / "draft"
-    pdir.mkdir()
-    (pdir / "main.tex").write_text("\\section{Intro}\nClean draft.\n", encoding="utf-8")
-    rc_rev = rds_cli.main(["review", str(pdir), "--dry-run"])
-    _ = capsys.readouterr()
-    assert rc_rev == 0
-
-    # (`run_pitch` retired in PR #551)
-
-
-# ── Fix 2: Real panel_summary Compact Formatting & Clean Deletions ───────────
-
-
-def test_fix2_real_compact_digest_and_deleted_bloat_absent(tmp_path: Path, capsys) -> None:
-    # 1. All 7 deleted bloated/broken scripts stay absent
+def test_fix2_deleted_bloat_absent_and_verify_compact(tmp_path: Path, capsys) -> None:
     deleted = (
         "skills/paper-write/scripts/paper_prose_ratchet.py",
         "skills/paper-write/scripts/paper_numeric_profile.py",
@@ -118,82 +52,6 @@ def test_fix2_real_compact_digest_and_deleted_bloat_absent(tmp_path: Path, capsy
     for rel in deleted:
         assert not (ROOT / rel).exists(), f"Deleted script reappeared: {rel}"
 
-    # 2. format_review_compact reads REAL panel_summary.json keys (never method=? or 0 blockers)
-    real_panel = {
-        "ok": True,
-        "mode": "review",
-        "tier": "all",
-        "review_round": 2,
-        "consensus_score_6": 4.6,
-        "subscores": {"method": 5.0, "novelty": 4.5, "exposition": 4.2},
-        "triage": {
-            "recommended_track": "track3_bounded_polish",
-            "ai_slop_risk": "low",
-            "evidence_blockers": [{"severity": "major", "issue": "Missing seed variance on Task B"}],
-            "prose_blockers": [{"severity": "minor", "issue": "Unclear symbol gamma in Sec 3"}],
-        },
-    }
-    digest = rp.format_review_compact(real_panel, out_dir=tmp_path / "rev_out")
-    assert "method=5.0" in digest and "novelty=4.5" in digest and "exposition=4.2" in digest
-    assert "method=?" not in digest
-    assert "Missing seed variance on Task B" in digest
-    assert "round=2" in digest
-
-    real_pitch = {
-        "ok": True,
-        "mode": "pitch",
-        "pitch": {
-            "open_problem": "Long-horizon drift",
-            "why_prior_fail": "Unconstrained residuals accumulate off-manifold error",
-            "one_change": "Zero-residual cancellation",
-            "lab_bookkeeping": ["internal-run-42"],
-            "ready_to_draft": False,
-        },
-    }
-    p_digest = rp.format_review_compact(real_pitch, out_dir=tmp_path / "pitch_out")
-    assert "ready_to_draft=False" in p_digest and "internal-run-42" in p_digest
-
-    # 2b. Hardened format_review_compact: collapses embedded newlines, guards non-list lab_bookkeeping, guarantees <=20 physical lines + FULL_REPORT
-    noisy_panel = {
-        "ok": True,
-        "mode": "review",
-        "tier": "all",
-        "review_round": 2,
-        "consensus_score_6": 4.1,
-        "subscores": {"method": 4.0, "novelty": 4.2, "exposition": 4.0},
-        "triage": {
-            "recommended_track": "track2_structural_refactor\nEXTRA_LINE",
-            "ai_slop_risk": "low",
-            "evidence_blockers": [
-                {"severity": "major", "location": "Sec 3\n" + ("X" * 90), "issue": f"Line1\nLine2\nIssue {i}"}
-                for i in range(12)
-            ],
-            "prose_blockers": [
-                {"severity": "minor", "location": "Sec 4\nY", "issue": f"Prose\nLine {i}"}
-                for i in range(12)
-            ],
-        },
-    }
-    noisy_out = rp.format_review_compact(noisy_panel, out_dir=tmp_path / "noisy_out")
-    noisy_lines = noisy_out.splitlines()
-    assert len(noisy_lines) <= 20, f"format_review_compact exceeded 20 lines ({len(noisy_lines)})"
-    assert any("FULL_REPORT:" in ln for ln in noisy_lines)
-
-    bad_bk_pitch = {
-        "ok": False,
-        "mode": "pitch",
-        "pitch": {
-            "open_problem": "Line1\nLine2",
-            "why_prior_fail": "Why1\nWhy2",
-            "one_change": "Change1\nChange2",
-            "lab_bookkeeping": "not-a-list\nline2",
-            "ready_to_draft": False,
-        },
-    }
-    bad_bk_out = rp.format_review_compact(bad_bk_pitch, out_dir=tmp_path / "bk_out")
-    assert len(bad_bk_out.splitlines()) <= 20 and "ready_to_draft=False" in bad_bk_out
-
-    # 3. `rds verify --compact` and `--compact --json` work cleanly without paper_subagent_pack
     pdir = tmp_path / "vpaper"
     pdir.mkdir()
     (pdir / "main.tex").write_text("\\section{Intro}\nClean text with 95\\% score.\n", encoding="utf-8")
@@ -204,7 +62,6 @@ def test_fix2_real_compact_digest_and_deleted_bloat_absent(tmp_path: Path, capsy
     js_out = json.loads(capsys.readouterr().out)
     assert js_out["ok"] is True and js_out["full_report"]
 
-    # 4. Deleted `rds fig views` / `rds fig joint` return exit 2 cleanly
     assert rds_cli.main(["fig", "views"]) == 2
     assert rds_cli.main(["fig", "joint"]) == 2
     _ = capsys.readouterr()
@@ -408,158 +265,11 @@ def test_fix4_single_tex_source_gate_and_pure_zh_preservation(tmp_path: Path) ->
     assert mf_stats["source_files"] == 2 and mf_stats["sections"] == 1
 
 
-# ── Fix 5: Unified Paper-Root Hash, Hard 2-Round Stop & Single-Pass Rubric ───
-
-
-def test_fix5_unified_hash_hard_2round_stop_and_single_pass_rubric(tmp_path: Path, capsys, monkeypatch) -> None:
-    assert not hasattr(rtl, "reset_review_round_on_compare")
-    assert not hasattr(rrl, "run_blind_reconstruction")
-    assert not hasattr(rrl, "BLIND_READ_PROMPTS")
-    assert "[missing_inference]" in rrl.REVIEW_RUBRIC
-
-    # 1. Unified canonical paper-root hash across main_en.tex, Paper_EN.pdf, sections/intro.tex, plans/blueprint.md, AND paper/latex/ layouts!
-    pdir = tmp_path / "paper_ab"
-    (pdir / "sections").mkdir(parents=True)
-    (pdir / "plans").mkdir(parents=True)
-    main_en = pdir / "main_en.tex"
-    pdf_en = pdir / "Paper_EN.pdf"
-    sub_sec = pdir / "sections" / "intro.tex"
-    bp_md = pdir / "plans" / "blueprint.md"
-    main_en.write_text("\\section{Intro}\nBody.\n", encoding="utf-8")
-    pdf_en.write_bytes(b"%PDF-1.4\n")
-    sub_sec.write_text("\\section{Introduction}\nSub.\n", encoding="utf-8")
-    bp_md.write_text("# Blueprint\n", encoding="utf-8")
-
-    hdir = tmp_path / "hist"
-    hashes = {rtl.history_file_for_target(t, history_dir=hdir) for t in (pdir, main_en, pdf_en, sub_sec, bp_md)}
-    assert len(hashes) == 1, hashes
-
-    # 1b. Nested paper/latex/ layout: paper/, blueprint.md, main_en.pdf, paper/latex/, paper/latex/main_en.tex, paper/latex/sections/method.tex all hash identically!
-    lproj = tmp_path / "paper_latex_layout"
-    (lproj / "latex" / "sections").mkdir(parents=True)
-    (lproj / "blueprint.md").write_text("# Blueprint\n", encoding="utf-8")
-    (lproj / "main_en.pdf").write_bytes(b"%PDF-1.4\n")
-    (lproj / "latex" / "main_en.tex").write_text("\\section{Method}\n", encoding="utf-8")
-    (lproj / "latex" / "sections" / "method.tex").write_text("Method body.\n", encoding="utf-8")
-    l_hashes = {
-        rtl.history_file_for_target(t, history_dir=hdir)
-        for t in (
-            lproj,
-            lproj / "blueprint.md",
-            lproj / "main_en.pdf",
-            lproj / "latex",
-            lproj / "latex" / "main_en.tex",
-            lproj / "latex" / "sections" / "method.tex",
-        )
-    }
-    assert len(l_hashes) == 1, l_hashes
-
-    # 2. Hard 2-Round Stop: R1 & R2 run; 0-reviewer API failure does NOT burn a round; R3 exits 2 pre-call with 0 LLM calls!
-    calls = {"n": 0}
-
-    def ok_runner(cmd, **kw):
-        calls["n"] += 1
-        reply = json.dumps({
-            "score_6": 4.5, "confidence": 4, "summary": "Good.",
-            "subscores": {"method": 4.5, "novelty": 4.5, "exposition": 4.5, "question_tension": 4.5, "evidence_validity": 4.5},
-            "ai_slop_risk": "low", "blockers": [],
-        })
-        return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
-
-    def fail_runner(cmd, **kw):
-        calls["n"] += 1
-        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="API 503")
-
-    r1 = rp.run_panel(main_en, out_dir=tmp_path / "r1", runner=ok_runner, history_dir=hdir)
-    assert r1["ok"] is True and r1["review_round"] == 1
-
-    # Failed API call (valid_reviewers=0) MUST NOT burn Round 2!
-    r_fail = rp.run_panel(main_en, out_dir=tmp_path / "rfail", runner=fail_runner, history_dir=hdir)
-    assert r_fail["ok"] is False and r_fail["valid_reviewers"] == 0
-    assert rtl.get_prev_review_round(rtl.load_review_history(main_en, history_dir=hdir)) == 1
-
-    # Round 2 via subdir target (sections/intro.tex) increments unified manuscript counter to 2
-    r2 = rp.run_panel(sub_sec, out_dir=tmp_path / "r2", runner=ok_runner, history_dir=hdir)
-    assert r2["ok"] is True and r2["review_round"] == 2
-
-    # Round 3 MUST hard-stop PRE-CALL with 0 LLM calls, exit_code=2, write review_stop.json, and NEVER overwrite existing panel_summary.json!
-    calls_before_r3 = calls["n"]
-    r3_dir = tmp_path / "r3"
-    r3_dir.mkdir()
-    sentinel_summary = r3_dir / "panel_summary.json"
-    sentinel_summary.write_text('{"sentinel": "keep_me_intact"}\n', encoding="utf-8")
-    r3 = rp.run_panel(main_en, out_dir=r3_dir, runner=ok_runner, history_dir=hdir)
-    assert calls["n"] == calls_before_r3, "Hard 2-round stop must fire pre-call with 0 LLM calls!"
-    assert r3["ok"] is False and r3["hard_stop"] == "ROUND_2_CAP" and r3["exit_code"] == 2
-    assert (r3_dir / "review_stop.json").is_file()
-    assert json.loads(sentinel_summary.read_text(encoding="utf-8")) == {"sentinel": "keep_me_intact"}
-
-    # Negative bypass check: passing an older Round-0 `--prior-summary` MUST NOT bypass disk Round 2!
-    stale_prior = tmp_path / "stale_r0.json"
-    stale_prior.write_text(json.dumps({"review_round": 0, "consensus_score_6": 3.0}), encoding="utf-8")
-    r3_bypass = rp.run_panel(main_en, out_dir=tmp_path / "r3_bypass", prior_summary=stale_prior, runner=ok_runner, history_dir=hdir)
-    assert calls["n"] == calls_before_r3 and r3_bypass["hard_stop"] == "ROUND_2_CAP"
-
-    # Concurrent Round-2 race: two threads launching Round 2 simultaneously -> only 1 runs, 1 hard-stops pre-call!
-    import threading
-
-    race_dir = tmp_path / "race_paper"
-    race_dir.mkdir()
-    race_tex = race_dir / "main.tex"
-    race_tex.write_text("\\section{Intro}\nRace test.\n", encoding="utf-8")
-    race_hist = tmp_path / "race_hist"
-    r_seed = rp.run_panel(race_tex, out_dir=tmp_path / "race_r1", runner=ok_runner, history_dir=race_hist)
-    assert r_seed["ok"] is True and r_seed["review_round"] == 1
-
-    started = threading.Event()
-    release = threading.Event()
-    race_calls = {"n": 0}
-    race_results: list[dict] = []
-
-    def slow_runner(cmd, **kw):
-        race_calls["n"] += 1
-        started.set()
-        release.wait(timeout=5.0)
-        return ok_runner(cmd, **kw)
-
-    t1 = threading.Thread(target=lambda: race_results.append(rp.run_panel(race_tex, out_dir=tmp_path / "race_a", runner=slow_runner, history_dir=race_hist)))
-    t1.start()
-    assert started.wait(timeout=5.0)
-    r_second = rp.run_panel(race_tex, out_dir=tmp_path / "race_b", runner=ok_runner, history_dir=race_hist)
-    release.set()
-    t1.join(timeout=5.0)
-    assert r_second["ok"] is False and r_second["hard_stop"] == "ROUND_2_CAP"
-    assert len(race_results) == 1 and race_results[0]["ok"] is True and race_results[0]["review_round"] == 2
-    assert race_calls["n"] == 1, f"Expected exactly 1 concurrent runner call, got {race_calls['n']}"
-
-    # CLI exits 2 instructing --mode freeze or --rollback tier1|tier2
-    _orig_hist_fn = rtl.history_file_for_target
-    monkeypatch.setattr(rtl, "history_file_for_target", lambda target_path, history_dir=None: _orig_hist_fn(target_path, history_dir or hdir))
-    rc_cli = rp.main([str(main_en), "--out-dir", str(tmp_path / "r3_cli")])
-    err_txt = capsys.readouterr().err
-    assert rc_cli == 2 and "--mode freeze" in err_txt and "--rollback" in err_txt
-
-    # Exemptions: --dry-run and --mode freeze are NEVER blocked by Round 2 cap (and freeze preserves review_round >= 2!)
-    assert rp.main([str(main_en), "--out-dir", str(tmp_path / "r_dry"), "--dry-run"]) == 0
-    _ = capsys.readouterr()
-    r_frz = rp.run_panel(main_en, out_dir=tmp_path / "r_frz", freeze=True, runner=ok_runner, history_dir=hdir)
-    assert r_frz.get("hard_stop") is None and calls["n"] > calls_before_r3
-    assert rtl.get_prev_review_round(rtl.load_review_history(main_en, history_dir=hdir)) >= 2
-
-
-# ── Fix 6: skill_router Fast-Path, Zero Duplicate Scans, Plain Check & Caps ──
+# ── Fix 6: skill_router Fast-Path, Zero Duplicate Scans & Caps ──────────────
 
 
 def test_fix6_skill_router_fast_path_zero_duplicate_scans_and_budgets(tmp_path: Path, monkeypatch) -> None:
-    # 1. Chained confirmations match both experience_brief & skill_router; substantive prompts do NOT
-    for confirm in ("好，去做吧", "行，开始吧", "好的，继续", "OK, go", "选A，继续吧！", "确认，执行"):
-        assert experience_brief._CONFIRM_RE.fullmatch(confirm), confirm
-        assert skill_router._CONFIRM_RE.fullmatch(confirm), confirm
-    for non_confirm in ("好，帮我分析世界模型 TTA", "继续修改 model.py 梯度截断", "ab", "god", "hello"):
-        assert not experience_brief._CONFIRM_RE.fullmatch(non_confirm), non_confirm
-        assert not skill_router._CONFIRM_RE.fullmatch(non_confirm), non_confirm
-
-    # 2. Subprocess proof: pre-import fast-path imports ZERO heavy modules AND still checks O(1) watermark!
+    # 1. Subprocess proof: pre-import fast-path imports ZERO heavy modules AND still checks O(1) watermark!
     proj = tmp_path / "fast_proj"
     proj.mkdir()
     (proj / "GOAL.md").write_text("# Goal\nFast path check.\n", encoding="utf-8")
@@ -585,133 +295,51 @@ def test_fix6_skill_router_fast_path_zero_duplicate_scans_and_budgets(tmp_path: 
     assert res["c1"] == "" and res["u1"] == ""
     assert res["c2"] == "" and "~390k / 384k" in res["u2"]
 
-    # 4. plain_check: CHAT-TOO-LONG deleted; dead ternary fixed (`build_timeline` retired in PR #551)
-    long_chat = "核对完这批实验，误差下降且三组种子一致。" * 80
-    assert not any(f["code"] == "CHAT-TOO-LONG" for f in pc.check_chat(long_chat)["findings"])
-    r_w1 = pc.check_prose("Our method significantly outperforms the baseline.")
-    assert r_w1["audit_counts"]["warn"] == 1 and r_w1["audit_risk"] == "low"
-    r_w2 = pc.check_prose("Our method significantly outperforms the baseline, while Task B is slightly lower yet competitive.")
-    assert r_w2["audit_counts"]["warn"] >= 2 and r_w2["audit_risk"] == "medium"
-
-    # 5. Zero private hardcoded benchmark literals in section_brief.py
-    sb_txt = (ROOT / "rds" / "doc" / "review_readers.py").read_text(encoding="utf-8")
-    for forbidden in ("2.01M", "CUDA Graph", "297-offset", "DRIVE", "31.8 dB", "0.942 SSIM"):
-        assert forbidden not in sb_txt, forbidden
-
-    # 6. Version floor and skill aggregate LOC ceiling (per-module cap enforced centrally in test_doc_hygiene)
     assert tuple(int(p) for p in rds_profile.current_rds_version().split(".")[:3]) >= (8, 28, 20)
     assert test_doc_hygiene.check_skill_total_loc_budget(ROOT) == []
-
-    # 7. Single-source hook signals (CHARTER Rule 2/4: zero duplicated regex objects)
-    assert skill_router._CONFIRM_RE is rds_hook_signals.CONFIRM_RE
-    assert experience_brief._CONFIRM_RE is rds_hook_signals.CONFIRM_RE
-    assert skill_router._COMPACT_RE is rds_hook_signals.COMPACT_RE
-    assert experience_brief._COMPACT_RE is rds_hook_signals.COMPACT_RE
+    assert skill_router._ws.COMPACT_RE is rds_hook_signals.COMPACT_RE
 
 
 def test_fix6_router_non_swallow_transcript_dedup_watch_invalidation_and_compact_fallback(
     tmp_path: Path, capsys, monkeypatch
 ) -> None:
-    import datetime as _dt
     import time as _t
 
-    # 1. Fresh frontier_align_latest.json arriving before confirmation MUST NOT be swallowed!
-    proj = tmp_path / "frontier_proj"
-    (proj / ".rds").mkdir(parents=True)
-    (proj / "GOAL.md").write_text("# Goal\nTest frontier non-swallow.\n", encoding="utf-8")
-    (proj / "STATUS.md").write_text("- 当前主攻：测试前沿对齐不吞更新\n", encoding="utf-8")
+    # 1. Slimmed router dedups duplicate `"继续"` prompts while still triggering context watermark growth
     prof_p = tmp_path / "prof.json"
-    prof_p.write_text(json.dumps({"frontier_alignment": {"enabled": True, "auto_spawn": False, "ttl_hours": 12}}, ensure_ascii=False), encoding="utf-8")
-    sid = f"v82820-fr-{int(_t.time() * 1000)}"
-
-    # Turn 1: full path seeds watch_sig
-    skill_router.build_hook_output("测试前沿对齐", cwd=proj, profile_path=prof_p, session_id=sid)
-    # Background worker writes fresh frontier_align_latest.json
-    (proj / ".rds" / "frontier_align_latest.json").write_text(
-        json.dumps({
-            "align_id": "al-v82820-1",
-            "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
-            "query": "zero residual cancellation",
-            "alignment": {"open_gap_to_win": "Test zero-residual fixed point on long horizons."},
-        }, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    out_fr = skill_router.build_hook_output("继续", cwd=proj, profile_path=prof_p, session_id=sid)
-    assert "Test zero-residual fixed point" in out_fr, out_fr
-
-    # 2. Turn-1 stateful confirm establishes consumed watch_sig baseline; duplicate dedups; grown transcript triggers watermark!
+    prof_p.write_text(json.dumps({"compact_warn_tokens": 384_000}, ensure_ascii=False), encoding="utf-8")
     proj_tr = tmp_path / "tr_proj"
     proj_tr.mkdir()
     (proj_tr / "GOAL.md").write_text("# Goal\nTranscript dedup check.\n", encoding="utf-8")
     tr_p = tmp_path / "chat.jsonl"
     tr_p.write_text(json.dumps({"role": "assistant", "content": "Initial clean step completed without issues."}) + "\n", encoding="utf-8")
     sid_tr = f"v82820-tr-{int(_t.time() * 1000)}"
-    c1, u1 = skill_router._build_hook_parts("继续", cwd=proj_tr, profile_path=prof_p, session_id=sid_tr, transcript_path=tr_p)
+    _c1, u1 = skill_router._build_hook_parts("继续", cwd=proj_tr, profile_path=prof_p, session_id=sid_tr, transcript_path=tr_p)
     assert u1 == ""
-    _, cache_after_t1 = skill_router._load_router_cache(proj_tr, sid_tr)
-    assert "watch_sig" in cache_after_t1
-    # Duplicate delivery with unchanged transcript -> deduped cleanly on fast-path
+    cfile = skill_router._cache_file(proj_tr, sid_tr)
+    assert cfile is not None and cfile.is_file()
     c_dup, u_dup = skill_router._build_hook_parts("继续", cwd=proj_tr, profile_path=prof_p, session_id=sid_tr, transcript_path=tr_p)
     assert c_dup == "" and u_dup == ""
-    # Assistant crosses watermark -> repeated `"继续"` MUST trigger watermark!
+    # Assistant crosses watermark -> next non-duplicate prompt MUST trigger watermark!
     _t.sleep(0.02)
     with tr_p.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 410_000}) + "\n")
-    _c2, u2 = skill_router._build_hook_parts("继续", cwd=proj_tr, profile_path=prof_p, session_id=sid_tr, transcript_path=tr_p)
+    _c2, u2 = skill_router._build_hook_parts("再查一下", cwd=proj_tr, profile_path=prof_p, session_id=sid_tr, transcript_path=tr_p)
     assert "~410k / 384k" in u2, u2
 
-    # 3. _watch_files_sig invalidates on GOAL.md, profile.json, and in-place cards/ edits;
-    #    nested paper/sections/method.tex invalidates same_prompt via exact populated_manuscript state predicate!
-    (proj / "cards").mkdir(exist_ok=True)
-    card_f = proj / "cards" / "001_probe.md"
-    card_f.write_text("# Probe 1\n", encoding="utf-8")
-    sig0 = skill_router._watch_files_sig(proj, prof_p)
+    # 2. _nb_files_sig invalidates on NOTEBOOK.md and .rds/state.json edits
+    proj = tmp_path / "nb_proj"
+    (proj / ".rds").mkdir(parents=True)
+    (proj / "NOTEBOOK.md").write_text("# NB\nv1\n", encoding="utf-8")
+    sig0 = skill_router._nb_files_sig(proj)
     _t.sleep(0.02)
-    (proj / "GOAL.md").write_text("# Goal\nUpdated north star objective.\n", encoding="utf-8")
-    sig_goal = skill_router._watch_files_sig(proj, prof_p)
-    assert sig_goal != sig0
-    _t.sleep(0.02)
-    prof_p.write_text(json.dumps({"frontier_alignment": {"enabled": True, "ttl_hours": 6}}, ensure_ascii=False), encoding="utf-8")
-    sig_prof = skill_router._watch_files_sig(proj, prof_p)
-    assert sig_prof != sig_goal
-    # (`cards/` watcher dropped in PR #551 slimmed router)
+    (proj / "NOTEBOOK.md").write_text("# NB\nv2 updated\n", encoding="utf-8")
+    sig1 = skill_router._nb_files_sig(proj)
+    assert sig1 != sig0
+    (proj / ".rds" / "state.json").write_text('{"state_rev": 1}\n', encoding="utf-8")
+    assert skill_router._nb_files_sig(proj) != sig1
 
-    ms_proj = tmp_path / "nested_ms_proj"
-    (ms_proj / "paper" / "sections").mkdir(parents=True)
-    (ms_proj / "GOAL.md").write_text("# Goal\nManuscript test.\n", encoding="utf-8")
-    sid_ms = f"v82820-ms-{int(_t.time() * 1000)}"
-    ms_out1 = skill_router.build_hook_output("审稿前检查一下论文和润色", cwd=ms_proj, profile_path=prof_p, session_id=sid_ms)
-    _, ms_c1 = skill_router._load_router_cache(ms_proj, sid_ms)
-    assert ms_c1.get("populated_manuscript") is False
-    (ms_proj / "paper" / "sections" / "method.tex").write_text("\\section{Method}\n" + ("Nested manuscript body sentence. " * 15) + "\n", encoding="utf-8")
-    ms_out2 = skill_router.build_hook_output("审稿前检查一下论文和润色", cwd=ms_proj, profile_path=prof_p, session_id=sid_ms)
-    _, ms_c2 = skill_router._load_router_cache(ms_proj, sid_ms)
-    assert ms_c2.get("populated_manuscript") is True and "[Matched Skills]" in ms_out2
-
-    # 3b. Pre-consumption watch snapshot: if NOTEBOOK.md changes mid-turn AFTER experience_brief ran, next confirm turn MUST NOT swallow it!
-    mid_proj = tmp_path / "mid_turn_proj"
-    mid_proj.mkdir(parents=True)
-    (mid_proj / "GOAL.md").write_text("# Goal\nMid-turn test.\n", encoding="utf-8")
-    (mid_proj / "NOTEBOOK.md").write_text("Initial notebook note.\n", encoding="utf-8")
-    sid_mid = f"v82820-mid-{int(_t.time() * 1000)}"
-    orig_build_brief = experience_brief.build_brief
-    injected_mid = {"done": False}
-
-    def _mid_turn_brief(*a, **k):
-        res_b = orig_build_brief(*a, **k)
-        if not injected_mid["done"]:
-            injected_mid["done"] = True
-            _t.sleep(0.02)
-            (mid_proj / "NOTEBOOK.md").write_text("Mid-turn NOTEBOOK update must survive.\n", encoding="utf-8")
-        return res_b
-
-    monkeypatch.setattr(experience_brief, "build_brief", _mid_turn_brief)
-    skill_router.build_hook_output("测试 mid-turn race", cwd=mid_proj, profile_path=prof_p, session_id=sid_mid)
-    monkeypatch.setattr(experience_brief, "build_brief", orig_build_brief)
-    out_mid_next = skill_router.build_hook_output("继续", cwd=mid_proj, profile_path=prof_p, session_id=sid_mid)
-    assert "Mid-turn NOTEBOOK update must survive." in out_mid_next, out_mid_next
-
-    # 4. _emit_verify_compact OSError fallback: falls back to writable temp report, and if ALL writes fail prints ALL >5 errors & warnings UNTRUNCATED!
+    # 3. _emit_verify_compact OSError fallback: falls back to writable temp report, and if ALL writes fail prints ALL >5 errors & warnings UNTRUNCATED!
     long_tail = "TAIL_SENTINEL_" + ("X" * 210) + "_END_UNCLIPPED"
     many_errs = [f"error_{i}" for i in range(7)] + [f"error_7_{long_tail}"]
     many_warns = [f"warn_{i}" for i in range(6)] + [f"warn_6_{long_tail}"]
@@ -740,131 +368,10 @@ def test_fix6_router_non_swallow_transcript_dedup_watch_invalidation_and_compact
 # ── Round-2 Astra 6.3 + Step-5 Hardening Regressions ─────────────────────────
 
 
-def test_r2_astra_step5_hardening_regressions(tmp_path: Path) -> None:
-    import threading
+def test_r2_tex_parse_and_manuscript_formal_recursive_scope(tmp_path: Path) -> None:
     from rds.doc import tex_parse as lt
 
-    def _ok_runner(cmd, **kw):
-        reply = json.dumps({
-            "score_6": 4.6, "confidence": 4, "summary": "Solid.",
-            "subscores": {"method": 4.6, "novelty": 4.6, "exposition": 4.6, "question_tension": 4.6, "evidence_validity": 4.6},
-            "ai_slop_risk": "low", "blockers": [],
-        })
-        return subprocess.CompletedProcess(cmd, 0, stdout=reply, stderr="")
-
-    # 1. Option A Read-Only --prior-summary contract: canonical disk history is SSOT; --prior-summary NEVER mutates disk review_round/peaks/reservations!
-    pr_dir = tmp_path / "prior_ro"
-    pr_dir.mkdir()
-    pr_tex = pr_dir / "main.tex"
-    pr_tex.write_text("\\section{Intro}\nPrior read-only contract.\n", encoding="utf-8")
-    pr_hist = tmp_path / "prior_hist"
-    prior_r2 = tmp_path / "prior_r2.json"
-    prior_r2.write_text(json.dumps({"review_round": 2, "best_score_6": 5.8, "consensus_score_6": 5.8}), encoding="utf-8")
-    r_pr1 = rp.run_panel(pr_tex, out_dir=tmp_path / "pr_a", prior_summary=prior_r2, runner=_ok_runner, history_dir=pr_hist)
-    assert r_pr1["ok"] is True and r_pr1["review_round"] == 1
-    disk_pr1 = rtl.load_review_history(pr_tex, history_dir=pr_hist)
-    assert disk_pr1["review_round"] == 1 and disk_pr1["best_score_6"] == 4.6
-    # Concurrent admission cap is still strictly enforced from disk (committed=1 + 1 active = 2 -> concurrent 3rd stops pre-call!)
-    ev_start, ev_go = threading.Event(), threading.Event()
-    calls_pr = {"n": 0}
-    res_t1: list[dict] = []
-
-    def _slow_pr(cmd, **kw):
-        calls_pr["n"] += 1
-        ev_start.set()
-        ev_go.wait(timeout=5.0)
-        return _ok_runner(cmd, **kw)
-
-    t1 = threading.Thread(target=lambda: res_t1.append(rp.run_panel(pr_tex, out_dir=tmp_path / "pr_b", runner=_slow_pr, history_dir=pr_hist)))
-    t1.start()
-    assert ev_start.wait(timeout=5.0)
-    r_pr3 = rp.run_panel(pr_tex, out_dir=tmp_path / "pr_c", runner=_ok_runner, history_dir=pr_hist)
-    ev_go.set()
-    t1.join(timeout=5.0)
-    assert r_pr3["ok"] is False and r_pr3["hard_stop"] == "ROUND_2_CAP"
-    assert len(res_t1) == 1 and res_t1[0]["ok"] is True and res_t1[0]["review_round"] == 2
-    assert calls_pr["n"] == 1
-
-    # 2. Legacy per-file history migration + markerless paper/main_en.pdf & paper/latex/sections/method.tex unification
-    ml_root = tmp_path / "markerless_paper"
-    (ml_root / "latex" / "sections").mkdir(parents=True)
-    ml_pdf = ml_root / "main_en.pdf"
-    ml_sec = ml_root / "latex" / "sections" / "method.tex"
-    ml_pdf.write_bytes(b"%PDF-1.4\n")
-    ml_sec.write_text("\\section{Method}\nMarkerless method.\n", encoding="utf-8")
-    mig_hist = tmp_path / "mig_hist"
-    assert rtl.history_file_for_target(ml_pdf, history_dir=mig_hist) == rtl.history_file_for_target(ml_sec, history_dir=mig_hist)
-    # (`_merge_legacy_candidates` retired in PR #551; corrupt canonical history still fails closed below)
-
-    # 3. Corrupt canonical history fails closed (CORRUPT_REVIEW_HISTORY, exit 2) and leaves corrupt file untouched!
-    cor_dir = tmp_path / "corrupt_paper"
-    cor_dir.mkdir()
-    cor_tex = cor_dir / "main.tex"
-    cor_tex.write_text("\\section{Intro}\nCorrupt test.\n", encoding="utf-8")
-    cor_hist = tmp_path / "cor_hist"
-    cor_file = rtl.history_file_for_target(cor_tex, history_dir=cor_hist)
-    cor_file.parent.mkdir(parents=True, exist_ok=True)
-    cor_file.write_text("{corrupt json", encoding="utf-8")
-    r_cor = rp.run_panel(cor_tex, out_dir=tmp_path / "cor_out", runner=_ok_runner, history_dir=cor_hist)
-    assert r_cor["ok"] is False and r_cor["hard_stop"] == "CORRUPT_REVIEW_HISTORY" and r_cor["exit_code"] == 2
-    assert cor_file.read_text(encoding="utf-8") == "{corrupt json"
-
-    # 4. Rollback generation rejects stale commit; freeze preserves disk_round (ignores inflated prior-summary); review_stop.json non-overwrite
-    rb_dir = tmp_path / "rb_paper"
-    rb_dir.mkdir()
-    rb_tex = rb_dir / "main.tex"
-    rb_tex.write_text("\\section{Intro}\nRollback test.\n", encoding="utf-8")
-    rb_hist = tmp_path / "rb_hist"
-    r_rb1 = rp.run_panel(rb_tex, out_dir=tmp_path / "rb_r1", runner=_ok_runner, history_dir=rb_hist)
-    assert r_rb1["ok"] is True and r_rb1["review_round"] == 1
-    # (`record_manual_rollback` retired in PR #551; freeze still ignores inflated prior-summary)
-    inflated_prior = tmp_path / "inflated_r5.json"
-    inflated_prior.write_text(json.dumps({"review_round": 5, "consensus_score_6": 4.9}), encoding="utf-8")
-    r_frz = rp.run_panel(
-        rb_tex,
-        out_dir=tmp_path / "rb_frz",
-        model="openai/o3-pro",
-        cross_model="anthropic/claude-opus-4",
-        freeze=True,
-        prior_summary=inflated_prior,
-        runner=_ok_runner,
-        history_dir=rb_hist,
-    )
-    assert r_frz["ok"] is True and rtl.get_prev_review_round(rtl.load_review_history(rb_tex, history_dir=rb_hist)) == 1
-    # Existing review_stop.json MUST NOT be overwritten via open("x")
-    stop_out = tmp_path / "stop_preserve"
-    stop_out.mkdir()
-    (stop_out / "review_stop.json").write_text('{"prior_stop": true}\n', encoding="utf-8")
-    rp.run_panel(cor_tex, out_dir=stop_out, runner=_ok_runner, history_dir=cor_hist)
-    assert json.loads((stop_out / "review_stop.json").read_text(encoding="utf-8")) == {"prior_stop": True}
-
-    # 5. Stage 0 multi-blueprint ambiguity raises ValueError; explicit pdf_path still yields rendered_pages=0 for .md
-    mbp = tmp_path / "multi_bp"
-    mbp.mkdir()
-    (mbp / "blueprint_a.md").write_text("# A\n", encoding="utf-8")
-    (mbp / "blueprint_b.md").write_text("# B\n", encoding="utf-8")
-    with pytest.raises(ValueError):
-        rp.prepare_blank_bundle(mbp, out_dir=tmp_path / "mbp_out", allow_blueprint=True)
-    one_bp = tmp_path / "one_bp"
-    one_bp.mkdir()
-    (one_bp / "blueprint.md").write_text("# Blueprint\n", encoding="utf-8")
-    stub_pdf = one_bp / "extra.pdf"
-    stub_pdf.write_bytes(b"%PDF-1.4\n")
-    b_md = rp.prepare_blank_bundle(one_bp, out_dir=tmp_path / "one_bp_out", pdf_path=stub_pdf, allow_blueprint=True)
-    assert b_md["source_files"] == ["blueprint.md"] and b_md["rendered_pages"] == 0
-
-    # 6. format_review_compact: hostile non-list blocker fields & untruncated >200-char FULL_REPORT path
-    long_dir = tmp_path / ("very_long_review_segment_" * 9)
-    hostile_sum = {
-        "ok": True, "mode": "review", "tier": "all", "review_round": 1, "consensus_score_6": 4.0,
-        "subscores": {"method": "4.0\nBAD", "novelty": 4.0, "exposition": 4.0},
-        "triage": {"evidence_blockers": "string_not_list", "prose_blockers": 123, "recommended_track": "track2"},
-    }
-    h_out = rp.format_review_compact(hostile_sum, out_dir=long_dir)
-    h_lines = h_out.splitlines()
-    assert len(h_lines) <= 20 and any(str(long_dir) in ln for ln in h_lines if ln.startswith("FULL_REPORT:"))
-
-    # 7. latex_text macro-brace stripping + xeCJK weak hint + manuscript_formal recursive scope
+    # latex_text macro-brace stripping + xeCJK weak hint + manuscript_formal recursive scope
     assert lt.classify_tex_role(Path("macros.tex"), "\\newcommand{\\myhdr}{\\section{Method}}\n\\def\\foo{\\begin{abstract}Text\\end{abstract}}\n") == "neutral"
     en_xecjk = "\\documentclass{article}\n\\usepackage{xeCJK}\n\\begin{document}\n\\section{Introduction}\nWe study long-horizon recurrent drift across three benchmarks.\n\\input{sections_en/intro}\n\\end{document}\n"
     assert lt.classify_tex_role(Path("main.tex"), en_xecjk) == "en"

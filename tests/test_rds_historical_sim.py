@@ -13,8 +13,12 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import importlib.util  # noqa: E402
 import rds_cli  # noqa: E402
-from rds.solve import sim as sim  # noqa: E402
+_sim_spec = importlib.util.spec_from_file_location("replay_harness", ROOT / "tests" / "sim" / "replay_harness.py")
+assert _sim_spec is not None and _sim_spec.loader is not None
+sim = importlib.util.module_from_spec(_sim_spec)
+_sim_spec.loader.exec_module(sim)
 from rds.compute import hardware as rhw  # noqa: E402
 from rds.kernel import state as rsp  # noqa: E402
 from rds.solve import supervisor as rsv  # noqa: E402
@@ -39,7 +43,7 @@ def test_full_longitudinal_historical_simulation_meets_all_user_need_slos() -> N
 
 
 def test_rds_ops_sim_pin_decide_and_gpu_pause_cli_entrypoints(tmp_path: Path, capsys, monkeypatch) -> None:
-    rc = rds_cli.main(["ops", "sim", "--strict", "--json"])
+    rc = sim.main(["--strict", "--json"])
     out = json.loads(capsys.readouterr().out)
     assert rc == 0 and out["ok"] is True and out["metrics"]["episodes_passed"] == 20
 
@@ -72,71 +76,3 @@ def test_rds_ops_sim_pin_decide_and_gpu_pause_cli_entrypoints(tmp_path: Path, ca
     rc_r = rhw.cli_resources_local(["resume", "--json"])
     r_out = json.loads(capsys.readouterr().out)
     assert rc_r == 0 and r_out["paused"] is False
-
-
-def test_causal_prefix_reading_engine_front2_and_all_sections(tmp_path: Path) -> None:
-    from rds.doc import audit_prefix as rcp
-
-    jumbo_items = "\n".join(f"\\item Subclaim {i} holds." for i in range(5))
-    tex = (
-        "\\title{Test}\\begin{abstract}" + ("word " * 270) + "\\end{abstract}\n"
-        "\\section{Introduction}\n"
-        "Whole-network ERFs on GoPro degrade (Table 4).\n\n"
-        "We aggregate summaries in $O(m \\log m)$ time.\n"
-        "\\section{Preliminaries and Setup}\n"
-        "Let $x \\in \\mathbb{R}^d$.\n"
-        "\\begin{table}\\caption{Summary}$u + v + w + z$\\end{table}\n"
-        "\\section{Theory}\n"
-        f"\\begin{{theorem}}\\begin{{enumerate}}{jumbo_items}\\end{{enumerate}}\\end{{theorem}}\n"
-        "\\section{Experiments}\n"
-        "Here $m = 16$ regions (`LATER_SECRET`).\n"
-    )
-    dag = rcp.scan_causal_prefix_dag(tex)
-    codes = {f["code"] for f in dag["faults"]}
-    assert {
-        "PREFIX_ABSTRACT_CALIPER_BREACH",
-        "PREFIX_ORPHAN_SYMBOL",
-        "PREFIX_FORWARD_EXHIBIT_JUMP",
-        "PREFIX_SETUP_SPOILER_TABLE",
-        "PREFIX_THEOREM_BEFORE_INTUITION",
-        "PREFIX_JUMBO_OMNIBUS_THEOREM",
-    } <= codes
-
-    s_front2 = rcp.build_causal_prefix_slices(tex, mode="front2", total_main_pages=9)
-    assert len(s_front2) == 2
-    assert "LATER_SECRET" not in s_front2[0]["visible_prefix"]
-    assert "LATER_SECRET" not in s_front2[1]["visible_prefix"]
-
-    # End-to-end `rds review --mode causal --waves wave1 --dual-family` with physical packet masking
-    pdir = tmp_path / "paper"
-    pdir.mkdir()
-    clean_tex = (
-        "\\documentclass{article}\\begin{document}\n"
-        "\\begin{abstract}Weight-tied recurrences trade iterations for depth at fixed parameter count.\\end{abstract}\n"
-        "\\section{Introduction}\nWe separate temporal contraction from spatial propagation across 20 tokens.\n"
-        "\\section{Preliminaries}\n\\begin{definition}Let $x \\in \\mathbb{R}^d$ be the input state.\\end{definition}\n"
-        "\\section{Main Results}\nLater theorem with `WAVE2_ONLY_SECRET`.\n"
-        "\\end{document}\n"
-    )
-    (pdir / "main.tex").write_text(clean_tex, encoding="utf-8")
-    exemplar_md = tmp_path / "blanchard_colt2026.txt"
-    exemplar_md.write_text("Abstract\nShort 160w benchmark abstract.\n1 Introduction\nClean funnel.\n2 Preliminaries\nDefinition 1.\n", encoding="utf-8")
-
-    seen_contexts: list[str] = []
-
-    def _fake_dispatch(*, repo: Path, context_files, model: str, pure_reasoning: bool, strict_context: bool, **kw):
-        assert pure_reasoning is True and strict_context is True
-        pkt_txt = (repo / context_files[0]).read_text(encoding="utf-8")
-        seen_contexts.append(pkt_txt)
-        assert "WAVE2_ONLY_SECRET" not in pkt_txt
-        return {"ok": True, "reply": f"可读性裁决：8.5/10\nmodel={model} clean atomic flow."}
-
-    from rds.doc import review_prefix as _rprefix
-    res = _rprefix.run_causal_masked_audit(
-        pdir, out_dir=tmp_path / "out_w1", waves="wave1", exemplar=exemplar_md,
-        dual_family=True, dispatch_fn=_fake_dispatch,
-    )
-    assert res["ok"] is True and len(res["models"]) == 2 and len(res["slices"]) == 3 and len(seen_contexts) == 6
-    assert res["mean_score_10"] == 8.5 and (tmp_path / "out_w1" / "causal_report.md").is_file()
-    rc_dry = rds_cli.main(["review", str(pdir), "--mode", "causal", "--waves", "wave1", "--dry-run", "--json"])
-    assert rc_dry == 0

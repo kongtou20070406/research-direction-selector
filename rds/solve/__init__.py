@@ -1,4 +1,4 @@
-"""RDS v8 Solve package: program DAG, Handoff v2, belief evolution, C_task, formal, symbolic, supervisor, audit, sim."""
+"""RDS v8 Solve package: formal verification, symbolic oracle, mechanical discipline, C_task, supervisor, drift audit."""
 
 from __future__ import annotations
 
@@ -8,11 +8,8 @@ sys.dont_write_bytecode = True
 
 __all__ = [
     "audit",
-    "belief",
+    "discipline",
     "formal",
-    "program",
-    "program_ops",
-    "sim",
     "supervisor",
     "symbolic",
     "zero_to_one",

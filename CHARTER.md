@@ -16,7 +16,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 6. **DDD Bounded Contexts, Dual-IR, Telemetry & Error Budgets (`"Only God Needs No Interface"`):**
    - **Bounded Contexts & Dual-IR Separation:** Keep clean computational interfaces between **(1) Discovery & Formal Spec (`program.json`, Lean cones, natural-distribution probes)**, **(2) Physical-Constraint Simulation & Execution (`Proofline` Roofline with explicit time-vs-VRAM objective toggles, never synthetic `FakeTensor` zero-fill distortion)**, and **(3) Front-End Paper Semantic IR (`PaperBasis` / `rds paper pack`) vs. Back-End Reader Simulation & Layout**.
    - **Value-Stream Swarms (Anti-Conway's Law):** Agent swarms reorganize at zero cost—organize workers along vertical value streams owning a shared Canonical IR and disjoint single-writer file scopes so workers never invent local shadow IRs or collide on shared files.
-   - **Telemetry as Data Science, Historical Replay & Error Budgets:** Replace guesswork and micro-batch human code-review bottlenecks with Obelisk telemetry, executable historical replay simulation (`rds ops sim`), automated parity/integration verification, and recurrence-gated **Error Budgets** (tolerate `<3`-session one-off noise to preserve iteration speed; enforce systemic fixes at `>=3` sessions and cap prose self-review at `<=2` rounds per unchanged scientific evidence digest).
+   - **Telemetry as Data Science, Historical Replay & Error Budgets:** Replace guesswork and micro-batch human code-review bottlenecks with Obelisk telemetry, executable historical replay simulation (`tests/sim/replay_harness.py`), automated parity/integration verification, and recurrence-gated **Error Budgets** (tolerate `<3`-session one-off noise to preserve iteration speed; enforce systemic fixes at `>=3` sessions and cap prose self-review at `<=2` rounds per unchanged scientific evidence digest).
 7. **Root-Cause Engineering & Physical Hardware Limits:** Refuse workarounds, caches, timeouts, limits, and caps as crutches until the code fixes the root cause and is fast enough. On hot paths and at scale, compute hardware limits in bandwidth, cycles, cores, or frame time, iterate aggressively toward them, and keep only measured wins; keep rare edge-case bug fixes simple.
 
 ## Epigraphs
@@ -39,7 +39,7 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 - **Context budgets:** `AGENTS.md <= 60` lines; every `skills/*/SKILL.md <= 60` lines (hard cap `80`); each skill's `triggers.json` `must_read <= 2` files and `<= 12 KB` (`12,288` UTF-8 bytes).
 - **Module size budget:** Python modules under `scripts/`, `skills/*/scripts/`, and `extras/` target `<= 600` lines and cap at `1,000` lines (`_LEGACY_LINE_CAP_ALLOWLIST` in `tests/test_doc_hygiene.py` stays at `0` entries).
 - **Skill aggregate LOC budget (one-way ratchet):** Combined LOC across `paper-write`, `paper-figure-craft`, `latex-typeset`, and `research-lead` (excl. `LICENSE`) is capped in CI (`check_skill_total_loc_budget`: combined `<= 14,450 LOC` + per-skill ceilings including `research-gate <= 6,800 LOC`; lower only, never raise).
-- **Single source of truth (zero copy-pasted parsers/regexes):** LaTeX layout -> `rds/doc/layout.py`; workflow leaks -> `rds/doc/audit_prose.py`; Lean bypasses -> `rds/solve/symbolic.py`; Toast/GPU/Proofline helpers -> `rds/compute/hardware.py` (`rds/compute/proofline.py`); Scientific Taste -> `skills/research-gate/references/scientific-taste.md` (`rds/memory/taste.py`); Structured Context Graph -> `rds/memory/ctx_graph.py` (`rds memory graph`).
+- **Single source of truth (zero copy-pasted parsers/regexes):** LaTeX layout -> `rds/doc/layout.py`; workflow leaks -> `rds/doc/hygiene.py`; Lean bypasses -> `rds/solve/symbolic.py`; Toast/GPU/Proofline helpers -> `rds/compute/hardware.py` (`rds/compute/proofline.py`); Scientific Taste -> `skills/research-gate/references/scientific-taste.md` (`rds/memory/taste.py`); Structured Context Graph -> `rds/memory/ctx_graph.py` (`rds memory graph`).
 
 ### Rule 3 — Formal Gates Over Word-Police, Positive Craft Over Bureaucracy
 - Teach positive craft with before/after examples; ban bureaucratic status-code theater and defensive patch stacks.
@@ -49,13 +49,13 @@ Binding architectural rules, CI budgets, epistemic contract, and canonical CLI s
 
 ### Rule 4 — Declarative Routing & Zero Cross-Skill Hijacking
 - All triggers and subroutes live declaratively in `skills/*/triggers.json` (`"subroutes": [{"id", "label", "keywords", "ref", "then", "state_trigger?", "cooldown_turns?"}]`). Never hardcode skill regexes in `scripts/skill_router.py` or match `paths` against `cwd`.
-- Never register bare high-frequency prose words (`baseline`, `figure`, `plot`, `architecture`, `parity`) without action intent. Cap concurrent auto-routed skills at `<= 2`/turn and add cross-skill non-collision fixtures in `scripts/check_routes.py`.
+- Never register bare high-frequency prose words (`baseline`, `figure`, `plot`, `architecture`, `parity`) without action intent. Cap concurrent auto-routed skills at `<= 2`/turn and add cross-skill non-collision fixtures in `tests/helpers/routes_check.py`.
 
 ### Rule 5 — Admission, Dogfood Freeze & Generational Pruning ("Add New -> Prune Old", Dual-Test Gate)
 - Adding a rule, gate, or doc requires pruning the weaker heuristic or redundant prose it replaces; on every model-generation upgrade, run `rds doctor --hygiene` to prune obsolete rules/prompts superseded by native ability or CI gates.
 - **1-Paper Dogfood Freeze & `dogfood_ref`:** After subtraction milestones, run at least 1 complete paper end-to-end before adding features; future gate/rule PRs cite a concrete failure via `dogfood_ref: <project>/<file>@<date>`.
 - Every new/changed gate requires **both** positive tests (valid prose, honest negative results, empirical papers, BF16/LLM workflows) **and** negative mutation tests (deliberate invariant violation must fail).
-- Keep zero `.pyc`/cache residue (`__pycache__`, `.pytest_cache`, `.hypothesis`), zero local-path leaks, and zero orphan scripts/docs; run `scripts/check_routes.py --repo-only`, `tests/test_doc_hygiene.py`, `tests/test_readme_contract.py`, full `pytest`, and `scripts/sync_skills.py` before commit.
+- Keep zero `.pyc`/cache residue (`__pycache__`, `.pytest_cache`, `.hypothesis`), zero local-path leaks, and zero orphan scripts/docs; run `tests/helpers/routes_check.py --repo-only`, `tests/test_doc_hygiene.py`, `tests/test_readme_contract.py`, full `pytest`, and `scripts/sync_skills.py` before commit.
 
 ## 2. 后续开发纲领（中文速览）
 
@@ -87,7 +87,7 @@ rds frontier <list|add|scan|check|digest|pulse|align> # Frontier timeline, 14d s
 rds ask [--fast] [--model M] [--write p] "…" # One-shot external worker dispatch (read-only default; `--fast` enables Codex priority tier)
 rds verify [target] [--stage S] [--code DIR] [--with-paper] [--no-sorry] [--json] # One-shot deterministic audit (incl. `rds_causal_prefix.py`)
 rds review [--mode pitch|review|freeze|closeread|advisor|code-audit] [--compare [old]] [--with-paper] [--blank] # Blind review & 3->5 ratchet
-rds ops <install-cli|resources|colab|hub|quota|doctor|sync|sim|probe-harnesses|…> # Grouped infra/ops entry (`rds ops sim` runs `rds_historical_sim.py`)
+rds ops <install-cli|colab|doctor|sync|probe-harnesses|…> # Grouped infra/ops entry (historical replay: `tests/sim/replay_harness.py`)
 rds doctor --hygiene [--project DIR] [--strict] [--json] # 0-token excuse-comment, rule-bloat & orphan-script audit
 rds timeline [show|add|digest]      # Rolling 72h dual-track timeline
 rds hub [--vault DIR] [--open]      # Compile `.rds/hub_state.json` -> Obsidian MD + HTML cockpit
@@ -111,24 +111,19 @@ rds bib --fix-dblp --offline        # Format .bib to concise DBLP style
 rds formal --mode solve             # 4-layer formal verification facade (PyTorch/Z3/Lean/Proofline)
 
 # 1. Setup, project onboarding, routing & skill sync
-python scripts/bootstrap.py --apply
+rds sync --install-hooks
 python scripts/bootstrap.py --init-project <dir> --name <name> --mode paper [--vault <notes_dir>]
 python scripts/doctor.py --env --no-tasks
-python scripts/check_routes.py --repo-only
+python tests/helpers/routes_check.py --repo-only
 python scripts/sync_skills.py
 
-# 2. Proposition tree, formal checks, knowledge, data probes & unified local ops (`extras/ops/`)
-rds program check path/to/program.json --root .
-rds program split path/to/GOAL.md --out-dir scratch/split_goal
-rds program seal-run --out-dir runs/exp1 --run-id exp1 --proposition P1 --pass-line "r2>=0.9" --falsify-line "r2<0.7"
-rds program calibrate --met-pass-line true --no-causal-probe
-rds program prior-art cards/001_example.md
+# 2. Graph memory, formal checks, data probes & unified local ops (`extras/ops/`)
 rds memory graph stats --text
-rds ops sim --strict
+rds memory graph search -q "query"
+python -B tests/sim/replay_harness.py
 python scripts/doctor.py --env --no-tasks
 python extras/ops/colab_hub.py submit --gpus LOCAL,H100,A100 --script train.py --out-dir runs/exp1
 python skills/research-gate/scripts/data_shortcut_probe.py --train train.npz --eval eval.npz --check-stall-history ledger/experiments.jsonl
-python skills/research-gate/scripts/knowledge.py search <notes_dir>/知识库/_数据/*.jsonl -q "query"
 
 # 3. Worker dispatch, acceptance & SHA-256 handoff bundle
 python scripts/dispatch_gpt.py --repo . --task-id T1 --allow src/x.py --protect tests --prompt-file task.md --pytest-target tests --ledger ledger/worker_experience.jsonl

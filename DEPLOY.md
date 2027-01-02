@@ -22,15 +22,15 @@ RDS works standalone out of the box with zero mandatory background hooks. Use th
 > **For Coding Agents (Claude Code, Codex, Antigravity, Cursor, Gemini CLI):** Never block on interactive `stdin` prompts when installing RDS for a user. Follow this 3-step non-interactive flow:
 > 1. Run `python scripts/doctor.py --env --no-tasks` to inspect Python, agent tools, and companion availability without modifying the machine.
 > 2. Ask the user **once** for any optional `--vault` or `--init-project` path.
-> 3. Execute `python scripts/bootstrap.py --apply` and `rds ops install-cli`, then verify with `python scripts/doctor.py --env --no-tasks`.
+> 3. Execute `rds ops install-cli` and `rds sync --install-hooks`, then verify with `python scripts/doctor.py --env --no-tasks`.
 
 ```bash
 git clone https://github.com/kongtou20070406/research-direction-selector.git <path/to/rds>
 cd <path/to/rds>
 
-# Link agent skills, install hooks, and expose the global `rds` CLI shim
-python scripts/bootstrap.py --apply
+# Expose the global `rds` CLI shim, link agent skills, and install client hooks
 rds ops install-cli
+rds sync --install-hooks
 
 # Optional editable install
 pip install -e ".[all]"
@@ -45,7 +45,7 @@ pip install -e ".[all]"
 4. Headless `claude` CLI (`claude -p`) when `claude` is installed and `codex` is absent.
 5. Zero-dependency `openai-http` (`/v1/chat/completions` via `OPENAI_API_KEY` and optional `OPENAI_BASE_URL` / `OPENAI_MODEL` in environment or `~/.env`) for read-only review and audit gates.
 
-`bootstrap.py --apply` links agent skills and installs git hooks cleanly. Run `python scripts/doctor.py --env --no-tasks` anytime to verify your stack.
+`rds sync --install-hooks` links agent skills and installs client hooks cleanly. Run `python scripts/doctor.py --env --no-tasks` anytime to verify your stack.
 
 ---
 
@@ -70,7 +70,7 @@ Validate anytime with:
 ```bash
 python <path/to/rds>/scripts/experience_brief.py --cwd <path/to/project>
 python <path/to/rds>/scripts/doctor.py --env --no-tasks
-rds ops sim --strict
+python -B tests/sim/replay_harness.py
 python -B -m pytest -p no:cacheprovider -q tests
 ```
 

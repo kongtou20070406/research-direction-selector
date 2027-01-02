@@ -11,6 +11,9 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_REPO_STR = str(Path(__file__).resolve().parents[2])
+if _REPO_STR not in sys.path:
+    sys.path.insert(0, _REPO_STR)
 
 import rds.kernel.router as _router
 

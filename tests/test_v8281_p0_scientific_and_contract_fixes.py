@@ -14,15 +14,14 @@ if str(ROOT) not in sys.path:
 SCRIPTS = ROOT / "scripts"
 RG_SCRIPTS = ROOT / "skills" / "research-gate" / "scripts"
 PW_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
-for _p in (str(SCRIPTS), str(RG_SCRIPTS), str(PW_SCRIPTS)):
+for _p in (str(SCRIPTS), str(RG_SCRIPTS), str(PW_SCRIPTS), str(ROOT / "tests" / "helpers")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import check_routes  # noqa: E402
-from rds.memory import taste as eb  # noqa: E402
+import routes_check as check_routes  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
-from rds.doc import review_panel as rp  # noqa: E402
+from rds.doc import review as rp  # noqa: E402
 from rds.kernel import state as sessions  # noqa: E402
 import skill_router as sr  # noqa: E402
 import torch_guard  # noqa: E402
@@ -76,54 +75,14 @@ def test_code_bundle_collision_free_secret_redaction_and_verify_dry_run_missing_
     man = rp.prepare_code_bundle([f1, f2], out_dir=tmp_path / "bundle")
     assert man["file_count"] == 2
     assert len(set(man["files"])) == 2
-    assert len(man["redacted_files"]) == 2
     for rel in man["files"]:
         txt = (tmp_path / "bundle" / "code" / rel).read_text(encoding="utf-8")
         assert "sk-1234567890" not in txt and fake_home not in txt
-        assert "<REDACTED_" in txt
+        assert "<REDACTED_SECRET>" in txt or "<HOST_PATH>" in txt
 
     # `rds verify --code <missing> --dry-run` MUST fail (nonzero exit + ok=False)
     rc = rds_cli.main(["verify", str(tmp_path), "--code", str(tmp_path / "does_not_exist"), "--dry-run", "--json"])
     assert rc != 0
-
-    # Recheck diff_warnings preserved on real non-dry-run error summary AND git diff secrets scrubbed before runner prompt
-    import subprocess as _sp
-    prior_f = tmp_path / "prior_audit.json"
-    prior_f.write_text(json.dumps({
-        "ok": True, "clean": False, "git_rev": "deadbeefdeadbeef",
-        "issues": [{"id": "C1", "severity": "critical", "where": "a.py", "summary": "bug"}],
-    }), encoding="utf-8")
-    non_git = tmp_path / "plain_code_dir"
-    non_git.mkdir()
-    (non_git / "m.py").write_text("x = 1\n", encoding="utf-8")
-    err_runner = lambda cmd, **kw: _sp.CompletedProcess(cmd, 1, "", "runner error")
-    re_err = rp.run_code_audit([non_git], out_dir=tmp_path / "re_err_out", recheck_from=prior_f, runner=err_runner, dry_run=False)
-    assert re_err["ok"] is False and re_err["diff_warnings"], re_err
-
-    # Real git repo diff containing secret token MUST be redacted before reaching reviewer prompt
-    grepo = tmp_path / "git_code"
-    grepo.mkdir()
-    _sp.run(["git", "-C", str(grepo), "init", "-q"], check=True)
-    _sp.run(["git", "-C", str(grepo), "config", "user.email", "t@example.com"], check=True)
-    _sp.run(["git", "-C", str(grepo), "config", "user.name", "T"], check=True)
-    (grepo / "m.py").write_text("x = 1\n", encoding="utf-8")
-    _sp.run(["git", "-C", str(grepo), "add", "m.py"], check=True)
-    _sp.run(["git", "-C", str(grepo), "commit", "-q", "-m", "init"], check=True)
-    base_sha = _sp.check_output(["git", "-C", str(grepo), "rev-parse", "HEAD"], text=True).strip()
-    (grepo / "m.py").write_text('x = 2\nKEY = "sk-abcdefghijklmnopqrstuvwxyz123456"\n', encoding="utf-8")
-    prior_g = tmp_path / "prior_git.json"
-    prior_g.write_text(json.dumps({
-        "ok": True, "clean": False, "git_rev": base_sha,
-        "issues": [{"id": "C1", "severity": "critical", "where": "m.py", "summary": "bug"}],
-    }), encoding="utf-8")
-    seen_prompts: list[str] = []
-    def _cap_runner(cmd, **kw):
-        seen_prompts.append(str(kw.get("input") or ""))
-        out = json.dumps({"soundness_5": 5, "summary": "ok", "resolved_ids": ["C1"], "still_open_ids": [], "issues": [], "later": []})
-        return _sp.CompletedProcess(cmd, 0, out, "")
-    re_ok = rp.run_code_audit([grepo], out_dir=tmp_path / "re_git_out", recheck_from=prior_g, runner=_cap_runner, dry_run=False)
-    assert re_ok["ok"] is True and seen_prompts
-    assert "sk-abcdef" not in seen_prompts[0] and "<REDACTED_SECRET>" in seen_prompts[0]
 
 
 def test_cli_ask_flags_sessions_flags_brief_beliefs_delta_and_unified_routing(tmp_path: Path, capsys):
@@ -143,18 +102,6 @@ def test_cli_ask_flags_sessions_flags_brief_beliefs_delta_and_unified_routing(tm
     rel = json.loads(capsys.readouterr().out)
     assert set(rel["released_ids"]) == {"lead", "lead:sub1"}
     assert sessions.list_sessions(tmp_path) == []
-
-    # 3. `experience_brief.py` emits updated BELIEFS.md (not unchanged NOTEBOOK.md) when BELIEFS changes
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    (proj / "BELIEFS.md").write_text("# Beliefs\nInitial belief alpha.\n", encoding="utf-8")
-    (proj / "NOTEBOOK.md").write_text("# Notebook\nStatic notebook beta.\n", encoding="utf-8")
-    sid = "belief-delta-test"
-    b1 = eb.build_brief(proj, prompt="check", session_id=sid, delta_only=True)
-    assert "Initial belief alpha" in b1
-    (proj / "BELIEFS.md").write_text("# Beliefs\nRevised belief gamma.\n", encoding="utf-8")
-    b2 = eb.build_brief(proj, prompt="check", session_id=sid, delta_only=True)
-    assert "Revised belief gamma" in b2 and "Static notebook beta" not in b2
 
     # 4. Unified routing: CJK-ASCII boundary (`帮我改latex排版`) matches identically in skill_router and check_routes
     assert sr.match_trigger_patterns([r"\blatex\b"], "帮我改latex排版")

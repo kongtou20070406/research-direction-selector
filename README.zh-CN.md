@@ -51,7 +51,7 @@ rds verify paper/ --code src/ --with-paper                   # [调模型] 隔�
 rds doctor --hygiene                                         # [0-token] 借口注释、规则膨胀与孤儿脚本体检
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf  # [0-token] 矢量复合图合成
 rds quota --sync-models                                      # [0-token] 预览模型族自动刷新升级（加 --apply 原子写回）
-rds ops sim --strict                                         # [0-token] 运行 20/20 历史回放与反事实不变量仿真检查
+python -B tests/sim/replay_harness.py                            # [0-token] 运行 20/20 历史回放与反事实不变量仿真检查
 rds ops install-cli                                          # [0-token] 安装或刷新 ~/.local/bin/rds 全局命令
 ```
 
@@ -68,7 +68,7 @@ rds ops install-cli                                          # [0-token] 安装�
    - 是否采纳自动嗅探出的 CPU/GPU/存储上限，以及要安装哪些 Python 可选依赖（`paper`、`formal` 或 `all`）？
    - 要安装哪些可选配套工具：Proofline、Obelisk（需 Node >=22.13）以及/或 Cadence（`paper-ai-detector`）？
    - 是否关联 Obsidian/笔记目录（`--vault`）、开启自动前沿检索（`--enable-frontier-brain`），并初始化第一个项目（`probe` / `paper` / `program`）。
-3. 等我确认后，运行 `python scripts/bootstrap.py --apply` 与 `rds ops install-cli`（安装 `~/.local/bin/rds`），最后运行 `rds doctor --env --no-tasks` 完成验收。
+3. 等我确认后，运行 `rds ops install-cli`（安装 `~/.local/bin/rds`）与 `rds sync --install-hooks`，最后运行 `rds doctor --env --no-tasks` 完成验收。
 ```
 
 ### 方式 B：终端手动安装
@@ -77,7 +77,8 @@ rds ops install-cli                                          # [0-token] 安装�
 git clone https://github.com/kongtou20070406/research-direction-selector.git
 cd research-direction-selector
 
-python scripts/bootstrap.py --apply      # 链接技能并安装 hooks；搭配 `rds ops install-cli` 安装全局 `rds`
+rds ops install-cli                      # 安装全局 `rds`（~/.local/bin/rds）
+rds sync --install-hooks                 # 链接技能并安装客户端 hooks
 pip install -e ".[all]"                  # 可选：安装论文与形式化检查依赖
 rds init path/to/your-project --mode probe   # 模式：probe | paper | program
 rds doctor --env --no-tasks

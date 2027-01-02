@@ -178,9 +178,10 @@ def test_custom_harness_registry_security_guards() -> None:
 
 
 def test_live_handoff_v2_pack_and_verify_drift_codes(tmp_path: Path) -> None:
-    pop = importlib.import_module("rds.solve.program_ops")
-    for fn in ("pack_handoff", "verify_handoff"):
-        assert hasattr(pop, fn), f"rds.solve.program_ops missing {fn}"
+    ctx_cli = importlib.import_module("rds.memory.ctx_cli")
+    cg = importlib.import_module("rds.memory.ctx_graph")
+    for fn in ("main_handoff", "verify_handoff"):
+        assert hasattr(ctx_cli, fn), f"rds.memory.ctx_cli missing {fn}"
 
     repo = tmp_path / "ho_repo"
     repo.mkdir()
@@ -191,44 +192,24 @@ def test_live_handoff_v2_pack_and_verify_drift_codes(tmp_path: Path) -> None:
     tracked.write_text("x = 1\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "main.py"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    g = cg.ContextGraph(repo / ".rds" / "context_graph")
+    pin = g.add_node(logical_id="c:pin", payload={"kind": "claim", "text": "Baseline x=1 verified", "status": "pass"})
 
-    # Pack clean snapshot
-    packed = pop.pack_handoff(
-        repo,
-        verified_facts=[{"claim": "Baseline x=1 verified", "pointer": "main.py#L1"}],
-        exact_next_step="Verify x=2 transition",
-    )
+    # Pack clean checkpoint via `rds handoff pack`
+    rc_pk = ctx_cli.main_handoff(["pack", "--root", str(repo), "--goal", "Verify x=2 transition", "--pinned", pin.id, "--json"])
+    assert rc_pk == 0
     snap_path = repo / ".rds" / "handoff" / "latest.json"
     assert snap_path.is_file()
-    assert packed["schema"] == "rds.handoff.v2"
 
-    # CLEAN -> exit_code 0
-    v_clean = pop.verify_handoff(snap_path, root=repo)
-    assert v_clean["exit_code"] == 0, v_clean
+    # CLEAN -> ok True
+    v_clean = ctx_cli.verify_handoff(repo)
+    assert v_clean["ok"] is True, v_clean
 
-    # Untracked file -> WARN_DRIFT (1)
-    (repo / "scratch_note.txt").write_text("note\n", encoding="utf-8")
-    v_warn = pop.verify_handoff(snap_path, root=repo)
-    assert v_warn["exit_code"] == 1, v_warn
-
-    # Modified tracked file or new HEAD commit -> BLOCKING_DRIFT (2)
-    tracked.write_text("x = 2\n", encoding="utf-8")
-    v_dirty = pop.verify_handoff(snap_path, root=repo)
-    assert v_dirty["exit_code"] == 2, v_dirty
-    subprocess.run(["git", "-C", str(repo), "add", "main.py"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "diverge"], check=True)
-    v_head = pop.verify_handoff(snap_path, root=repo)
-    assert v_head["exit_code"] == 2, v_head
-
-    # Dead PID without expected artifact -> BLOCKING_DRIFT (2)
-    snap_data = json.loads(snap_path.read_text(encoding="utf-8"))
-    snap_data["live_snapshot"]["active_jobs"] = [
-        {"kind": "local_pid", "id": "dead_1", "pid": 999999999, "status": "RUNNING", "expected_artifact": "missing.json"}
-    ]
-    dead_snap = tmp_path / "dead_snap.json"
-    dead_snap.write_text(json.dumps(snap_data), encoding="utf-8")
-    v_dead = pop.verify_handoff(dead_snap, root=repo)
-    assert v_dead["exit_code"] == 2, v_dead
+    # Refuting pinned node -> stale_pinned detected (ok False)
+    rk = g.add_node(logical_id="r:kill", payload={"kind": "run", "text": "Refute x=1", "status": "pass"})
+    g.add_edge(rk.id, pin.id, "derived_from", role="refutes")
+    v_stale = ctx_cli.verify_handoff(repo)
+    assert v_stale["ok"] is False and v_stale.get("stale_pinned"), v_stale
 
 
 def test_live_harness_adapter_acp_official_only_and_slim_mcp() -> None:

@@ -23,7 +23,7 @@ Dispatch parallel workers only when all three hold: (a) disjoint mutable state, 
 
 1. Claim disjoint scopes/GPUs (`rds session claim <id> --project <repo> --task "..." --scope <paths>`) and release when done.
 2. Isolate concurrent code-editing sessions in sibling `git worktree`s; on shared checkouts stage only claimed paths (never `git add -A`).
-3. Check `sessions.py` + `nvidia-smi` before local GPU runs; pass cross-session state via repo files, `rds program handoff-check`, or `obelisk`.
+3. Check `sessions.py` + `nvidia-smi` before local GPU runs; pass cross-session state via repo files, `rds handoff verify`, or `obelisk`.
 
 ## 5. Lean Native Swarm & Burn-Rate Quota Pacing
 

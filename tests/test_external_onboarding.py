@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 
 from rds.kernel import cli as rds_cli  # noqa: E402
 from rds.kernel import profile as rds_profile  # noqa: E402
-from rds.kernel import setup as boot  # noqa: E402
+from rds.kernel import doctor as boot  # noqa: E402
 from rds.kernel import sync as sync_skills  # noqa: E402
 
 

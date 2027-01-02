@@ -5,11 +5,11 @@ description: Vet ML/AI research proposals, model architectures, loss functions, 
 
 # Research Gate
 
-State the hypothesis, failure mode, and falsification threshold before committing GPU time. Run `rds status --ai`, `rds verify --json`, `rds review --mode code-audit`, `rds program`, `rds ask`, `rds swarm`, and `rds sync` silently.
+State the hypothesis, failure mode, and falsification threshold before committing GPU time. Run `rds status --ai`, `rds verify --json`, `rds review --mode code-audit`, `rds memory graph`, `rds ask`, `rds swarm`, and `rds sync` silently.
 
 ## Checks by Stage
 
 - **Exploration (`solve`)**: Try to break the idea early with small CPU counterexamples, 1-seed probes, `Hypothesis` / Z3 checks (`rds formal --mode solve`), and a 1-second CPU shortcut check (`rds probe`). Check `rds frontier check` before inventing new losses or architectures.
 - **Paper evidence (`paper`)**: Require open benchmarks, matched baselines, validation-only selection, paired 95% confidence intervals across seeds, and zero `sorry` in formal proofs (`rds verify --no-sorry`).
 - **Stalls and dead ends**: After two stalled rounds on the same bottleneck, stop stacking local patches—run `rds zero-to-one` or `rds review --mode method-audit` / `theory-audit` and record ruled-out mechanism classes in `.rds/state.json`.
-- **Compute and handoffs**: Check `rds efficiency` before runs >= 15 minutes; use `rds program run exec` for sealed runs and `rds handoff pack` / `rds handoff verify` when handing off across sessions.
+- **Compute and handoffs**: Check `rds efficiency` before runs >= 15 minutes; record runs via `rds memory graph run` (or `rds memory graph record`) and use `rds handoff pack` / `rds handoff verify` when handing off across sessions.

@@ -1,4 +1,4 @@
-"""Wave 4B contract tests: global fallback, UNLINKED_STUB, safe labels, refutes/depends-on, program hooks & Rule 7."""
+"""Wave 4B contract tests: global fallback, UNLINKED_STUB, safe labels, refutes/depends-on & Rule 7."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from rds.memory import ctx_ingest as ci  # noqa: E402
 from rds.memory import ctx_labels as clb  # noqa: E402
 from rds.memory import ctx_lenses as cl  # noqa: E402
 from rds.solve import audit as solve_audit  # noqa: E402
-from rds.solve import program as prog  # noqa: E402
 
 
 def _run_graph(*args: str, cwd: Path | None = None, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -154,33 +153,6 @@ def test_record_refutes_depends_on_and_blast_propagation(tmp_path: Path) -> None
     assert br["node_states"][dep_id] != "UNAFFECTED"
 
 
-def test_program_py_fail_open_graph_event_hooks(tmp_path: Path) -> None:
-    # 1. Without .rds/context_graph -> seal_run_spec & calibrate_result succeed and do not create graph dir
-    p_no = tmp_path / "prog_no_g"
-    p_no.mkdir()
-    rdir_no = p_no / "runs" / "r1"
-    rdir_no.mkdir(parents=True)
-    sealed_no = prog.seal_run_spec(
-        rdir_no, run_id="r1", proposition="P1", pass_line="acc>=0.9", falsify_line="acc<=0.5", repo_root=p_no
-    )
-    cal_no = prog.calibrate_result(met_pass_line=False, hit_falsify_line=True, run_spec=Path(sealed_no["spec"]))
-    assert cal_no["status"] == "falsified"
-    assert not (p_no / ".rds" / "context_graph").exists()
-
-    # 2. With .rds/context_graph/nodes.jsonl -> hooks emit linked proposition/claim + REJECT assessment
-    p_yes = tmp_path / "prog_yes_g"
-    g = cg.ContextGraph(p_yes / ".rds" / "context_graph")
-    rdir_yes = p_yes / "runs" / "r2"
-    rdir_yes.mkdir(parents=True)
-    sealed_yes = prog.seal_run_spec(
-        rdir_yes, run_id="r2", proposition="P2", pass_line="acc>=0.9", falsify_line="acc<=0.5", repo_root=p_yes
-    )
-    cal_yes = prog.calibrate_result(met_pass_line=False, hit_falsify_line=True, run_spec=Path(sealed_yes["spec"]))
-    assert cal_yes["status"] == "falsified"
-    assert any((n.payload or {}).get("proposition") == "P2" for n in g.list_nodes())
-    assert any(n.tags and "assessment" in n.tags and (n.payload or {}).get("outcome") == "REJECT" for n in g.list_nodes())
-
-
 def test_rule7_autonomous_drive_gpu_authorized_and_no_brake_wording() -> None:
     agents = (ROOT / "plugins" / "rds" / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     assert len(agents.splitlines()) <= 60
@@ -284,16 +256,6 @@ def test_wave4_astra_p1_1_to_7_closures(
     cap = capsys.readouterr()
     assert rc_d == 2 and cap.out == ""
     assert json.loads(cap.err)["error"] == "GRAPH_NOT_FOUND"
-
-    # P1-6: proposition slug collisions prevented for "P_1" vs "P 1" and CJK propositions
-    p_slug = tmp_path / "w4_slugs"
-    gs = cg.ContextGraph(p_slug / ".rds" / "context_graph")
-    for idx, pname in enumerate(("P_1", "P 1", "命题甲", "命题乙"), 1):
-        rdir = p_slug / "runs" / f"r{idx}"
-        rdir.mkdir(parents=True)
-        prog.seal_run_spec(rdir, run_id=f"r{idx}", proposition=pname, pass_line="x>=1", falsify_line="x<=0", repo_root=p_slug)
-    prop_nodes = [n for n in gs.list_nodes() if (n.payload or {}).get("kind") == "proposition"]
-    assert len({n.logical_id for n in prop_nodes}) == 4
 
     # P1-7: unauthorized 14m non-training GPU spend escalates; authorized executes
     u14 = solve_audit.evaluate_decision(

@@ -17,12 +17,10 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import bootstrap  # noqa: E402
-from rds.kernel import setup as bootstrap_profile  # noqa: E402  # noqa: E402
+from rds.kernel import doctor as bootstrap_profile  # noqa: E402
 import dispatch_gpt  # noqa: E402
 import doctor  # noqa: E402
-from rds.memory import obelisk as obelisk_bridge  # noqa: E402  # noqa: E402
-from rds.memory import obelisk as obelisk_cli  # noqa: E402  # noqa: E402
-from rds.compute import quota as quota_router  # noqa: E402  # noqa: E402
+from rds.compute import quota as quota_router  # noqa: E402
 from rds.compute import quota as quota_store  # noqa: E402  # noqa: E402
 import rds_cli  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402  # noqa: E402
@@ -432,52 +430,6 @@ def test_p1_dispatch_gpt_verify_timeout_task_id_and_git_oserror(tmp_path: Path, 
     assert res_git["ok"] is False
     assert res_git["returncode"] == 2
     assert "git" in res_git["stderr"].lower()
-
-
-# P1: rds_frontier_align `--` before query & rds_frontier digest `--query=`
-
-def test_p1_frontier_leading_dash_query_align_and_digest(tmp_path: Path, monkeypatch):
-    captured: list[list[str]] = []
-
-    class _FakeProc:
-        pid = 12345
-
-    def _fake_popen(cmd, **_kw):
-        captured.append(list(cmd))
-        return _FakeProc()
-
-    monkeypatch.setattr(fa.subprocess, "Popen", _fake_popen)
-    info = fa.spawn_async_align("-new-arch attention", project_root=tmp_path, days=30, max_papers=5)
-    assert info["pid"] == 12345
-    cmd = captured[0]
-    dd_idx = cmd.index("--")
-    assert cmd[dd_idx + 1] == "-new-arch attention"
-    assert "--days" in cmd[:dd_idx] and "--root" in cmd[:dd_idx]
-
-    # Verify rds_frontier CLI parses the spawned align argv cleanly with leading dash
-    seen_q: list[str] = []
-    monkeypatch.setattr(
-        fa, "align_frontier",
-        lambda q, **_kw: seen_q.append(q) or {"align_id": "x", "alignment": {}, "saved_ids": []},
-    )
-    rc = __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier(cmd[cmd.index("align") :])
-    assert rc == 0
-    assert seen_q == ["-new-arch attention"]
-
-    # Negative: align without query/--latest/--status returns exit 2
-    assert __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier(["align", "--root", str(tmp_path)]) == 2
-
-    # Positive: digest --async forwards --query=<val> (works with leading dash)
-    from rds.memory import frontier_align as fw
-
-    fwd_seen: list[list[str]] = []
-    monkeypatch.setattr(
-        fw, "spawn_async_job",
-        lambda _kind, fwd, **_kw: fwd_seen.append(list(fwd)) or {"pid": 77, "log_path": "x.log"},
-    )
-    rc_d = __import__('rds.memory.frontier_align', fromlist=['main_frontier']).main_frontier(["digest", "--async", "--query=-leading-dash"])
-    assert rc_d == 0
-    assert "--query=-leading-dash" in fwd_seen[0]
 
 
 # P1: rds_harness Gemini delta:true stream + full stderr classification/tail

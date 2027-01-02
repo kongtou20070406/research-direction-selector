@@ -26,169 +26,18 @@ from rds.doc import tex_parse as latex_text  # noqa: E402
 from rds.doc import layout as layout_audit  # noqa: E402
 from rds.doc import audit_claims as manuscript_formal  # noqa: E402
 from rds.doc import gate as paper_gate  # noqa: E402
-from rds.doc import audit_narrative as paper_narrative_checks  # noqa: E402
 from rds.doc import pdf_visual as pdf_visual_readability  # noqa: E402
-from rds.doc import audit_prose as polish_diff  # noqa: E402
-from rds.doc import audit_prose as process_leak  # noqa: E402
 from rds.doc import ledger as rds_issue_ledger  # noqa: E402
-from rds.doc import ledger as rds_issue_reconcile  # noqa: E402
 from rds.doc import tex_parse as rds_latex_lib  # noqa: E402
 from rds.doc import ledger as rds_paper_claims  # noqa: E402
-from rds.doc import audit_prefix as rds_paper_front_read  # noqa: E402
-from rds.doc import review_readers as rds_paper_reader  # noqa: E402
-from rds.doc import review_panel as rds_stanford_review  # noqa: E402
-from rds.doc import review_core as review_bundle_lib  # noqa: E402
-from rds.doc import review_panel as review_panel  # noqa: E402
 from rds.doc import bib as verify_bib  # noqa: E402
 
 
-# 1. rds_paper_reader: pages/pages/ double-prefix + zero-lookahead + Implicit Clocks removal
-def test_reader_sandbox_pages_no_double_prefix_and_zero_lookahead(tmp_path: Path) -> None:
-    base = tmp_path / "base"
-    (base / "pages").mkdir(parents=True)
-    (base / "paper.tex").write_text("full", encoding="utf-8")
-    for i in (1, 2, 3, 4):
-        (base / "pages" / f"page_{i:02d}.png").write_bytes(b"PNG")
-
-    # Positive: prefixed input `pages/page_XX.png` from prepare_blank_bundle
-    s1 = tmp_path / "s1"
-    kept1 = rds_paper_reader._stage_reader_sandbox(
-        s1, base, paper_text="front", max_pages=2, all_pages=[f"pages/page_{i:02d}.png" for i in (1, 2, 3, 4)]
-    )
-    assert kept1 == ["pages/page_01.png", "pages/page_02.png"]
-    assert sorted(p.name for p in (s1 / "pages").glob("*.png")) == ["page_01.png", "page_02.png"]
-
-    # Negative / parity: bare filenames `page_XX.png`
-    s2 = tmp_path / "s2"
-    kept2 = rds_paper_reader._stage_reader_sandbox(
-        s2, base, paper_text="front", max_pages=2, all_pages=[f"page_{i:02d}.png" for i in (1, 2, 3, 4)]
-    )
-    assert kept2 == ["pages/page_01.png", "pages/page_02.png"]
-    assert sorted(p.name for p in (s2 / "pages").glob("*.png")) == ["page_01.png", "page_02.png"]
-
-
-def test_single_paper_leak_implicit_clocks_removed() -> None:
-    intro = "\\section{Introduction}\n" + ("Word " * 120)
-    txt = f"{intro}\n\\section{{Implicit Clocks}}\nKeep this text.\n\\section{{Method}}\nMethod body."
-    front_r = rds_paper_reader.slice_front_door(txt)
-    assert "Keep this text." in front_r
-    assert "Method body." not in front_r
-    assert rds_paper_front_read._BODY_STOP_RE.search(r"\section{Implicit Clocks}") is None
-    assert rds_paper_front_read._BODY_STOP_RE.search(r"\section{Method}") is not None
-    txt_abs = (
-        "\\begin{abstract}\n" + ("Core problem background and key intuition. " * 10) + "\n\\end{abstract}\n"
-        "\\section{Implicit Clocks}\nKeep this text.\n\\section{Method}\nMethod body."
-    )
-    front_o = rds_paper_front_read.slice_front_only(txt_abs)
-    assert "Keep this text." in front_o
-    assert "Method body." not in front_o
-
-
-# 2. review_panel freeze_allowed vs claim_audit/f_blk + rds_stanford_review ok=False
-def test_review_panel_freeze_gating_and_stanford_outlook(tmp_path: Path) -> None:
-    pdir = tmp_path / "paper_freeze"
-    pdir.mkdir()
-    (pdir / "main.tex").write_text(
-        "\\documentclass{article}\\begin{document}\n\\title{Sparse Routing}\n"
-        "\\begin{abstract}We cut memory by 2x.\\end{abstract}\n"
-        "\\section{Introduction}\n" + ("Clear motivation and mechanism details. " * 20) + "\n"
-        "\\section{Method}\n" + ("Algorithmic formulation and complexity proof. " * 20) + "\n"
-        "\\section{Experiments}\nTable 1 shows 2x memory reduction.\n\\end{document}\n",
-        encoding="utf-8",
-    )
-
-    def _make_review(claim_verdict: str | None = None) -> dict:
-        d = {
-            "score_6": 5.5,
-            "ai_slop_risk": "low",
-            "subscores": {"method": 5.5, "novelty": 5.5, "exposition": 5.5, "question_tension": 5.5, "evidence_validity": 5.5},
-            "summary": "Strong, clean empirical and theoretical contribution.",
-            "strengths": ["Clear mechanism", "Solid experiments"],
-            "weaknesses": [],
-            "blockers": [],
-            "fatal_flaws": [],
-            "evidence_blockers": [],
-            "prose_blockers": [],
-            "revision_plan": [],
-        }
-        if claim_verdict is not None:
-            d["claim_evidence_matrix"] = [{"claim_id": "CLM-001", "verdict": claim_verdict, "grounding": "G3"}]
-        return d
-
-    def _runner_factory(claim_verdict: str | None = None, front_blocker: bool = False):
-        def _runner(cmd, *, input: str = "", **kwargs):
-            prompt = str(input or "")
-            if "ZERO-LOOKAHEAD FRONT-DOOR" in prompt:
-                payload = {
-                    "front_verdict": {"readable_cold": not front_blocker, "zip_archive_risk": "low", "top_front_friction": ""},
-                    "undefined_forward_refs": (
-                        [{"location": "Abstract", "quote": "alpha_k", "impact": "block", "why_confusing": "Undefined symbol"}]
-                        if front_blocker else []
-                    ),
-                    "page1_evictions": [],
-                    "zip_paragraphs": [],
-                }
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
-            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_make_review(claim_verdict)), stderr="")
-        return _runner
-
-    # Positive: clean freeze -> READY_TO_FREEZE & freeze_allowed=True
-    res_ok = review_panel.run_panel(
-        pdir, out_dir=tmp_path / "out_ok", freeze=True, model="gpt-5.4", cross_model="claude-opus-4-6",
-        with_prior_art=False, with_front_read=True, with_challenge=False,
-        history_dir=tmp_path / "hist_ok", runner=_runner_factory(),
-    )
-    assert res_ok["ok"] is True
-    assert res_ok["freeze_allowed"] is True
-    assert res_ok["triage"]["decision_state"] == "READY_TO_FREEZE"
-
-    # Negative 1: front-read blocking issue -> must demote READY_TO_FREEZE & block freeze
-    res_front = review_panel.run_panel(
-        pdir, out_dir=tmp_path / "out_front", freeze=True, model="gpt-5.4", cross_model="claude-opus-4-6",
-        with_prior_art=False, with_front_read=True, with_challenge=False,
-        history_dir=tmp_path / "hist_front", runner=_runner_factory(front_blocker=True),
-    )
-    assert res_front["front_blocking_count"] == 1
-    assert res_front["freeze_allowed"] is False
-    assert res_front["triage"]["decision_state"] == "PROSE_REVISION"
-
-    # Negative 2: claim_audit drift -> must demote READY_TO_FREEZE -> EVIDENCE_BLOCKED & block freeze
-    rds_paper_claims.add_claim(pdir, proposition="Cuts KV memory by 2x", grounding="G3", evidence_ref="Table 1")
-    res_claim = review_panel.run_panel(
-        pdir, out_dir=tmp_path / "out_claim", freeze=True, model="gpt-5.4", cross_model="claude-opus-4-6",
-        with_prior_art=False, with_front_read=False, with_challenge=False,
-        history_dir=tmp_path / "hist_claim", runner=_runner_factory(claim_verdict="unsupported"),
-    )
-    assert res_claim["ok"] is False
-    assert res_claim["freeze_allowed"] is False
-    assert res_claim["triage"]["decision_state"] == "EVIDENCE_BLOCKED"
-
-
-# 3. rds_paper_front_read broken `\\||` regex
-def test_front_read_premature_math_regex_no_empty_match() -> None:
-    rx = rds_paper_front_read._INTRO_PREMATURE_MATH_RE
-    # Negative: plain variable or prose must NOT match
-    assert rx.search("Plain prose with no math.") is None
-    assert rx.search("Let $x$ denote the input image.") is None
-    # Positive: actual norm or big-O bound MUST match
-    assert rx.search(r"We minimize $\|x - y\|_2$ over batches.") is not None
-    assert rx.search(r"Cost is $\mathcal{O}(n^2)$.") is not None
-
-
-# 4. rds_latex_lib / latex_text / process_leak: \url{%20}, tabular*, mask_inline_math, \parencites, visited.discard
+# 4. rds_latex_lib / latex_text: \url{%20}, tabular*, mask_inline_math, \parencites, visited.discard
 def test_latex_ssot_url_percent_tabular_star_math_and_multicite(tmp_path: Path) -> None:
     src = r"See \url{https://example.com/a%20b} and kept text % real comment"
     plain = latex_text.latex_to_text(src)
     assert "a%20b" in plain and "kept text" in plain and "real comment" not in plain
-
-    # process_leak must still detect leaks after \url{...%20...} while ignoring real comments
-    leak_hits = process_leak.find_latex_process_leaks(
-        r"Link \url{https://example.com/a%20b} These experiments are marked as TBD before submission."
-    )
-    assert leak_hits
-    assert not process_leak.find_latex_process_leaks(
-        r"Clean line. % These experiments are marked as TBD before submission."
-    )
 
     # tabular* 2-arg handling
     tab_src = r"\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lr} Method & Acc \\ Foo & 91.2 \end{tabular*}"
@@ -314,48 +163,7 @@ def test_manuscript_formal_fixes(tmp_path: Path) -> None:
     assert not manuscript_formal._ast_has_symbol(tree, "Alpha.missing")
 
 
-# 9. polish_diff: +2.5% -> -2.5% sign-flip & tabular* 2-arg
-def test_polish_diff_sign_flip_and_tabular_star() -> None:
-    res_flip = polish_diff.compare_texts("Accuracy delta is +2.5\\%.", "Accuracy delta is -2.5\\%.")
-    assert not res_flip["passed"]
-    assert any("PROSE_NEW_UNEXPLAINED_NUM" in e for e in res_flip["errors"])
-
-    res_round = polish_diff.compare_texts("Score is 0.6214.", "Score is 62\\%.")
-    assert res_round["passed"]
-
-    facts = polish_diff.extract_facts(r"\begin{tabular*}{\textwidth}{lr} M1 & 10 \\ M2 & 20 \end{tabular*}")
-    assert not any("{lr}" in row for row in facts["table_rows"])
-    assert sum(facts["table_rows"].values()) == 2
-
-
-# 10. paper_narrative_checks: \cref*, \crefrange, \vref, commented float, repeated \input
-def test_narrative_checks_ref_variants_and_comment_envs(tmp_path: Path) -> None:
-    tex = (
-        "\\begin{document}\n"
-        "See \\cref*{tab:t1}, \\vref{fig:f1}, and \\crefrange{fig:f2}{fig:f3}.\n"
-        "\\begin{table}\\caption{T1.}\\label{tab:t1}\\begin{tabular}{lr}A&1\\end{tabular}\\end{table}\n"
-        "\\begin{figure}\\caption{F1.}\\label{fig:f1}\\end{figure}\n"
-        "\\begin{figure}\\caption{F2.}\\label{fig:f2}\\end{figure}\n"
-        "\\begin{figure}\\caption{F3.}\\label{fig:f3}\\end{figure}\n"
-        "\\begin{comment}\\begin{figure}\\caption{Commented.}\\label{fig:ghost}\\end{figure}\\end{comment}\n"
-        "\\end{document}\n"
-    )
-    res = paper_narrative_checks.check_narrative_texts([("main.tex", tex)])
-    assert not any("SPINE-FLOAT-UNREFERENCED" in w for w in res["warnings"] + res["errors"])
-
-    # Negative: active unreferenced figure MUST still emit SPINE-FLOAT-UNREFERENCED error
-    tex_orphan = "\\begin{document}\nIntro text.\n\\begin{figure}\\caption{Orphan.}\\label{fig:orphan}\\end{figure}\n\\end{document}\n"
-    res_o = paper_narrative_checks.check_narrative_texts([("main.tex", tex_orphan)])
-    assert any("fig:orphan" in e for e in res_o["errors"])
-
-
-# 11. rds_issue_ledger + rds_issue_reconcile: fixed_unverified promotion, >50 issues, list claims/voice, \url{%20}
-
-
-# 12. rds_paper_behavior: duplicate other PIDs + % \input + dir ignores sections_zh
-
-
-# 13. rds_paper_claims: single Frozen Claims injection, >30 claims, ingest_batch evidence/status diff, prior-art tiebreak
+# 13. rds_paper_claims: >30 claims, ingest_batch evidence/status diff
 def test_paper_claims_fixes(tmp_path: Path) -> None:
     pdir = tmp_path / "pclaims"
     pdir.mkdir()
@@ -366,21 +174,6 @@ def test_paper_claims_fixes(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     rds_paper_claims.add_claim(pdir, proposition="Cuts KV memory by 2x", grounding="G3", evidence_ref="Table 1")
-    captured: list[str] = []
-    orig_bop = rds_paper_claims.build_outline_prompt
-    try:
-        def _spy(*args, **kwargs):
-            p = orig_bop(*args, **kwargs)
-            captured.append(p)
-            return p
-        rds_paper_claims.build_outline_prompt = _spy
-        out = rds_paper_claims.run_outline_impl(
-            review_panel, pdir, out_dir=tmp_path / "out_outline", dry_run=True, with_prior_art=False
-        )
-    finally:
-        rds_paper_claims.build_outline_prompt = orig_bop
-    assert out["claims_loaded"] is True
-    assert captured and captured[0].count("FROZEN CLAIM-EVIDENCE CONTRACTS") == 1
 
     # ingest_batch amendment persists evidence_ref & records status diff
     rds_paper_claims.ingest_batch(pdir, {
@@ -533,23 +326,3 @@ def test_layout_audit_comment_env_url_pdf_and_latex_subdir(tmp_path: Path) -> No
     doc.close()
     hyg = layout_audit.audit_pdf_hygiene(pdf_p, venue="icml", root=tmp_path)
     assert not any(f["severity"] == "error" for f in hyg)
-
-
-# 18. review_bundle_lib: split_tex_sections verbatim \section{Fake}
-def test_bundle_split_ignores_verbatim_section() -> None:
-    src = (
-        "\\section{Intro}\nIntro body.\n"
-        "\\begin{verbatim}\n\\section{Fake}\n\\end{verbatim}\n"
-        "\\section{Method}\nMethod body.\n"
-    )
-    chunks = review_bundle_lib.split_tex_sections(src, max_chunk_chars=20_000)
-    titles = [c["title"] for c in chunks]
-    assert "Fake" not in titles
-    assert any("Intro" in t for t in titles) and any("Method" in t for t in titles)
-    assert "".join(c["text"] for c in chunks) == src
-
-
-# 19. rds_paper_advisor: canonical module import + preflight skip dirs
-
-
-# 20. rds_revision_pdf: multi-line quote fallback returns all line quads per occurrence

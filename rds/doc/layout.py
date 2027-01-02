@@ -2,25 +2,20 @@
 
 Unifies `skills/latex-typeset/scripts/layout_audit.py` over `rds.doc.tex_parse` and `rds.kernel.fs`.
 """
-
 from __future__ import annotations
-
 import json
 import os
 from pathlib import Path
 import re
 import statistics
 from typing import Any
-
 from rds.doc import tex_parse
 from rds.kernel import fs as _fs
-
 SURFACE_OWNERS: dict[str, str] = {"SHRINK_RESIZEBOX": "layout_geometry", "SHRINK_SCALEBOX": "layout_geometry"}
 CANONICAL_DOMAINS: dict[str, str] = {"SHRINK_RESIZEBOX": "tex_table_resizebox", "SHRINK_SCALEBOX": "tex_table_scalebox"}
 VENUE_LIMITS: dict[str, int | None] = {
     "icml": 8, "neurips": 9, "iclr": 10, "cvpr": 8, "iccv": 8, "eccv": 14, "acl": 8, "emnlp": 8, "tacl": 10, "icme": 6, "arxiv": None,
 }
-
 _TEX_FILE_RE = re.compile(r"\(([^()\s\"']+\.tex)\b")
 _OVERFULL_HBOX_RE = re.compile(r"Overfull \\hbox \(([0-9.]+)pt too wide\)(?:.*?(?:at lines (\d+)--(\d+)|detected at line (\d+)))?")
 _OVERFULL_VBOX_RE = re.compile(r"Overfull \\vbox \(([0-9.]+)pt too high\)(?:.*?(?:at lines (\d+)--(\d+)|detected at line (\d+)))?")
@@ -53,10 +48,16 @@ _FLOAT_H_RE = re.compile(r"\\begin\{(?:figure|table)\*?\}\s*\[(H|h!|!h|h)\]")
 _HLINE_RE = re.compile(r"\\hline\b")
 _TINY_RE = re.compile(r"\\tiny\b")
 _HEADING_TEXT_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)*\.?\s+\S|[A-Z]\.\d*\s+\S|Abstract\b|Introduction\b|Conclusion\b)")
-_HARD_BOUNDARY_RE = re.compile(r"^\s*(?:(?:[A-Z]\.?\s+)?(?:Appendix|Appendices)(?:\s|$|:|：)|(?:Impact Statement|Broader Impact|Ethics Statement|References|Bibliography|参考文献|附录)(?:\s*[:：]?\s*$))", re.I)
+_HARD_BOUNDARY_RE = re.compile(
+    r"^\s*(?:(?:[A-Z]\.?\s+)?(?:Appendix|Appendices)(?:\s|$|:|：)"
+    r"|(?:Impact Statement|Broader Impact|Ethics Statement|References|Bibliography|参考文献|附录)(?:\s*[:：]?\s*$))", re.I,
+)
 _SOFT_BOUNDARY_RE = re.compile(r"^\s*Limitations(?:\s*[:：]?\s*$)", re.I)
 _RESUMED_MAIN_SEC_RE = re.compile(r"^\s*(?:1[0-9]|[1-9])(?:\.\d+)*\.?\s+[A-Z\u4e00-\u9fff][^\n]*$")
-_UNNUM_CONCLUSION_RE = re.compile(r"^\s*(?:(?:Discussion|Summary)\s+(?:and|&)\s+)?Conclusions?(?:\s+(?:and|&)\s+(?:Future Work|Outlook|Discussion))?(?:\s*[:：]?\s*$)|^\s*Concluding Remarks\s*$|^\s*(?:结论|总结(?:与展望)?)\s*$", re.I)
+_UNNUM_CONCLUSION_RE = re.compile(
+    r"^\s*(?:(?:Discussion|Summary)\s+(?:and|&)\s+)?Conclusions?(?:\s+(?:and|&)\s+(?:Future Work|Outlook|Discussion))?(?:\s*[:：]?\s*$)"
+    r"|^\s*Concluding Remarks\s*$|^\s*(?:结论|总结(?:与展望)?)\s*$", re.I,
+)
 _FIG_PDF_STEM_RE = re.compile(r"^(?:fig(?:ure)?|tab(?:le)?|plot|chart|diag(?:ram)?|supp)(?:[\d_-]|$)", re.I)
 _FLOAT_CAP_RE = re.compile(r"^\s*(?:Figure|Fig\.?|Table|Tab\.?|图|表)\s*\d+[\.:：]", re.I)
 _MARGIN_LINENO_RE = re.compile(r"^(?:\d{1,4}\s*)+$")
@@ -74,17 +75,14 @@ _STRIP_LAYOUT_CMDS = re.compile(
 _TEXORPDF_RE = re.compile(r"\\texorpdfstring\{([^{}]*)\}\{[^{}]*\}")
 _ENV_HEADER_RE = re.compile(r"\\(begin|end)\{(aligned|split|multline|gather|align|alignat|alignedat|equation|table\*?|figure\*?|tabular[xy*]?|longtable|adjustbox)\*?\}")
 _ENV_BRACE_ARGS = {"tabular": 1, "longtable": 1, "adjustbox": 1, "alignat": 1, "alignedat": 1, "tabularx": 2, "tabulary": 2, "tabular*": 2}
-
 def _import_fitz():
     try:
         import fitz  # type: ignore[import-not-found]
         return fitz
     except ImportError as exc:
         raise RuntimeError("PyMuPDF is required (`pip install pymupdf`).") from exc
-
 def _add(out: list[dict], sev: str, kind: str, fname: str, line: str, msg: str) -> None:
     out.append({"severity": sev, "kind": kind, "file": fname, "line": line, "message": msg})
-
 def _rel_posix(path: Path, root: Path | None) -> str:
     if root is not None:
         try:
@@ -92,7 +90,6 @@ def _rel_posix(path: Path, root: Path | None) -> str:
         except (OSError, ValueError):
             pass
     return path.name
-
 def _line_tag(m: re.Match[str], start_group: int) -> str:
     g = m.groups()
     if len(g) >= start_group + 2 and g[start_group] and g[start_group + 1]:
@@ -100,7 +97,6 @@ def _line_tag(m: re.Match[str], start_group: int) -> str:
     if len(g) >= start_group + 3 and g[start_group + 2]:
         return f"L{g[start_group + 2]}"
     return ""
-
 def parse_tex_log(log_text: str, *, overfull_pt: float = 6.0, error_overfull_pt: float = 12.0) -> list[dict]:
     """Parse a LaTeX .log with file-stack tracking so every overflow names its .tex file and line."""
     findings: list[dict] = []
@@ -131,13 +127,10 @@ def parse_tex_log(log_text: str, *, overfull_pt: float = 6.0, error_overfull_pt:
         elif _FATAL_LOG_RE.search(line):
             _add(findings, "error", "COMPILE_ABORTED", cur_file(), "", line.strip())
     return findings
-
 def _to_pt(value: float, unit: str) -> float:
     return value * {"pt": 1.0, "em": 10.0, "ex": 4.5, "cm": 28.35, "mm": 2.835, "in": 72.0}.get(unit, 1.0)
-
 def _expand_tex_inputs(tex_files: list[Path], root: Path | None = None) -> list[Path]:
     return tex_parse.collect_tex_input_files(tex_files, root=root, exclude_dirs=frozenset())
-
 def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path | None = None) -> list[dict]:
     """Scan .tex sources (expanding \\input/\\include children) for desk-reject hacks and anti-patterns."""
     findings: list[dict] = []
@@ -173,64 +166,52 @@ def scan_tex_sources(tex_files: list[Path], *, venue: str = "arxiv", root: Path 
             if m := _FLOAT_H_RE.search(line):
                 _add(findings, "warning", "FLOAT_H_SPAM", fname, ln_tag, f"Float specifier [{m.group(1)}] often causes mid-page white voids; prefer [t] or [tp]")
         for m_rb in _RESIZEBOX_TAB_RE.finditer(joined):
-            _add(findings, "warning", "SHRINK_RESIZEBOX", fname, f"L{joined[: m_rb.start()].count(chr(10)) + 1}", "\\resizebox wrapping tabular distorts font scale; prefer \\small/\\footnotesize, \\tabcolsep, or routing secondary columns to Appendix")
+            msg_rb = "\\resizebox wrapping tabular distorts font scale; prefer \\small/\\footnotesize, \\tabcolsep, or routing secondary columns to Appendix"
+            _add(findings, "warning", "SHRINK_RESIZEBOX", fname, f"L{joined[: m_rb.start()].count(chr(10)) + 1}", msg_rb)
         if v_low not in ("acl", "emnlp", "tacl", "cvpr", "iccv", "eccv"):
             for m_tab in re.finditer(r"\\begin\{(table\*?)\}(.*?)\\end\{\1\}", joined, re.S):
                 body = m_tab.group(2)
                 cap_pos, end_tab_pos = body.find("\\caption"), max(body.rfind("\\end{tabular}"), body.rfind("\\end{tabularx}"))
                 if cap_pos != -1 and end_tab_pos != -1 and cap_pos > end_tab_pos:
-                    _add(findings, "warning", "TABLE_CAPTION_BELOW", fname, f"L{joined[: m_tab.start()].count(chr(10)) + 1}", "Table \\caption sits below tabular; venue style expects captions above tables")
+                    ln_t = f"L{joined[: m_tab.start()].count(chr(10)) + 1}"
+                    _add(findings, "warning", "TABLE_CAPTION_BELOW", fname, ln_t, "Table \\caption sits below tabular; venue style expects captions above tables")
     return findings
-
 def _strip_env_headers(text: str) -> str:
     out, cursor = [], 0
+    def _skip_hws(p: int) -> int:
+        while p < len(text) and text[p] in " \t":
+            p += 1
+        return p
+    def _skip_opts(p: int) -> int:
+        while (eo := tex_parse.skip_balanced_group(text, _skip_hws(p), "[", "]")) is not None:
+            p = eo
+        return p
     for m in _ENV_HEADER_RE.finditer(text):
         if m.start() < cursor:
             continue
         out.append(text[cursor : m.start()])
         pos = m.end()
         if m.group(1) == "begin":
-            env = m.group(2)
-            while True:
-                p = pos
-                while p < len(text) and text[p] in " \t":
-                    p += 1
-                if (end_opt := tex_parse.skip_balanced_group(text, p, "[", "]")) is None:
+            pos = _skip_opts(pos)
+            for _ in range(_ENV_BRACE_ARGS.get(m.group(2), 0)):
+                if (ea := tex_parse.skip_balanced_group(text, _skip_hws(pos), "{", "}")) is None:
                     break
-                pos = end_opt
-            for _ in range(_ENV_BRACE_ARGS.get(env, 0)):
-                p = pos
-                while p < len(text) and text[p] in " \t":
-                    p += 1
-                if (end_arg := tex_parse.skip_balanced_group(text, p, "{", "}")) is None:
-                    break
-                pos = end_arg
-                while True:
-                    p2 = pos
-                    while p2 < len(text) and text[p2] in " \t":
-                        p2 += 1
-                    if (end_opt2 := tex_parse.skip_balanced_group(text, p2, "[", "]")) is None:
-                        break
-                    pos = end_opt2
+                pos = _skip_opts(ea)
         out.append(" ")
         cursor = pos
-    out.append(text[cursor:])
-    return "".join(out)
-
+    return "".join([*out, text[cursor:]])
 def _normalize_prose(text: str) -> list[str]:
     cleaned = tex_parse.strip_tex_comments(tex_parse.strip_comment_and_verbatim_envs(text, preserve_newlines=True))
     cleaned = _STRIP_LAYOUT_CMDS.sub(" ", _TEXORPDF_RE.sub(r"\1", cleaned))
-    cleaned = re.sub(r"\\scalebox\{[^}]*\}(?:\[[^\]]*\])?", " ", re.sub(r"\\resizebox\{[^}]*\}\{[^}]*\}", " ", re.sub(r"\\makecell(?:\[[^\]]*\])?", " ", _strip_env_headers(cleaned))))
+    cleaned = re.sub(r"\\makecell(?:\[[^\]]*\])?", " ", _strip_env_headers(cleaned))
+    cleaned = re.sub(r"\\scalebox\{[^}]*\}(?:\[[^\]]*\])?", " ", re.sub(r"\\resizebox\{[^}]*\}\{[^}]*\}", " ", cleaned))
     return re.findall(r"[A-Za-z0-9_.\-%]+|[<>=≠≤≥±+\-*/^]+|[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0370-\u03ff]+", cleaned.replace("\\\\", " ").replace("&", " "))
-
 def extract_prose_fingerprint(tex_files: list[Path], root: Path | None = None) -> dict[str, list[str]]:
     return {_rel_posix(p, root): _normalize_prose(p.read_text(encoding="utf-8-sig", errors="replace")) for p in sorted(_expand_tex_inputs(tex_files, root=root))}
-
 def snapshot_prose(tex_files: list[Path], out_path: Path, root: Path | None = None) -> dict[str, list[str]]:
     fp = extract_prose_fingerprint(tex_files, root=root)
     _fs.atomic_write_json(out_path, fp)
     return fp
-
 def verify_prose(tex_files: list[Path], snapshot_path: Path, root: Path | None = None) -> list[dict]:
     expected: dict[str, list[str]] = json.loads(snapshot_path.read_text(encoding="utf-8-sig"))
     actual = extract_prose_fingerprint(tex_files, root=root)
@@ -245,7 +226,6 @@ def verify_prose(tex_files: list[Path], snapshot_path: Path, root: Path | None =
             pos = next((i for i, (a, b) in enumerate(zip(exp_t, act_t)) if a != b), min(len(exp_t), len(act_t)))
             diffs.append({"file": key, "reason": f"prose/number drift at token {pos}: expected {exp_t[pos:pos+4]} != got {act_t[pos:pos+4]}"})
     return diffs
-
 def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
     if not intervals:
         return []
@@ -256,7 +236,6 @@ def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, 
         else:
             merged.append((lo, hi))
     return merged
-
 def _extract_page_blocks(page, w: float) -> tuple[list[dict], list[float], list[tuple[float, float, float, float]]]:
     blocks, font_sizes, img_rects = [], [], []
     for blk in page.get_text("dict").get("blocks", []):
@@ -290,9 +269,9 @@ def _extract_page_blocks(page, w: float) -> tuple[list[dict], list[float], list[
             if lt := " ".join("".join(ln_parts).split()):
                 lines_txt.append(lt)
         if lines_txt and spans:
-            blocks.append({"bbox": (min(s[0] for s in spans), min(s[1] for s in spans), max(s[2] for s in spans), max(s[3] for s in spans)), "type": 0, "text": " ".join(lines_txt), "lines": lines_txt, "spans": spans, "max_size": max_size})
+            bb = (min(s[0] for s in spans), min(s[1] for s in spans), max(s[2] for s in spans), max(s[3] for s in spans))
+            blocks.append({"bbox": bb, "type": 0, "text": " ".join(lines_txt), "lines": lines_txt, "spans": spans, "max_size": max_size})
     return blocks, font_sizes, img_rects
-
 def _blocks_really_overlap(ba: dict, bb: dict, img_rects: list[tuple[float, float, float, float]]) -> bool:
     if ba["type"] == 1 and bb["type"] == 1:
         return False
@@ -307,7 +286,11 @@ def _blocks_really_overlap(ba: dict, bb: dict, img_rects: list[tuple[float, floa
         if len(t_blk["text"]) <= 4 or in_any(t_blk["bbox"], [i_blk["bbox"]]):
             return False
         ix0, iy0, ix1, iy1 = i_blk["bbox"]
-        return any(len(st) > 4 and (siw := min(sx1, ix1) - max(sx0, ix0)) > 3.0 and (sih := min(sy1, iy1) - max(sy0, iy0)) > 3.0 and (siw * sih) / max(1.0, (sx1 - sx0) * (sy1 - sy0)) > 0.15 for sx0, sy0, sx1, sy1, st in t_blk["spans"])
+        return any(
+            len(st) > 4 and (siw := min(sx1, ix1) - max(sx0, ix0)) > 3.0 and (sih := min(sy1, iy1) - max(sy0, iy0)) > 3.0
+            and (siw * sih) / max(1.0, (sx1 - sx0) * (sy1 - sy0)) > 0.15
+            for sx0, sy0, sx1, sy1, st in t_blk["spans"]
+        )
     if len(ba["text"]) <= 4 or len(bb["text"]) <= 4 or in_any(ba["bbox"], img_rects) or in_any(bb["bbox"], img_rects):
         return False
     for sx0, sy0, sx1, sy1, st in ba["spans"]:
@@ -321,7 +304,6 @@ def _blocks_really_overlap(ba: dict, bb: dict, img_rects: list[tuple[float, floa
             if siw > 3.0 and sih > 3.0 and (siw * sih) / min(sa, max(1.0, (tx1 - tx0) * (ty1 - ty0))) > 0.20:
                 return True
     return False
-
 def audit_pdf(
     pdf_path: Path, *, venue: str = "arxiv", page_limit: int | None = None,
     margin_pt: float = 24.0, render_dir: Path | None = None, dpi: int = 150, root: Path | None = None,
@@ -350,7 +332,10 @@ def audit_pdf(
                 continue
             w_pg, h_pg = float(page.rect.width), float(page.rect.height)
             t_blks = [b for b in page_data[idx][0] if b["type"] == 0]
-            is_2c = any(b["bbox"][2] < w_pg * 0.55 and (b["bbox"][2] - b["bbox"][0]) <= w_pg * 0.48 for b in t_blks) and any(b["bbox"][0] > w_pg * 0.45 and (b["bbox"][2] - b["bbox"][0]) <= w_pg * 0.48 for b in t_blks)
+            is_2c = (
+                any(b["bbox"][2] < w_pg * 0.55 and (b["bbox"][2] - b["bbox"][0]) <= w_pg * 0.48 for b in t_blks)
+                and any(b["bbox"][0] > w_pg * 0.45 and (b["bbox"][2] - b["bbox"][0]) <= w_pg * 0.48 for b in t_blks)
+            )
             key_fn = (lambda b: (0 if b["bbox"][0] <= w_pg * 0.45 else 1, round(b["bbox"][1], 1), b["bbox"][0])) if is_2c else (lambda b: (round(b["bbox"][1], 1), b["bbox"][0]))
             has_body_above = False
             for blk in sorted(t_blks, key=key_fn):
@@ -366,7 +351,11 @@ def audit_pdf(
                     continue
                 if soft_cand is not None:
                     btxt, fln = blk["text"].strip(), first_ln.strip()
-                    resumed_num = len(btxt) <= 72 and len(btxt.split()) <= 8 and not btxt.endswith((".", ";", ",", ":")) and bool(_RESUMED_MAIN_SEC_RE.match(btxt)) and (blk["max_size"] >= doc_body_size * 1.05 or (len(lines_txt) == 1 and not re.match(r"^\d+\.\s", btxt)))
+                    resumed_num = (
+                        len(btxt) <= 72 and len(btxt.split()) <= 8 and not btxt.endswith((".", ";", ",", ":"))
+                        and bool(_RESUMED_MAIN_SEC_RE.match(btxt))
+                        and (blk["max_size"] >= doc_body_size * 1.05 or (len(lines_txt) == 1 and not re.match(r"^\d+\.\s", btxt)))
+                    )
                     if resumed_num or (len(fln) <= 60 and not fln.endswith((".", ";", ",", ":")) and bool(_UNNUM_CONCLUSION_RE.match(fln))):
                         soft_cand, has_body_above = None, True
                         continue
@@ -389,7 +378,8 @@ def audit_pdf(
             for blk in blocks:
                 x0, y0, x1, y1 = blk["bbox"]
                 in_run_y = (y1 <= 60.0 and len(blk["lines"]) <= 1) or y0 >= h - 42.0
-                if not (blk["type"] == 0 and len(blk["text"]) <= 80 and x0 >= margin_pt and x1 <= w - margin_pt and in_run_y) and (x0 < margin_pt or y0 < margin_pt or x1 > w - margin_pt or y1 > h - margin_pt):
+                is_run = blk["type"] == 0 and len(blk["text"]) <= 80 and x0 >= margin_pt and x1 <= w - margin_pt and in_run_y
+                if not is_run and (x0 < margin_pt or y0 < margin_pt or x1 > w - margin_pt or y1 > h - margin_pt):
                     _add(findings, "error", "MARGIN", pdf_label, ptag, f"{ptag}: block breaches {margin_pt:.0f}pt margin")
                     marks.append(("error", "MARGIN", blk["bbox"]))
             for i, ba in enumerate(blocks):
@@ -399,13 +389,19 @@ def audit_pdf(
                         sa = (ba["text"][:24] or "img").strip()
                         sb = (bb["text"][:24] or "img").strip()
                         _add(findings, "error", "OVERLAP", pdf_label, ptag, f"{ptag}: overlapping content boxes at ({ox0:.0f},{oy0:.0f}) ({sa!r} <-> {sb!r})")
-                        marks.append(("error", "OVERLAP", (min(ba["bbox"][0], bb["bbox"][0]), min(ba["bbox"][1], bb["bbox"][1]), max(ba["bbox"][2], bb["bbox"][2]), max(ba["bbox"][3], bb["bbox"][3]))))
+                        ub = (
+                            min(ba["bbox"][0], bb["bbox"][0]), min(ba["bbox"][1], bb["bbox"][1]),
+                            max(ba["bbox"][2], bb["bbox"][2]), max(ba["bbox"][3], bb["bbox"][3]),
+                        )
+                        marks.append(("error", "OVERLAP", ub))
             for blk in blocks:
                 txt = blk["text"]
                 if blk["type"] != 0 or len(txt) > 90 or _MARGIN_LINENO_RE.fullmatch(txt) or "=" in txt or _EQ_NUM_END_RE.search(txt) or not _WORD_RE.search(txt):
                     continue
                 x0, y0, x1, y1 = blk["bbox"]
-                if (bool(_HEADING_TEXT_RE.match(txt)) or blk["max_size"] >= body_size * 1.12) and y0 >= h * 0.85 and not any(o is not blk and o["bbox"][1] > y1 - 1.0 and min(x1, o["bbox"][2]) > max(x0, o["bbox"][0]) for o in blocks):
+                is_hd = bool(_HEADING_TEXT_RE.match(txt)) or blk["max_size"] >= body_size * 1.12
+                has_below = any(o is not blk and o["bbox"][1] > y1 - 1.0 and min(x1, o["bbox"][2]) > max(x0, o["bbox"][0]) for o in blocks)
+                if is_hd and y0 >= h * 0.85 and not has_below:
                     _add(findings, "warning", "ORPHAN", pdf_label, ptag, f"{ptag}: orphan heading `{txt[:40]}` near page bottom")
                     marks.append(("warning", "ORPHAN", blk["bbox"]))
             if p_idx + 1 < main_pages and len(blocks) >= 2:
@@ -414,11 +410,17 @@ def audit_pdf(
                     if ns - pe >= h * 0.32:
                         _add(findings, "warning", "VOID", pdf_label, ptag, f"{ptag}: large vertical whitespace void ({ns - pe:.0f}pt)")
                         marks.append(("warning", "VOID", (margin_pt, pe, w - margin_pt, ns)))
-            if venue.lower() != "arxiv" and p_idx + 1 == main_pages and main_pages >= 2 and blocks and (max(b["bbox"][3] for b in blocks) - min(b["bbox"][1] for b in blocks)) < h * 0.15:
+            if (
+                venue.lower() != "arxiv" and p_idx + 1 == main_pages and main_pages >= 2 and blocks
+                and (max(b["bbox"][3] for b in blocks) - min(b["bbox"][1] for b in blocks)) < h * 0.15
+            ):
                 _add(findings, "warning", "SPARSE", pdf_label, ptag, f"{ptag}: trailing main page uses <15% height")
             if p_idx < main_pages:
                 t_blks = [b for b in blocks if b["type"] == 0]
-                is_two_col = any(s[2] < w * 0.55 and (s[2] - s[0]) <= w * 0.48 for b in t_blks for s in b["spans"]) and any(s[0] > w * 0.45 and (s[2] - s[0]) <= w * 0.48 for b in t_blks for s in b["spans"])
+                is_two_col = (
+                    any(s[2] < w * 0.55 and (s[2] - s[0]) <= w * 0.48 for b in t_blks for s in b["spans"])
+                    and any(s[0] > w * 0.45 and (s[2] - s[0]) <= w * 0.48 for b in t_blks for s in b["spans"])
+                )
                 if is_two_col and (hy := sum(1 for b in t_blks if not (b["bbox"][3] <= 60.0 and len(b["lines"]) <= 1) for ln in b["lines"] if re.search(r"[A-Za-z]-$", ln))) >= 15:
                     _add(findings, "warning", "HYPHEN-SPAM", pdf_label, ptag, f"{ptag}: {hy} line-end hyphens on 2-col body page (>=15); consider microtype/rewrapping")
                 main_has_float.append(bool(img_rects) or any(_FLOAT_CAP_RE.match(b["text"]) for b in t_blks))
@@ -429,7 +431,8 @@ def audit_pdf(
                 run_start = idx + 1
             elif has_f and run_start is not None:
                 if idx - run_start + 1 >= 3:
-                    _add(findings, "warning", "SPREAD-FIGURE-VOID", pdf_label, f"p{run_start}-p{idx}", f"p{run_start}-p{idx}: {idx - run_start + 1} consecutive main-body pages without figures or tables")
+                    span_s = f"p{run_start}-p{idx}"
+                    _add(findings, "warning", "SPREAD-FIGURE-VOID", pdf_label, span_s, f"{span_s}: {idx - run_start + 1} consecutive main-body pages without figures or tables")
                 run_start = None
         if render_dir is not None:
             render_dir.mkdir(parents=True, exist_ok=True)
@@ -443,7 +446,6 @@ def audit_pdf(
                     page.insert_text((x0 + 2, max(12.0, y0 - 3)), label, fontsize=8, color=color)
                 page.get_pixmap(dpi=dpi).save(render_dir / f"page_{p_idx + 1:02d}.png")
     return findings
-
 def audit_pdf_hygiene(
     pdf_path: Path, *, venue: str = "arxiv", check_anonymity: bool | None = None,
     allow_cjk: bool | None = None, expect_single_page: bool = False, root: Path | None = None,
@@ -481,12 +483,16 @@ def audit_pdf_hygiene(
     if expect_single_page and n_pages > 1:
         _add(findings, "error", "PDF_MULTIPAGE", pdf_label, "", f"Figure PDF has {n_pages} pages (expected 1); content overflowed its page height")
     if has_type3:
-        _add(findings, "error" if (strict or expect_single_page) else "warning", "PDF_TYPE3_FONT", pdf_label, "", "PDF embeds Type 3 bitmap fonts (set pdf.fonttype=42 / embed TrueType or Type 1 fonts)")
+        t3_sev = "error" if (strict or expect_single_page) else "warning"
+        _add(findings, t3_sev, "PDF_TYPE3_FONT", pdf_label, "", "PDF embeds Type 3 bitmap fonts (set pdf.fonttype=42 / embed TrueType or Type 1 fonts)")
+    n48, n40 = 48, 40
     if m_path := _PDF_PATH_LEAK_RE.search(raw):
-        _add(findings, "error", "PDF_PATH_LEAK", pdf_label, "", f"PDF binary leaks local filesystem path ({m_path.group(0)[:48].decode('latin-1', errors='replace')!r}); suppress ptexinfo/metadata")
+        p_snip = m_path.group(0)[0:n48].decode("latin-1", errors="replace")
+        _add(findings, "error", "PDF_PATH_LEAK", pdf_label, "", f"PDF binary leaks local filesystem path ({p_snip!r}); suppress ptexinfo/metadata")
     if anon:
         if m_gen := _PDF_META_GEN_RE.search(raw):
-            _add(findings, "error", "PDF_ANON_META", pdf_label, "", f"PDF leaks generator metadata ({m_gen.group(0)[:40].decode('latin-1', errors='replace')!r}); scrub PDF Info dictionary")
+            g_snip = m_gen.group(0)[0:n40].decode("latin-1", errors="replace")
+            _add(findings, "error", "PDF_ANON_META", pdf_label, "", f"PDF leaks generator metadata ({g_snip!r}); scrub PDF Info dictionary")
         elif meta_gen:
             _add(findings, "error", "PDF_ANON_META", pdf_label, "", f"PDF leaks generator metadata ({meta_gen!r}); scrub PDF Info dictionary")
         raw_author = m_auth.group(1).decode("latin-1", errors="replace").strip() if (m_auth := _PDF_AUTHOR_RE.search(raw)) else ""
@@ -494,9 +500,9 @@ def audit_pdf_hygiene(
             _add(findings, "error", "PDF_ANON_META", pdf_label, "", f"PDF Author metadata is non-anonymous ({author!r}); clear for double-blind submission")
         if not (bool(allow_cjk) if allow_cjk is not None else cjk_prose):
             if font_name := fitz_cjk_font or (m_cjk.group(0).decode("latin-1", errors="replace") if (m_cjk := _PDF_CJK_FONT_RE.search(raw)) else ""):
-                _add(findings, "error", "PDF_LOCALE_FONT", pdf_label, "", f"English double-blind PDF embeds OS CJK fallback font {font_name!r} (replace Unicode glyphs or pass --allow-cjk)")
+                cjk_msg = f"English double-blind PDF embeds OS CJK fallback font {font_name!r} (replace Unicode glyphs or pass --allow-cjk)"
+                _add(findings, "error", "PDF_LOCALE_FONT", pdf_label, "", cjk_msg)
     return findings
-
 def _discover_inputs(target: Path, tex_args: list[Path] | None, log_arg: Path | None, pdf_arg: Path | None):
     if target.is_file():
         root, t_res = target.parent, target.resolve()
@@ -521,7 +527,10 @@ def _discover_inputs(target: Path, tex_args: list[Path] | None, log_arg: Path | 
         main_tex = tex_parse.resolve_main_tex(root, include_latex_subdir=True)
         if not cfg_set and main_tex is not None and main_tex.parent != root and (main_tex.parent / "paper_gate.json").is_file():
             cfg_set, cfg_pdf = tex_parse.resolve_cfg_pdf(main_tex.parent)
-    tex_files = tex_args or ([main_tex] if main_tex else [p for p in sorted(root.rglob("*.tex")) if not any(x in _SKIP_DIRS or x.startswith(".") for x in p.relative_to(root).parts[:-1])])
+    tex_files = tex_args or (
+        [main_tex] if main_tex
+        else [p for p in sorted(root.rglob("*.tex")) if not any(x in _SKIP_DIRS or x.startswith(".") for x in p.relative_to(root).parts[:-1])]
+    )
     if pdf_arg is not None:
         pdf_path = pdf_arg
     elif cfg_set:
@@ -536,55 +545,40 @@ def _discover_inputs(target: Path, tex_args: list[Path] | None, log_arg: Path | 
         logs = sorted(root.glob("*.log"))
         log_path = ([l for l in logs if l.name.lower() not in {"bib.log", "texput.log"}] or logs or [None])[0]
     return root, tex_files, log_path, pdf_path
-
 def _summarize_counts(items: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for it in items:
         k = str(it.get("kind") or "UNKNOWN")
         counts[k] = counts.get(k, 0) + 1
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
-
 def format_layout_summary(res: dict[str, Any], *, max_errors: int = 8, max_warnings: int = 4) -> str:
-    """Render a compact, kind-grouped summary instead of dumping 100+ line overflow walls."""
-    errs = list(res.get("errors") or [])
-    warns = list(res.get("warnings") or [])
-    status = "PASS" if res.get("ok", not errs) else "FAIL"
+    errs, warns = list(res.get("errors") or []), list(res.get("warnings") or [])
+    status, n6, n5 = ("PASS" if res.get("ok", not errs) else "FAIL"), 6, 5
     err_c = res.get("error_counts") or _summarize_counts(errs)
     warn_c = res.get("warning_counts") or _summarize_counts(warns)
-    tag = ", ".join(f"{k}={v}" for k, v in list(err_c.items())[:6])
-    hdr = f"LAYOUT [{status}] errors={len(errs)} warnings={len(warns)}" + (f" ({tag})" if tag else "")
-    lines = [hdr]
-
-    def _pick_diverse(items: list[dict], limit: int) -> list[dict]:
+    tag = ", ".join(f"{k}={v}" for k, v in list(err_c.items())[0:n6])
+    lines = [f"LAYOUT [{status}] errors={len(errs)} warnings={len(warns)}" + (f" ({tag})" if tag else "")]
+    def _pick(items: list[dict], limit: int) -> list[dict]:
         by_k: dict[str, list[dict]] = {}
         for it in items:
             by_k.setdefault(str(it.get("kind") or "UNKNOWN"), []).append(it)
-        picked: list[dict] = []
-        idx = 0
-        while len(picked) < limit:
-            added = False
-            for k in sorted(by_k, key=lambda kk: (-len(by_k[kk]), kk)):
+        keys, picked, idx = sorted(by_k, key=lambda kk: (-len(by_k[kk]), kk)), [], 0
+        while len(picked) < limit and any(idx < len(by_k[k]) for k in keys):
+            for k in keys:
                 if idx < len(by_k[k]) and len(picked) < limit:
                     picked.append(by_k[k][idx])
-                    added = True
-            if not added:
-                break
             idx += 1
         return picked
-
-    for it in _pick_diverse(errs, max_errors):
+    def _fmt_it(tag_s: str, it: dict[str, Any]) -> str:
         loc = f"{it.get('file', '')}:{it['line']}" if it.get("line") else str(it.get("file") or "")
-        lines.append(f"  ERROR [{it.get('kind', '?')}] {loc} {it.get('message', '')}".rstrip())
+        return f"  {tag_s} [{it.get('kind', '?')}] {loc} {it.get('message', '')}".rstrip()
+    lines.extend(_fmt_it("ERROR", it) for it in _pick(errs, max_errors))
     if len(errs) > max_errors:
         lines.append(f"  ... (+{len(errs) - max_errors} more errors; pass --json for full list)")
     if not errs and warns:
-        wtag = ", ".join(f"{k}={v}" for k, v in list(warn_c.items())[:5])
-        lines.append(f"  WARN  summary: {wtag}")
-        for it in _pick_diverse(warns, max_warnings):
-            loc = f"{it.get('file', '')}:{it['line']}" if it.get("line") else str(it.get("file") or "")
-            lines.append(f"  WARN  [{it.get('kind', '?')}] {loc} {it.get('message', '')}".rstrip())
+        lines.append("  WARN  summary: " + ", ".join(f"{k}={v}" for k, v in list(warn_c.items())[0:n5]))
+        lines.extend(_fmt_it("WARN ", it) for it in _pick(warns, max_warnings))
     return "\n".join(lines)
-
 def run_layout_audit(
     target: Path, *, tex: list[Path] | None = None, log: Path | None = None, pdf: Path | None = None,
     venue: str = "arxiv", page_limit: int | None = None, overfull_pt: float = 6.0,
@@ -593,16 +587,20 @@ def run_layout_audit(
 ) -> dict[str, Any]:
     """Programmatic entrypoint for `rds typeset`."""
     target = Path(target)
+    def _err_res(kind: str, msg: str) -> dict[str, Any]:
+        ef = [{"severity": "error", "kind": kind, "file": str(target), "line": "", "message": msg}]
+        return {"ok": False, "errors": ef, "warnings": [], "error_counts": {kind: 1}, "warning_counts": {}, "counts_by_kind": {kind: 1}, "findings_count": 1}
     if not target.exists():
-        err_f = [{"severity": "error", "kind": "MISSING_TARGET", "file": str(target), "line": "", "message": f"target path not found: {target}"}]
-        return {"ok": False, "errors": err_f, "warnings": [], "error_counts": {"MISSING_TARGET": 1}, "warning_counts": {}, "counts_by_kind": {"MISSING_TARGET": 1}, "findings_count": 1}
+        return _err_res("MISSING_TARGET", f"target path not found: {target}")
     root, tex_files, log_path, pdf_path = _discover_inputs(target, tex, log, pdf)
     if snapshot_prose_path is not None:
         if not tex_files:
-            err_f = [{"severity": "error", "kind": "NO_TEX_SOURCES", "file": str(target), "line": "", "message": f"no .tex sources found under {target} to snapshot"}]
-            return {"ok": False, "errors": err_f, "warnings": [], "error_counts": {"NO_TEX_SOURCES": 1}, "warning_counts": {}, "counts_by_kind": {"NO_TEX_SOURCES": 1}, "findings_count": 1}
+            return _err_res("NO_TEX_SOURCES", f"no .tex sources found under {target} to snapshot")
         fp = snapshot_prose(tex_files, snapshot_prose_path, root=root)
-        return {"ok": True, "snapshot_files": len(fp), "snapshot_path": str(snapshot_prose_path), "errors": [], "warnings": [], "error_counts": {}, "warning_counts": {}, "counts_by_kind": {}, "findings_count": 0}
+        return {
+            "ok": True, "snapshot_files": len(fp), "snapshot_path": str(snapshot_prose_path),
+            "errors": [], "warnings": [], "error_counts": {}, "warning_counts": {}, "counts_by_kind": {}, "findings_count": 0,
+        }
     findings: list[dict] = []
     if tex:
         for tp in tex:

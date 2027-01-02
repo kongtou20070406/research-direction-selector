@@ -17,19 +17,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 SCRIPTS = ROOT / "scripts"
 PAPER_SCRIPTS = ROOT / "skills" / "paper-write" / "scripts"
-for _p in (str(SCRIPTS), str(PAPER_SCRIPTS)):
+for _p in (str(SCRIPTS), str(PAPER_SCRIPTS), str(ROOT / "tests" / "helpers")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import bootstrap  # noqa: E402
-import check_routes  # noqa: E402
-from rds.doc import audit_narrative as paper_narrative_checks  # noqa: E402
+import routes_check as check_routes  # noqa: E402
 from rds.memory import frontier as rds_frontier  # noqa: E402
 from rds.memory import frontier_align as fa  # noqa: E402
 from rds.kernel import status as rds_status  # noqa: E402
 from rds.kernel import workspace as rds_toolkits  # noqa: E402
 from rds.kernel import workspace as rds_workspace  # noqa: E402
-from rds.doc import review_readers as section_brief  # noqa: E402
 import skill_router  # noqa: E402
 
 
@@ -73,106 +71,6 @@ def test_toolkit_normalization_and_intersection_exemption_law() -> None:
     assert rds_toolkits.paper_gate_exempt_checks(("math", "ml")) == ()
     assert rds_toolkits.paper_gate_exempt_checks(("math", "ml", "systems")) == ()
     assert rds_toolkits.paper_gate_exempt_checks(()) == ()
-
-
-def test_four_manuscript_profiles_auto_inferred_without_project_config() -> None:
-    # 1. Pure theorem / math paper -> auto-infers ["math"], exempts ML-only CI/p-val while keeping universal guards
-    pure_math_tex = r"""
-\documentclass{article}
-\begin{document}
-\begin{abstract}
-We prove a sharp contraction bound with 95\% CI [0.1, 0.3] and p < 0.01 for non-normal semigroups.
-\end{abstract}
-\section{Introduction}
-We analyze whole-network operators and establish convergence in $O(m \log m)$ steps.
-\begin{theorem}
-Every contractive semigroup admits a unique fixed point.
-\end{theorem}
-\begin{proof}
-Apply Banach contraction directly.
-\end{proof}
-\end{document}
-"""
-    r_math = paper_narrative_checks.check_narrative_texts([("math.tex", pure_math_tex)], cfg={})
-    w_math = "\n".join(r_math["warnings"])
-    assert r_math["toolkits"] == ["math"]
-    assert "NARR-ABS-CI" not in w_math and "NARR-ABS-PVAL" not in w_math
-    assert "INTRO-DANGLING-SYMBOL" in w_math and "PAGE1-ORPHAN-CONTRAST" in w_math
-
-    # Explicit narrative_checks_enable overrides exemption
-    r_math_ovr = paper_narrative_checks.check_narrative_texts(
-        [("math.tex", pure_math_tex)],
-        cfg={"narrative_checks_enable": ["narr-abs-ci"]},
-    )
-    assert "NARR-ABS-CI" in "\n".join(r_math_ovr["warnings"])
-
-    # 2. Pure empirical ML paper -> auto-infers ["ml"], fires ALL empirical + universal checks
-    pure_ml_tex = r"""
-\documentclass{article}
-\begin{document}
-\begin{abstract}
-We evaluate transformer benchmarks with 95\% CI [0.1, 0.3] and p < 0.01 across datasets.
-\end{abstract}
-\section{Introduction}
-We evaluate Whole-network ERFs on BenchmarkX and bound cost in $O(m \log m)$ steps.
-\begin{table}\begin{tabular}{lr}Method & Acc \\ Base & 80.1\end{tabular}\end{table}
-\end{document}
-"""
-    r_ml = paper_narrative_checks.check_narrative_texts([("ml.tex", pure_ml_tex)], cfg={})
-    w_ml = "\n".join(r_ml["warnings"])
-    assert r_ml["toolkits"] == ["ml"]
-    for code in ("NARR-ABS-CI", "NARR-ABS-PVAL", "PAGE1-SUBJECT-ELLIPSIS", "INTRO-DANGLING-SYMBOL", "PAGE1-ORPHAN-CONTRAST"):
-        assert code in w_ml, f"Expected {code} on pure ML paper"
-
-    # 3. Pure systems/infra paper -> auto-infers ["systems"], exempts p-val while keeping CI & universal guards
-    pure_sys_tex = r"""
-\documentclass{article}
-\begin{document}
-\begin{abstract}
-Our lock-free memory allocator reduces tail latency p99 by 38\% with 95\% CI [0.1, 0.3] and p < 0.01 under high QPS.
-\end{abstract}
-\section{Introduction}
-We redesign the kernel scheduler to cut cache miss stalls and bound overhead in $O(m \log m)$ operations across whole-network routes.
-\begin{table}\begin{tabular}{lr}Allocator & p99 \\ Base & 4.2\end{tabular}\end{table}
-\end{document}
-"""
-    r_sys = paper_narrative_checks.check_narrative_texts([("sys.tex", pure_sys_tex)], cfg={})
-    w_sys = "\n".join(r_sys["warnings"])
-    assert r_sys["toolkits"] == ["systems"]
-    assert "NARR-ABS-PVAL" not in w_sys
-    assert "NARR-ABS-CI" in w_sys and "INTRO-DANGLING-SYMBOL" in w_sys and "PAGE1-ORPHAN-CONTRAST" in w_sys
-
-    # 4. Hybrid ML + Math + Systems paper -> auto-infers all 3, ZERO silent exemptions!
-    hybrid_tex = r"""
-\documentclass{article}
-\begin{document}
-\begin{abstract}
-We prove a recurrent depth theorem and cut HBM tail latency p99 on transformer benchmarks with 95\% CI [0.1, 0.3] and p < 0.01.
-\end{abstract}
-\section{Introduction}
-We evaluate Whole-network ERFs on BenchmarkX, fuse a Triton kernel, and bound steps in $O(m \log m)$.
-\begin{theorem}
-The shared operator contracts under bounded spectral radius.
-\end{theorem}
-\begin{proof}
-Follows by induction on recurrent steps.
-\end{proof}
-\begin{table}\begin{tabular}{lr}Model & BPB \\ Ours & 1.04\end{tabular}\end{table}
-\end{document}
-"""
-    r_hyb = paper_narrative_checks.check_narrative_texts([("hybrid.tex", hybrid_tex)], cfg={})
-    w_hyb = "\n".join(r_hyb["warnings"])
-    assert r_hyb["toolkits"] == ["math", "ml", "systems"]
-    for code in ("NARR-ABS-CI", "NARR-ABS-PVAL", "PAGE1-SUBJECT-ELLIPSIS", "INTRO-DANGLING-SYMBOL", "PAGE1-ORPHAN-CONTRAST"):
-        assert code in w_hyb, f"Hybrid paper must NOT silently exempt {code}"
-
-    # Per-manuscript explicit override works without project tags
-    r_ovr = paper_narrative_checks.check_narrative_texts([("hybrid.tex", hybrid_tex)], cfg={"toolkits": ["math"]})
-    assert r_ovr["toolkits"] == ["math"]
-    assert "NARR-ABS-CI" not in "\n".join(r_ovr["warnings"])
-
-    assert "conditional_on" in section_brief.build_brief("intro", venue="math")["venue_cue"]
-    assert "correctness oracle" in section_brief.build_brief("intro", venue="systems")["venue_cue"]
 
 
 def test_cross_disciplinary_openalex_and_frontier_align(tmp_path: Path, monkeypatch) -> None:

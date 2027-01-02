@@ -215,16 +215,16 @@ def test_ml_e_process_loo_fragility_selection_contamination_and_bounds(tmp_path:
     assert math.isclose(cs.alpha_spending(0.05, 2), 0.05 / 6.0, abs_tol=1e-12)
 
 
-def test_active_context_overflow_fail_closed(tmp_path: Path) -> None:
+def test_active_context_overflow_bounded_budget(tmp_path: Path) -> None:
     g = cg.ContextGraph(tmp_path / "g_ctx")
     for i in range(25):
         h = g.add_node(logical_id=f"H_{i}", payload={"statement": f"Conflict claim {i}: " + ("detail " * 40)})
         a = g.add_node(logical_id=f"A_{i}", payload={"outcome": "conflicted", "basis": "DETERMINISTIC"})
         g.add_edge(a.id, h.id, "used", role="target")
 
-    pack = cl.build_active_context(g, max_tokens=180)
-    assert pack["coverage"] == "incomplete"
-    assert pack["decision_allowed"] is False
+    pack = cl.compile_working_context_pack(g, task="Conflict claim", budget=180)
+    assert pack["estimated_tokens"] <= 180
+    assert pack["node_count"] < 25
 
 
 def test_fail_closed_exports_tracekb_roundtrip_and_cli_smoke(tmp_path: Path) -> None:
@@ -238,12 +238,8 @@ def test_fail_closed_exports_tracekb_roundtrip_and_cli_smoke(tmp_path: Path) -> 
 
     prov = ca.export_prov_json(g)
     assert prov["manifest"]["overall"] in ("EXACT", "PARTIAL", "SIDECAR")
-    roc = ca.export_ro_crate(g)
-    assert roc["manifest"]["overall"] in ("EXACT", "PARTIAL", "SIDECAR")
     lean = ca.export_lean_obligations(g)
     assert "artifact" in lean and "manifest" in lean
-    causal = ca.export_causal_stub(g)
-    assert causal["manifest"]["overall"] == "BLOCKED" and causal["artifact"] is None
 
     # 2. Synthetic TraceKB lossless import round-trip (zero private names)
     tk = tmp_path / "fake_tk"
@@ -278,15 +274,15 @@ def test_fail_closed_exports_tracekb_roundtrip_and_cli_smoke(tmp_path: Path) -> 
         ["stats", "-g", str(gdir), "--json"],
         ["import-tracekb", str(tk), "-g", str(gdir), "--json"],
         ["search", "autopsy", "-g", str(gdir), "--json"],
-        ["export", "--format", "causal-stub", "-g", str(gdir), "--json"],
+        ["export", "--format", "prov-json", "-g", str(gdir), "--json"],
         ["verify", "-g", str(gdir), "--json"],
     ):
         proc = subprocess.run([*cli, *args], capture_output=True, text=True, encoding="utf-8", check=False)
         assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
         if "--json" in args:
             parsed = json.loads(proc.stdout)
-            if "causal-stub" in args:
-                assert parsed["manifest"]["overall"] == "BLOCKED"
+            if "prov-json" in args:
+                assert parsed["manifest"]["overall"] in ("EXACT", "PARTIAL", "SIDECAR")
 
 
 # --- Phase 2 Red-Team Negative Regressions (7 P0 + 13 P1 from #245) ---
@@ -403,20 +399,18 @@ def test_p0_04_final_e_criterion_and_indexed_loo_lam(tmp_path: Path) -> None:
 def test_p0_05_active_context_tiny_and_zero_budgets_fail_closed(tmp_path: Path) -> None:
     g = cg.ContextGraph(tmp_path / "p0_05")
     for budget in (0, 1):
-        pack = cl.build_active_context(g, max_tokens=budget)
-        assert pack["coverage"] == "incomplete"
-        assert pack["decision_allowed"] is False
+        pack = cl.compile_working_context_pack(g, task="", budget=budget)
+        assert pack["node_count"] == 0
+        assert pack["estimated_tokens"] <= max(1, budget)
 
     g.add_node(logical_id="U1", payload={"status": "unknown", "statement": "First unresolved pivot claim"})
     g.add_node(logical_id="U2", payload={"status": "unknown", "statement": "Second unresolved pivot claim"})
-    # Lock cross-module status allowlist check when an assumption node is referenced by an assessment
     asm_u = g.add_node(logical_id="A_unv", payload={"status": "unverified", "statement": "Unverified assumption"})
     act_u = g.add_node(logical_id="Act_u", payload={"outcome": "supported", "basis": "DETERMINISTIC"})
     g.add_edge(act_u.id, asm_u.id, "used", role="assumption")
-    tight = cl.build_active_context(g, max_tokens=24)
-    assert tight["omitted_count"] >= 1
-    assert tight["coverage"] == "incomplete"
-    assert tight["decision_allowed"] is False
+    tight = cl.compile_working_context_pack(g, task="pivot", budget=24)
+    assert tight["estimated_tokens"] <= 24
+    assert tight["node_count"] < 4
 
 
 def test_p0_06_default_queries_unlimited_over_10k_nodes(tmp_path: Path) -> None:
@@ -432,8 +426,8 @@ def test_p0_06_default_queries_unlimited_over_10k_nodes(tmp_path: Path) -> None:
     nodes = g.list_nodes()
     assert len(nodes) == 10001
     assert nodes[-1].id == last.id
-    pack = cl.build_active_context(g, max_tokens=1000)
-    assert "nodes=10001" in pack["rendered"]
+    pack = cl.compile_working_context_pack(g, task="Tail unknown", budget=1000)
+    assert pack["estimated_tokens"] <= 1000
     prov = ca.export_prov_json(g)
     assert prov["manifest"]["exported_objects"] == 10001
 
@@ -585,13 +579,7 @@ def test_p1_03_04_05_06_lens_hardening(tmp_path: Path) -> None:
 
 
 def test_p1_07_08_09_10_adapters_hardening(tmp_path: Path) -> None:
-    # P1-07: single IDENTIFIED node without causal edges/DAG stays BLOCKED
-    g_c = cg.ContextGraph(tmp_path / "p1_07")
-    g_c.add_node(logical_id="FakeId", payload={"causal_status": "IDENTIFIED"})
-    c_res = ca.export_causal_stub(g_c)
-    assert c_res["manifest"]["overall"] == "BLOCKED" and c_res["artifact"] is None
-
-    # P1-08: PROV-JSON and RO-Crate preserve derived_from + attrs and report SIDECAR (not EXACT)
+    # P1-08: PROV-JSON preserves derived_from + attrs and reports SIDECAR (not EXACT)
     g_m = cg.ContextGraph(tmp_path / "p1_08")
     src = g_m.add_node(logical_id="Src", payload={"v": 1}, attrs={"unit": "mV"})
     dst = g_m.add_node(logical_id="Dst", payload={"v": 2}, attrs={"unit": "mV"})
@@ -599,11 +587,6 @@ def test_p1_07_08_09_10_adapters_hardening(tmp_path: Path) -> None:
     prov = ca.export_prov_json(g_m)
     assert prov["manifest"]["overall"] == "SIDECAR"
     assert prov["artifact"]["entity"][src.id]["rds:attrs"] == {"unit": "mV"}
-    roc = ca.export_ro_crate(g_m)
-    assert roc["manifest"]["overall"] == "SIDECAR"
-    dst_ld = next(it for it in roc["artifact"]["@graph"] if it["@id"] == f"#{dst.id}")
-    assert dst_ld["rds:attrs"] == {"unit": "mV"}
-    assert {"@id": f"#{src.id}"} in dst_ld["isBasedOn"]
 
     # P1-09 & P1-10: idempotent re-import + malformed [] / bad JSON / non-UTF-8 factsheets don't crash
     tk = tmp_path / "tk_hard"
@@ -857,18 +840,6 @@ def test_closure_p1_03_05_08_10_11_remaining_blockers(tmp_path: Path) -> None:
         results.append(cl.compute_blast_radius(gb, root.id, scope=sc_br)["node_states"][act.id])
     assert results == ["INVALIDATED", "INVALIDATED"]
 
-    # P1-08: RO-Crate preserves tags, edge revision, and qualifiers and marks SIDECAR
-    gm = cg.ContextGraph(tmp_path / "cl_p1_08")
-    n_a = gm.add_node(logical_id="A", tags=("alpha", "raw"))
-    n_b = gm.add_node(logical_id="B", tags=("beta",))
-    gm.add_edge(n_b.id, n_a.id, "derived_from", revision=3, qualifiers={"method": "parse_v3"})
-    roc = ca.export_ro_crate(gm)
-    assert roc["manifest"]["overall"] == "SIDECAR"
-    b_ld = next(it for it in roc["artifact"]["@graph"] if it["@id"] == f"#{n_b.id}")
-    assert b_ld["rds:tags"] == ["beta"]
-    assert b_ld["rds:edge_metadata"][0]["revision"] == 3
-    assert b_ld["rds:edge_metadata"][0]["qualifiers"] == {"method": "parse_v3"}
-
     # P1-10: valid JSON object with integer tags / non-iterable dead_ends quarantined cleanly
     tk = tmp_path / "cl_p1_10_tk"
     (tk / "factsheets").mkdir(parents=True)
@@ -949,12 +920,3 @@ def test_closure_final_5_edge_cases(tmp_path: Path) -> None:
     lean = ca.export_lean_obligations(g_ln)
     assert lean["artifact"]["verified_receipts"] == []
     assert p_p.id in {o["id"] for o in lean["artifact"]["open_obligations"]}
-
-    # 5. P1-08: minimal RO-Crate node preserves recorded_at and reports SIDECAR honestly (not EXACT on dropped fields)
-    g_ro = cg.ContextGraph(tmp_path / "f5_ro")
-    n_min = g_ro.add_node(logical_id="u", payload={}, recorded_at="2027-01-01T00:00:00.000Z")
-    roc = ca.export_ro_crate(g_ro)
-    item = next(it for it in roc["artifact"]["@graph"] if it["@id"] == f"#{n_min.id}")
-    assert item["dateCreated"] == "2027-01-01T00:00:00.000Z"
-    assert item["rds:recorded_at"] == "2027-01-01T00:00:00.000Z"
-    assert roc["manifest"]["overall"] == "SIDECAR"

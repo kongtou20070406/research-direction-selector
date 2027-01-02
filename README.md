@@ -51,7 +51,7 @@ rds verify paper/ --code src/ --with-paper                   # [model] Isolated 
 rds doctor --hygiene                                         # [0-token] Context-hygiene, rule-bloat & orphan-script audit
 rds fig compose fig1.html --charts chart_gen.py --out fig1.pdf  # [0-token] Hybrid HTML/SVG + Matplotlib vector compositor
 rds quota --sync-models                                      # [0-token] Preview model-family freshness upgrades (--apply to save)
-rds ops sim --strict                                         # [0-token] Run 20/20 historical replay & counterfactual invariant simulation
+python -B tests/sim/replay_harness.py                            # [0-token] Run 20/20 historical replay & counterfactual invariant simulation
 rds ops install-cli                                          # [0-token] Install or refresh ~/.local/bin/rds
 ```
 
@@ -68,7 +68,7 @@ Install and configure Research Direction Selector (https://github.com/kongtou200
    - Confirm the auto-probed CPU/GPU/storage guardrails and which optional Python extras to install (`paper`, `formal`, or `all`)?
    - Which optional companions to install: Proofline, Obelisk (Node >=22.13), and/or Cadence (`paper-ai-detector`)?
    - Whether to link an Obsidian/notes folder (`--vault`), enable the automatic External Frontier Brain (`--enable-frontier-brain`), and initialize my first project (`probe`, `paper`, or `program`).
-3. After I confirm, run `python scripts/bootstrap.py --apply` and `rds ops install-cli` (which installs `~/.local/bin/rds`), then verify with `rds doctor --env --no-tasks`.
+3. After I confirm, run `rds ops install-cli` (which installs `~/.local/bin/rds`) and `rds sync --install-hooks`, then verify with `rds doctor --env --no-tasks`.
 ```
 
 ### Option B: Install from your terminal
@@ -77,7 +77,8 @@ Install and configure Research Direction Selector (https://github.com/kongtou200
 git clone https://github.com/kongtou20070406/research-direction-selector.git
 cd research-direction-selector
 
-python scripts/bootstrap.py --apply      # Links skills and installs hooks; pair with `rds ops install-cli`
+rds ops install-cli                      # Installs ~/.local/bin/rds
+rds sync --install-hooks                 # Links skills and installs client hooks
 pip install -e ".[all]"                  # Optional: installs paper/formal Python extras
 rds init path/to/your-project --mode probe   # Modes: probe | paper | program
 rds doctor --env --no-tasks

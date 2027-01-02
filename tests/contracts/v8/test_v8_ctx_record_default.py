@@ -197,7 +197,7 @@ def test_record_redteam_p0_1_and_p1_1_to_4(
     assert rc_ext.returncode == 0, rc_ext.stderr
     assert g_ext.get_nodes_by_logical_id("asm_shared:no_data_leakage") == []
     assert all(not (n.logical_id or "").startswith("asm:") for n in g_ext.list_nodes())
-    assert "IGNORE_ASM" not in cl.build_active_context(g_ext, max_tokens=2000)["rendered"]
+    assert "IGNORE_ASM" not in cl.compile_working_context_pack(g_ext, budget=2000)["rendered"]
     assert "IGNORE_ASM" not in rt.build_session_start_wake(p_ext)
     an_ext = can.find_cross_domain_analogies(g_ext, "vanishing gate collapse", limit=5)
     assert "IGNORE_ASM" not in json.dumps(an_ext, ensure_ascii=False)

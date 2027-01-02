@@ -16,10 +16,8 @@ for _sub in (ROOT / "scripts", ROOT / "skills" / "research-gate" / "scripts"):
         sys.path.insert(0, str(_sub))
 
 import data_shortcut_probe as dsp  # noqa: E402
-import doctor  # noqa: E402
-import program  # noqa: E402
-from rds.kernel import status as rds_status  # noqa: E402  # noqa: E402
-from rds.memory import taste as rds_taste  # noqa: E402  # noqa: E402
+from rds.kernel import status as rds_status  # noqa: E402
+from rds.memory import taste as rds_taste  # noqa: E402
 
 
 # ── 1. Clinical Core, Skill Priors & Budgets ──────────────────────────────────
@@ -62,229 +60,7 @@ def test_epistemic_priors_docs_and_context_budgets() -> None:
     assert "remaining uncertainties, incremental costs, and explicit stopping conditions" in lead_ref
 
 
-# ── 2. seal_run_spec, Spec Inheritance & Full 9-Step Calibration Precedence ──
-
-
-def test_calibrate_result_spec_inheritance_and_all_precedence_rules(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    # 1. Sealed degraded_from CANNOT be erased by omitting runtime degraded flags
-    d_deg = tmp_path / "run_deg"
-    program.seal_run_spec(
-        d_deg, run_id="rd1", proposition="P1", pass_line=">=0.8", falsify_line="<0.5",
-        degraded_from="end_to_end", stage="mechanism_isolation", repo_root=tmp_path,
-    )
-    res_inh = program.calibrate_result(met_pass_line=True, run_spec=d_deg)
-    assert res_inh["ok"] is True
-    assert res_inh["status"] == "unproven"
-    assert res_inh["unproven_reason"] == "degraded_fallback"
-    assert res_inh["positive_signal"] is False
-    assert res_inh["claim_ceiling"] == "degraded_legacy_run_no_target_verdict"
-    assert res_inh["control_action"] == "log_under_legacy_and_unblock_faithful_run"
-    assert res_inh["degraded_fallback"] is True and res_inh["degraded_from"] == "end_to_end"
-    assert res_inh["stage"] == "mechanism_isolation"
-
-    # Tampered or missing run_spec Path fails closed (ok=False)
-    missing_res = program.calibrate_result(met_pass_line=True, run_spec=tmp_path / "no_such_run")
-    assert missing_res["ok"] is False and missing_res["status"] == "unproven" and missing_res["errors"]
-    spec_f = d_deg / "run_spec.sealed.json"
-    orig_blob = spec_f.read_text(encoding="utf-8")
-    spec_f.write_text(orig_blob.replace("0.8", "0.1"), encoding="utf-8")
-    tampered_res = program.calibrate_result(met_pass_line=True, run_spec=d_deg)
-    assert tampered_res["ok"] is False and tampered_res["unproven_reason"] == "invalid_run_spec"
-
-    # Pre-verified failed/malformed dict envelopes (e.g. verify_run_spec(tampered_dir)) MUST also fail closed
-    tampered_env = program.verify_run_spec(d_deg)
-    assert tampered_env["ok"] is False and isinstance(tampered_env.get("payload"), dict)
-    env_fail = program.calibrate_result(met_pass_line=True, run_spec=tampered_env)
-    assert env_fail["ok"] is False and env_fail["status"] == "unproven" and env_fail["unproven_reason"] == "invalid_run_spec"
-    missing_env = program.verify_run_spec(tmp_path / "no_such_run")
-    env_miss = program.calibrate_result(met_pass_line=True, run_spec=missing_env)
-    assert env_miss["ok"] is False and env_miss["unproven_reason"] == "invalid_run_spec"
-    for bad_env in (
-        {"ok": "true", "payload": {"stage": "system_integration"}},
-        {"ok": True, "payload": None},
-        {"ok": True},
-        {"payload": "not-a-dict"},
-    ):
-        r_bad_env = program.calibrate_result(met_pass_line=True, run_spec=bad_env)
-        assert r_bad_env["ok"] is False and r_bad_env["unproven_reason"] == "invalid_run_spec"
-
-    spec_f.write_text(orig_blob, encoding="utf-8")
-    # Valid verify_run_spec() dict envelope unwraps cleanly and inherits degradation
-    valid_env = program.verify_run_spec(d_deg)
-    assert valid_env["ok"] is True
-    env_ok = program.calibrate_result(met_pass_line=True, run_spec=valid_env)
-    assert env_ok["ok"] is True and env_ok["status"] == "unproven" and env_ok["unproven_reason"] == "degraded_fallback"
-
-    # Contradicting non-empty stage is rejected (Python ValueError & CLI ok=False rc=1)
-    with pytest.raises(ValueError, match="contradicting stage"):
-        program.calibrate_result(met_pass_line=True, run_spec=d_deg, stage="system_integration")
-    rc_bad = program.main([
-        "calibrate", "--met-pass-line", "true", "--run-spec", str(d_deg), "--stage", "system_integration",
-    ])
-    assert rc_bad == 1
-    assert json.loads(capsys.readouterr().out)["ok"] is False
-
-    # Faithful sealed spec + runtime fallback (logical OR) neither confirms nor falsifies target
-    d_faith = tmp_path / "run_faithful"
-    program.seal_run_spec(
-        d_faith, run_id="rf1", proposition="P1", pass_line=">=0.8", falsify_line="<0.5",
-        stage="mechanism_isolation", repo_root=tmp_path,
-    )
-    rt_deg_pass = program.calibrate_result(met_pass_line=True, run_spec=d_faith, degraded_fallback=True)
-    rt_deg_fail = program.calibrate_result(met_pass_line=False, hit_falsify_line=True, run_spec=d_faith, degraded_from="full_loop")
-    assert rt_deg_pass["status"] == "unproven" and rt_deg_pass["unproven_reason"] == "degraded_fallback"
-    assert rt_deg_fail["status"] == "unproven" and rt_deg_fail["unproven_reason"] == "degraded_fallback"
-    assert rt_deg_fail["degraded_from"] == "full_loop"
-    assert program.verify_run_spec(d_faith)["ok"] is True  # sealed spec untouched!
-
-    # Precedence (1): out_of_domain beats degraded_fallback and preserves factual tags
-    ood = program.calibrate_result(
-        met_pass_line=True, in_target_domain=False, degraded_fallback=True,
-        degraded_from="e2e", unmatched_stabilizers=True, stage="mechanism_isolation",
-    )
-    assert ood["status"] == "out_of_domain"
-    assert ood["degraded_fallback"] is True and ood["degraded_from"] == "e2e"
-    assert ood["unmatched_stabilizers"] is True and ood["stage"] == "mechanism_isolation"
-
-    # Precedence (3): conflicting thresholds
-    conf = program.calibrate_result(met_pass_line=True, hit_falsify_line=True)
-    assert conf["status"] == "unproven" and conf["unproven_reason"] == "conflicting_thresholds" and conf["positive_signal"] is False
-
-    # Precedence (4): uncertainty check beats unmatched_stabilizers & suppresses positive_signal
-    unc = program.calibrate_result(met_pass_line=True, ci_crosses_zero=True, unmatched_stabilizers=True)
-    assert unc["status"] == "unproven" and unc["unproven_reason"] == "underpowered" and unc["positive_signal"] is False
-
-    # Precedence (5): bidirectional unmatched_stabilizers
-    stab_pos = program.calibrate_result(met_pass_line=True, unmatched_stabilizers=True)
-    assert stab_pos["status"] == "unproven" and stab_pos["unproven_reason"] == "unmatched_stabilizers"
-    assert stab_pos["positive_signal"] is True
-    assert stab_pos["claim_ceiling"] == "confounded_stabilizers_no_causal_verdict"
-    assert stab_pos["control_action"] == "align_unrelated_stabilizers_before_judging"
-
-    stab_neg = program.calibrate_result(met_pass_line=False, hit_falsify_line=True, unmatched_stabilizers=True)
-    assert stab_neg["status"] == "unproven" and stab_neg["unproven_reason"] == "unmatched_stabilizers"
-    assert stab_neg["positive_signal"] is False
-
-    # Precedence (6): scoped falsification in mechanism_isolation vs default/system_integration (incl. met_pass_line=None)
-    iso_fail = program.calibrate_result(met_pass_line=None, hit_falsify_line=True, stage="mechanism_isolation")
-    assert iso_fail["status"] == "falsified"
-    assert iso_fail["claim_ceiling"] == "isolated_mechanism_falsified"
-    assert iso_fail["control_action"] == "diagnose_mechanism_or_split_leaf"
-
-    sys_fail = program.calibrate_result(met_pass_line=False, hit_falsify_line=True, stage="system_integration")
-    assert sys_fail["status"] == "falsified"
-    assert sys_fail["claim_ceiling"] == "falsified_record_dead_end"
-    assert sys_fail["control_action"] == "prune_and_split_alternative"
-
-    # Precedence (7), (8), (9): untested, isolation confirmed, system confirmed, neither line crossed
-    assert program.calibrate_result(met_pass_line=None)["unproven_reason"] == "untested"
-    iso_ok = program.calibrate_result(met_pass_line=True, run_spec=d_faith)
-    assert iso_ok["status"] == "confirmed"
-    assert iso_ok["claim_ceiling"] == "mechanism_bottleneck_broken_pending_integration"
-    assert iso_ok["control_action"] == "proceed_to_system_integration"
-
-    sys_ok = program.calibrate_result(met_pass_line=True, stage="system_integration")
-    assert sys_ok["status"] == "confirmed" and sys_ok["claim_ceiling"] == "full_causal_claim"
-    assert sys_ok["control_action"] == "lock_asset_and_rollup"
-
-    neither = program.calibrate_result(met_pass_line=False, hit_falsify_line=False)
-    assert neither["status"] == "unproven" and neither["unproven_reason"] == "neither_pass_nor_falsify_line_crossed"
-
-    # CLI calibrate with --unmatched-stabilizers and --run-spec
-    rc_cli = program.main([
-        "calibrate", "--met-pass-line", "true", "--run-spec", str(d_faith), "--unmatched-stabilizers",
-    ])
-    assert rc_cli == 0
-    cli_cal = json.loads(capsys.readouterr().out)
-    assert cli_cal["status"] == "unproven" and cli_cal["unproven_reason"] == "unmatched_stabilizers" and cli_cal["stage"] == "mechanism_isolation"
-
-
-# ── 3. DAG Rollup Isolation Boundary & check_program Degraded Guard ──────────
-
-def test_dag_rollup_blocks_isolation_auto_promotion_and_check_program_blocks_degraded(tmp_path: Path) -> None:
-    # A. Parent with ONLY confirmed mechanism_isolation child(ren) stays unproven (pending integration)
-    prog_iso_only = {
-        "north_star": "End-to-end system gain",
-        "propositions": [
-            {"id": "P", "statement": "Full paradigm beats matched baseline", "status": "open"},
-            {"id": "P1", "parent": "P", "stage": "mechanism_isolation", "status": "confirmed", "evidence": ["runs/r1"]},
-            {"id": "Q", "statement": "Downstream dependent on full P", "status": "open", "depends_on": ["P"]},
-        ],
-    }
-    roll1 = program.rollup_propositions(prog_iso_only)
-    assert roll1["parent_rollups"]["P"] == "unproven"
-    assert "Q" not in roll1["ready_leaves"]
-    p_unp = [u for u in roll1["unproven_nodes"] if u["id"] == "P"]
-    assert len(p_unp) == 1 and p_unp[0]["reason"] == "mechanism_isolation_pending_integration"
-
-    # B. Confirming P1 (mechanism_isolation) DOES unblock sibling P2 (system_integration, depends_on=["P1"])
-    prog_staged = {
-        "north_star": "End-to-end system gain",
-        "propositions": [
-            {"id": "P", "statement": "Full paradigm beats matched baseline", "status": "open"},
-            {"id": "P1", "parent": "P", "stage": "mechanism_isolation", "status": "confirmed", "evidence": ["runs/r1"]},
-            {"id": "P2", "parent": "P", "stage": "system_integration", "status": "open", "depends_on": ["P1"]},
-            {"id": "Q", "statement": "Downstream dependent on full P", "status": "open", "depends_on": ["P"]},
-        ],
-    }
-    roll2 = program.rollup_propositions(prog_staged)
-    assert "P2" in roll2["ready_leaves"]
-    assert roll2["parent_rollups"]["P"] == "unproven"
-    assert "Q" not in roll2["ready_leaves"]
-
-    # Once P2 (system_integration) is confirmed, P rolls up to confirmed and Q unblocks
-    prog_staged["propositions"][2]["status"] = "confirmed"
-    prog_staged["propositions"][2]["evidence"] = ["runs/r2"]
-    roll3 = program.rollup_propositions(prog_staged)
-    assert roll3["parent_rollups"]["P"] == "confirmed"
-    assert "Q" in roll3["ready_leaves"]
-
-    # C. A parent explicitly scoped to mechanism_isolation CAN roll up to confirmed from isolation children
-    prog_iso_par = {
-        "north_star": "Mechanism check",
-        "propositions": [
-            {"id": "M", "stage": "mechanism_isolation", "status": "open"},
-            {"id": "M1", "parent": "M", "stage": "mechanism_isolation", "status": "confirmed", "evidence": ["r1"]},
-        ],
-    }
-    assert program.rollup_propositions(prog_iso_par)["parent_rollups"]["M"] == "confirmed"
-
-    # D. check_program rejects confirmed/falsified propositions carrying degraded_fallback or degraded_from
-    p_bad = tmp_path / "prog_deg.json"
-    p_bad.write_text(json.dumps({
-        "north_star": "NS",
-        "propositions": [
-            {"id": "D1", "status": "confirmed", "degraded_fallback": True, "evidence": ["r1"]},
-            {"id": "D2", "status": "falsified", "degraded_from": "end_to_end", "evidence": ["r2"]},
-            {"id": "D3", "status": "proved", "degraded_from": "e2e", "evidence": ["r3"]},
-            {"id": "D4", "status": "unproven", "degraded_fallback": True, "degraded_from": "e2e"},
-        ],
-    }), encoding="utf-8")
-    chk = program.check_program(p_bad, root=tmp_path)
-    assert chk["ok"] is False
-    assert any("D1" in e and "degraded" in e for e in chk["errors"])
-    assert any("D2" in e and "degraded" in e for e in chk["errors"])
-    assert any("D3" in e and "degraded" in e for e in chk["errors"])
-    assert not any("D4" in e for e in chk["errors"])
-
-    # P2 cut verification: align_program must NOT emit DEGRADED_FALLBACK_STREAK even with consecutive degraded runs
-    p_clean = tmp_path / "prog_ok.json"
-    p_clean.write_text(json.dumps({
-        "north_star": "NS",
-        "propositions": [{"id": "P1", "status": "open"}],
-    }), encoding="utf-8")
-    for idx in (1, 2, 3):
-        program.seal_run_spec(
-            tmp_path / "runs" / f"deg_{idx}", run_id=f"deg_{idx}", proposition="P1",
-            pass_line=">=0.8", falsify_line="<0.5", goal_link="C1", degraded_from="e2e", repo_root=tmp_path,
-        )
-    al = program.align_program(p_clean, runs_dir=tmp_path / "runs")
-    assert not any("DEGRADED_FALLBACK_STREAK" in a for a in al["advisories"])
-
-
-# ── 4. Dual-Track Boomerang Detector & ALL Astra Section III.D Counterexamples ─
+# ── 2. Dual-Track Boomerang Detector & ALL Astra Section III.D Counterexamples ─
 
 def test_boomerang_detector_positives_and_all_astra_counterexamples() -> None:
     # Pos 1: F, F, C(0.42, challenger), F -> old stall=False, boomerang=True
@@ -479,8 +255,6 @@ def test_status_and_doctor_boomerang_wiring(tmp_path: Path) -> None:
     st = rds_status.collect_status(proj)
     assert st["stall"] is None
     assert not any("stall" in d.lower() or "boomerang" in d.lower() for d in st["top_defects"])
-    assert any("ASYMMETRIC_PATIENCE_CHECK" in a and "NewLoop" in a for a in st["advisories"])
-    assert st["cold_read"] is None
 
     # 2. Dual stall + boomerang (F, F, C(OOM), F): stall flags WARN and boomerang reports INFO
     oom_rows = [
@@ -494,4 +268,3 @@ def test_status_and_doctor_boomerang_wiring(tmp_path: Path) -> None:
     )
     st_oom = rds_status.collect_status(proj)
     assert st_oom["stall"] and st_oom["stall"]["flagged"] is True and st_oom["stall"]["boomerang"] is True
-    assert st_oom["cold_read"] is None

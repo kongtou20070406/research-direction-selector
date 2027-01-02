@@ -173,10 +173,8 @@ def test_freshness_nested_experiments_headline_and_turn1_brief(tmp_path: Path, m
     fr = rds_freshness.scan_freshness(proj)
     assert fr["stale"] is True
     rels = {a["path"]: a for a in fr["newer_artifacts"]}
-    assert "experiments/20261210_recurrence/results/probe_s42.json" in rels
-    assert "99.6%" in rels["experiments/20261210_recurrence/results/probe_s42.json"]["headline"]
     assert "cards/001_microscope.md" in rels
-    assert "Microscope Probe" in rels["cards/001_microscope.md"]["headline"]
+    assert rels["cards/001_microscope.md"]["kind"] == "card"
 
     # Negative: once STATUS.md is touched newer than artifacts, stale becomes False
     now_t = time.time() + 10

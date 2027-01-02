@@ -11,17 +11,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+for _p in (str(SCRIPTS_DIR), str(REPO_ROOT / "tests" / "helpers")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-import check_routes  # noqa: E402
+import routes_check as check_routes  # noqa: E402
 from rds.memory import taste as experience_brief  # noqa: E402
 import skill_router  # noqa: E402
-
-
-def _load_plain_check():
-    import importlib
-    return importlib.import_module("rds.doc.audit_plain")
 
 
 def test_research_lead_contract_and_sync_targets():
@@ -29,8 +25,7 @@ def test_research_lead_contract_and_sync_targets():
     sfile = sdir / "SKILL.md"
     ref_file = sdir / "references" / "plain-language-and-habits.md"
     trig_file = sdir / "triggers.json"
-    chk_file = REPO_ROOT / "rds" / "doc" / "audit_plain.py"
-    assert sfile.is_file() and ref_file.is_file() and trig_file.is_file() and chk_file.is_file()
+    assert sfile.is_file() and ref_file.is_file() and trig_file.is_file()
 
     skill_txt = sfile.read_text(encoding="utf-8-sig")
     ref_txt = ref_file.read_text(encoding="utf-8-sig")
@@ -91,59 +86,6 @@ def test_research_lead_frontmatter_router_positive_and_negative():
     ) == "research-lead"
     assert check_routes._route_prompt("刚跑完第一组对照结果，你想先看走势还是换个学习率？", descs) == "NONE"
     assert check_routes._route_prompt("Vet this new model architecture and loss function before coding.", descs) == "research-gate"
-
-
-def test_plain_check_prose_and_chat_positive_and_negative(tmp_path: Path):
-    pc = _load_plain_check()
-
-    # Positive prose: clean plain ML text triggers 0 findings
-    clean_prose = (
-        "Each experiment compares our method with three baselines on two benchmarks. "
-        "Therefore, training requires no additional memory, and accuracy increases by 4.2 percent. "
-        "Table~\\ref{tab:main} reports the average over three seeds (see Appendix~\\ref{app:a})."
-    )
-    ok_p = pc.check_prose(clean_prose)
-    assert ok_p["finding_count"] == 0, ok_p
-
-    # Negative prose: unsupported significance + evasive spin + long-run rhythm
-    long_sent = "Moreover, " + " ".join(["token"] * 33) + "."
-    bad_prose = (
-        "Our method significantly outperforms every baseline on Benchmark X. "
-        "On Benchmark Y, the score is slightly lower yet competitive, showing negligible degradation. "
-        + " ".join([long_sent] * 3)
-    )
-    bad_p = pc.check_prose(bad_prose)
-    codes = {f["code"] for f in bad_p["findings"]}
-    for expected in ("RHET-UNSUPPORTED-SIGNIFICANT", "RHET-EVASIVE-SPIN", "RHYTHM-LONG-RUN"):
-        assert expected in codes, (expected, codes)
-
-    # Positive chat: short plain-language update triggers 0 findings
-    clean_chat = (
-        "19:08 核对完 6 张在跑卡和 18:21 的代码审查：最快那张 A100 预计 19:32 收尾，本机 5090 空闲。"
-        "现在最急的问题是稀疏注意力展开了四维偏置，把 L4 步时拖慢一倍。\n\n"
-        "我已接手补录落后 20 小时的状态页并盯 19:32 的收尾结果。"
-        "今晚 5090 只需你拍板先做优化器更新幅度对照，还是先测替换注意力实现；我建议先测替换。"
-    )
-    ok_c = pc.check_chat(clean_chat)
-    assert ok_c["finding_count"] == 0, ok_c
-
-    # Negative chat: headings, formula, acronym dump, bold outline, hype
-    bad_chat = (
-        "### 1. 重大突破汇报\n"
-        "- **进展一**：SWA 与 ALiBi 和 GQA 在 TBPTT 下达成 $L(\\theta) = 0.01$ 彻底解决！\n"
-        "- **进展二**：完美闭环。\n"
-        "- **进展三**：继续冲。\n"
-    )
-    bad_c = pc.check_chat(bad_chat)
-    c_codes = {f["code"] for f in bad_c["findings"]}
-    for expected in ("CHAT-FORMULA", "CHAT-ACRONYM-LOAD", "CHAT-REPORT-WALL", "CHAT-BOLD-OUTLINE", "CHAT-HYPE"):
-        assert expected in c_codes, (expected, c_codes)
-
-    # CLI smoke on temp file via `rds.doc.cli.main_plain`
-    sample = tmp_path / "sample.txt"
-    sample.write_text(clean_chat, encoding="utf-8")
-    import rds.doc.cli as _dcli
-    assert _dcli.main_plain(["--mode", "chat", "--json", str(sample)]) == 0
 
 
 def test_brief_reminder_and_broken_subroute_anchor_mutation(tmp_path: Path):

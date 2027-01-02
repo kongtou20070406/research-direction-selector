@@ -182,8 +182,6 @@ def test_digest_frontier_and_timeline_positive_and_negative(tmp_path: Path, monk
     assert res["entries"][0]["impact"] == "reuse"
     loaded = rds_frontier.load_frontier(proj, profile=profile)
     assert len(loaded) == 1 and loaded[0]["id"] == "arXiv:2612.77777"
-    st = fw.read_digest_status(proj, "frontier")
-    assert st["status"] == "done" and st["saved_count"] == 1
 
     # Negative: LLM raises exception + dry_run=True -> deterministic fallback, zero writes
     def bad_llm(prompt: str, target: dict) -> str:
@@ -207,8 +205,8 @@ def test_digest_frontier_and_timeline_positive_and_negative(tmp_path: Path, monk
     assert len(dry_res["entries"]) == 1  # deterministic fallback kept candidate
     assert len(rds_frontier.load_frontier(proj, profile=profile)) == 1  # untouched by dry-run
 
-    # CLI status check returns exit 0 (`timeline` & `frontier pulse` retired in PR #551)
+    # CLI `frontier digest --status` retired in PR #557; verify `frontier list --json` reports saved entry cleanly
     capsys.readouterr()
-    assert rds_cli.main(["frontier", "digest", "--status", "--root", str(proj), "--json"]) == 0
+    assert rds_cli.main(["frontier", "list", "--root", str(proj), "--json"]) == 0
     st_out = json.loads(capsys.readouterr().out)
-    assert st_out["status"] == "done"
+    assert st_out["freshness"]["total"] == 1
