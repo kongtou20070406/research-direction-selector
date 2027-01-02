@@ -198,3 +198,24 @@ def test_zero_to_one_engine_status_pivot_audits_and_comparator_specs(tmp_path: P
     capsys.readouterr()
     assert test_doc_hygiene.find_noop_argparse_flags(ROOT / "rds" / "solve" / "zero_to_one.py") == []
     assert test_doc_hygiene.find_noop_argparse_flags(GATE_SCRIPTS / "accept_worker_deliverable.py") == []
+
+
+def test_orthogonal_frontier_and_anti_defensive_probes(capsys) -> None:
+    assert len(rz1.KILL_SWITCHES) == 7 and len(rz1.STRUCTURAL_LIFTS) == 7
+    assert len(rz1.ORTHOGONAL_PROBES) == 3
+    ids = [p["id"] for p in rz1.ORTHOGONAL_PROBES]
+    assert ids == [
+        "collective_failure_counterexample",
+        "assumption_inversion",
+        "strict_separation_and_compounding",
+    ]
+    pack = rz1.build_stall_pivot_pack("orthogonal_check")
+    assert len(pack["orthogonal_probes"]) == 3
+    assert all(pid in "\n".join(pack["orthogonal_probes"]) for pid in ids)
+    rubric = rz1.format_audit_rubric("theory")
+    assert "- Orthogonal Probes:" in rubric and "collective_failure_counterexample" in rubric
+    capsys.readouterr()
+    assert rds_cli.main(["zero-to-one", "--json"]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert len(cli_out["orthogonal_probes"]) == 3
+    assert [p["id"] for p in cli_out["orthogonal_probes"]] == ids

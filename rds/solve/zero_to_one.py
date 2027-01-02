@@ -56,6 +56,12 @@ STRUCTURAL_LIFTS: tuple[dict[str, str], ...] = (
     {"id": "DIRECTION_FLIP_AND_CLASS_ENLARGEMENT", "title": "Proof-to-Counterexample Flip & Class Enlargement", "when_stuck": "Multiple tools hit the same barrier.", "move": "Flip to counterexample search, jump to dual subspaces, or enlarge the induction class."},
 )
 
+ORTHOGONAL_PROBES: tuple[dict[str, str], ...] = (
+    {"id": "collective_failure_counterexample", "title": "Collective-Failure Minimal Witness", "move": "Construct a <=10-line minimal witness where all incumbent methods simultaneously fail (0 or collapse), isolate the shared structural obstruction, and ban A+B method patchwork."},
+    {"id": "assumption_inversion", "title": "Field-Wide Assumption Inversion", "move": "List 3 unexamined field-wide default assumptions, invert each explicitly, and derive the minimal viable mathematical/physical object under the inverted premise (using structural obstruction lookup via `rds memory graph analogy`, never buzzword recombination)."},
+    {"id": "strict_separation_and_compounding", "title": "Anti-Defensive Claims & Compounding Priority", "move": "State bold falsifiable claims without hedging qualifiers paired with a hard kill line; prioritize highest Blast Radius / frequency x failure-cost compounding bottlenecks (Rule of Two -> promote to tested primitive); admit orthogonal directions by strict separation on minimal witnesses before large-benchmark scaling."},
+)
+
 
 class BranchEvidence(TypedDict):
     branch_id: str
@@ -560,6 +566,7 @@ def build_stall_pivot_pack(
         "mandatory_preflight": KILL_SWITCHES[0]["check"],
         "kill_switches": [f"{k['id']}: {k['title']}" for k in KILL_SWITCHES],
         "anti_patching_lifts": [f"{s['id']}: {s['move']}" for s in STRUCTURAL_LIFTS],
+        "orthogonal_probes": [f"{p['id']}: {p['move']}" for p in ORTHOGONAL_PROBES],
         "drift_signals": list(drift_signals or [])[:3],
         "cross_domain_analogies": analogies,
     }
@@ -587,8 +594,9 @@ def inject_status_pivot_if_stalled(stall_info: dict[str, Any] | None, session_pi
 def format_audit_rubric(mode: str = "theory") -> str:
     ks = "; ".join(f"({i}) {k['id']}: {k['check']}" for i, k in enumerate(KILL_SWITCHES, 1))
     lifts = "; ".join(f"({i}) {s['id']}: {s['title']} — {s['move']}" for i, s in enumerate(STRUCTURAL_LIFTS, 1))
+    ortho = "; ".join(f"({i}) {p['id']}: {p['title']} — {p['move']}" for i, p in enumerate(ORTHOGONAL_PROBES, 1))
     hdr = "0-TO-1 OBJECT-ELEVATION RUBRIC" if mode == "theory" else "0-TO-1 ANTI-PATCHING RUBRIC"
-    return f"{hdr} {EPISTEMIC_BOUNDARY}:\n- Kill Switches: {ks}\n- Structural Lifts: {lifts}"
+    return f"{hdr} {EPISTEMIC_BOUNDARY}:\n- Kill Switches: {ks}\n- Structural Lifts: {lifts}\n- Orthogonal Probes: {ortho}"
 
 
 def _err_json(code: str, detail: str = "") -> int:
@@ -694,7 +702,13 @@ def main(argv: list[str] | None = None) -> int:
         analogies = list(payload.get("cross_domain_analogies") or [])
     else:
         analogies = _cross_domain_analogies_for_stall(args.query, project_root=args.project_root, exclude_project=args.exclude_project) if args.query.strip() else []
-        payload = {"epistemic_boundary": EPISTEMIC_BOUNDARY, "kill_switches": list(KILL_SWITCHES), "structural_lifts": list(STRUCTURAL_LIFTS), **({"cross_domain_analogies": analogies} if analogies else {})}
+        payload = {
+            "epistemic_boundary": EPISTEMIC_BOUNDARY,
+            "kill_switches": list(KILL_SWITCHES),
+            "structural_lifts": list(STRUCTURAL_LIFTS),
+            "orthogonal_probes": list(ORTHOGONAL_PROBES),
+            **({"cross_domain_analogies": analogies} if analogies else {}),
+        }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
